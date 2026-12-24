@@ -14,8 +14,8 @@
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
-    "evals": "vitest run --passWithNoTests",
-    "evals:live": "vitest run --passWithNoTests"
+    "evals": "vitest run --config vitest.evals.config.ts",
+    "evals:live": "vitest run --config vitest.live.config.ts"
   },
   "dependencies": {
     "@zimo/host": "workspace:*",

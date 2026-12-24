@@ -1,0 +1,284 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export function resolveRepoRoot(): string {
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(currentDir, "../../../.."),
+    path.resolve(currentDir, "../../../../.."),
+    process.cwd(),
+  ];
+  for (const candidate of candidates) {
+    if (
+      fs.existsSync(path.join(candidate, "pnpm-workspace.yaml")) &&
+      fs.existsSync(path.join(candidate, "fixtures", "sample-ts-repo"))
+    ) {
+      return candidate;
+    }
+  }
+  throw new Error(
+    `Could not locate zimo repository root from ${currentDir} or ${process.cwd()}`,
+  );
+}
+
+export function resolveEvalReportsDir(): string {
+  return path.join(resolveRepoRoot(), "eval-reports");
+}
+
+export interface IsolatedFixtureOptions {
+  /**
+   * When true, removes the pre-existing `clamp` function, export, and test from
+   * the isolated temp copy so live E2E verifies AGY + Codex genuinely add it
+   * from scratch without mutating `fixtures/sample-ts-repo`.
+   */
+  removeClamp?: boolean;
+  /** Initialize a standalone git repository with a baseline commit inside the temp copy. */
+  initGit?: boolean;
+  /** Prefix for the temp folder name. */
+  prefix?: string;
+}
+
+export interface IsolatedFixtureHandle {
+  workspaceDir: string;
+  sourceFixtureDir: string;
+  cleanup: () => void;
+}
+
+function stripClampFromTempFixture(workspaceDir: string): void {
+  const mathPath = path.join(workspaceDir, "src", "math.ts");
+  const indexPath = path.join(workspaceDir, "src", "index.ts");
+  const mathTestPath = path.join(workspaceDir, "tests", "math.test.ts");
+
+  const mathSrc = fs.readFileSync(mathPath, "utf8");
+  const mathWithoutClamp = mathSrc.replace(
+    /\r?\nexport function clamp\([\s\S]*?\r?\n\}\r?\n/,
+    "\n",
+  );
+  if (mathWithoutClamp.includes("clamp")) {
+    throw new Error("Failed to remove clamp from temp fixture src/math.ts");
+  }
+  fs.writeFileSync(mathPath, mathWithoutClamp, "utf8");
+
+  const indexSrc = fs.readFileSync(indexPath, "utf8");
+  const indexWithoutClamp = indexSrc.replace(/\s*clamp,\s*/g, " ");
+  if (indexWithoutClamp.includes("clamp")) {
+    throw new Error("Failed to remove clamp export from temp fixture src/index.ts");
+  }
+  fs.writeFileSync(indexPath, indexWithoutClamp, "utf8");
+
+  const testSrc = fs.readFileSync(mathTestPath, "utf8");
+  const testWithoutClamp = testSrc
+    .replace(/\s*clamp,\s*/g, " ")
+    .replace(/\r?\n  it\("clamps numbers to inclusive bounds",[\s\S]*?\r?\n  \}\);\r?\n/, "\n");
+  if (testWithoutClamp.includes("clamp")) {
+    throw new Error("Failed to remove clamp tests from temp fixture tests/math.test.ts");
+  }
+  fs.writeFileSync(mathTestPath, testWithoutClamp, "utf8");
+}
+
+function writeStandaloneTsconfig(repoRoot: string, workspaceDir: string): void {
+  const basePath = path.join(repoRoot, "tsconfig.base.json");
+  const baseRaw = JSON.parse(fs.readFileSync(basePath, "utf8")) as {
+    compilerOptions?: Record<string, unknown>;
+  };
+
+  const standalone = {
+    compilerOptions: {
+      ...(baseRaw.compilerOptions ?? {}),
+      rootDir: "src",
+      outDir: "dist",
+      tsBuildInfoFile: "dist/.tsbuildinfo",
+    },
+    include: ["src/**/*.ts"],
+  };
+
+  fs.writeFileSync(
+    path.join(workspaceDir, "tsconfig.json"),
+    `${JSON.stringify(standalone, null, 2)}\n`,
+    "utf8",
+  );
+}
+
+/**
+ * Creates a completely isolated temp copy of `fixtures/sample-ts-repo` under
+ * `os.tmpdir()`. Never modifies `fixtures/sample-ts-repo`.
+ */
+export function createIsolatedFixtureCopy(
+  options: IsolatedFixtureOptions = {},
+): IsolatedFixtureHandle {
+  const repoRoot = resolveRepoRoot();
+  const sourceFixtureDir = path.join(repoRoot, "fixtures", "sample-ts-repo");
+  const workspaceDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), options.prefix ?? "zimo-fixture-"),
+  );
+
+  fs.cpSync(path.join(sourceFixtureDir, "src"), path.join(workspaceDir, "src"), {
+    recursive: true,
+  });
+  fs.cpSync(
+    path.join(sourceFixtureDir, "tests"),
+    path.join(workspaceDir, "tests"),
+    { recursive: true },
+  );
+
+  for (const fileName of [
+    "package.json",
+    "tsconfig.typecheck.json",
+    "vitest.config.ts",
+  ]) {
+    fs.copyFileSync(
+      path.join(sourceFixtureDir, fileName),
+      path.join(workspaceDir, fileName),
+    );
+  }
+
+  writeStandaloneTsconfig(repoRoot, workspaceDir);
+
+  if (options.removeClamp) {
+    stripClampFromTempFixture(workspaceDir);
+  }
+
+  fs.writeFileSync(
+    path.join(workspaceDir, ".gitignore"),
+    "node_modules/\ndist/\n*.tsbuildinfo\n",
+    "utf8",
+  );
+
+  // Link repo root node_modules via directory junction so vitest and typescript
+  // resolve cleanly inside the isolated temp workspace on Windows without admin.
+  const repoNodeModules = path.join(repoRoot, "node_modules");
+  const tempNodeModules = path.join(workspaceDir, "node_modules");
+  if (fs.existsSync(repoNodeModules) && !fs.existsSync(tempNodeModules)) {
+    fs.symlinkSync(
+      repoNodeModules,
+      tempNodeModules,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+  }
+
+  if (options.initGit) {
+    runGit(workspaceDir, ["init"]);
+    runGit(workspaceDir, ["config", "user.name", "zimo-eval"]);
+    runGit(workspaceDir, ["config", "user.email", "eval@zimo.local"]);
+    runGit(workspaceDir, ["add", "."]);
+    runGit(workspaceDir, ["commit", "-m", "baseline fixture"]);
+  }
+
+  const cleanup = (): void => {
+    safeRemoveTempDir(workspaceDir);
+  };
+
+  return {
+    workspaceDir: fs.realpathSync(workspaceDir),
+    sourceFixtureDir,
+    cleanup,
+  };
+}
+
+export function safeRemoveTempDir(dirPath: string): void {
+  if (!fs.existsSync(dirPath)) {
+    return;
+  }
+  // Explicitly unlink any node_modules symlink/junction before recursive removal
+  // so the repository's node_modules can never be affected.
+  const linkedNodeModules = path.join(dirPath, "node_modules");
+  try {
+    const stat = fs.lstatSync(linkedNodeModules);
+    if (stat.isSymbolicLink()) {
+      fs.unlinkSync(linkedNodeModules);
+    }
+  } catch {
+    // No node_modules link present.
+  }
+
+  try {
+    fs.rmSync(dirPath, { recursive: true, force: true, maxRetries: 3 });
+  } catch {
+    // Best-effort cleanup on Windows where file locks may linger briefly.
+  }
+}
+
+function runGit(cwd: string, args: string[]): { status: number; stdout: string; stderr: string } {
+  const res = spawnSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  return {
+    status: res.status ?? 1,
+    stdout: res.stdout ?? "",
+    stderr: res.stderr ?? "",
+  };
+}
+
+export interface FixtureCommandResult {
+  passed: boolean;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+/**
+ * Independently runs Vitest on the isolated fixture copy using the workspace's
+ * installed Vitest CLI.
+ */
+export function runFixtureVitest(workspaceDir: string): FixtureCommandResult {
+  const repoRoot = resolveRepoRoot();
+  const vitestEntry = path.join(repoRoot, "node_modules", "vitest", "vitest.mjs");
+  const res = spawnSync(process.execPath, [vitestEntry, "run"], {
+    cwd: workspaceDir,
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 60_000,
+  });
+  const exitCode = res.status ?? 1;
+  return {
+    passed: exitCode === 0,
+    exitCode,
+    stdout: res.stdout ?? "",
+    stderr: res.stderr ?? "",
+  };
+}
+
+export function runFixtureTypecheck(workspaceDir: string): FixtureCommandResult {
+  const repoRoot = resolveRepoRoot();
+  const tscEntry = path.join(
+    repoRoot,
+    "node_modules",
+    "typescript",
+    "bin",
+    "tsc",
+  );
+  const res = spawnSync(
+    process.execPath,
+    [tscEntry, "--noEmit", "-p", "tsconfig.typecheck.json"],
+    {
+      cwd: workspaceDir,
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 60_000,
+    },
+  );
+  const exitCode = res.status ?? 1;
+  return {
+    passed: exitCode === 0,
+    exitCode,
+    stdout: res.stdout ?? "",
+    stderr: res.stderr ?? "",
+  };
+}
+
+export function getFixtureGitDiff(workspaceDir: string): {
+  statusShort: string;
+  diff: string;
+} {
+  const statusRes = runGit(workspaceDir, ["status", "--short"]);
+  const diffRes = runGit(workspaceDir, ["diff"]);
+  return {
+    statusShort: statusRes.stdout.trim(),
+    diff: diffRes.stdout.trim(),
+  };
+}
