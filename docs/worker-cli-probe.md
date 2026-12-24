@@ -123,3 +123,21 @@
    - 全部 4 个真实 Smoke Test 结束后 250ms 复查 PID 均已彻底退出（`pidStillAlive: false`，零孤儿进程），`stderr` 均为空。
    - `acp-client.ts` 已对所有 ACP 会话强制实施 `evaluateAcpPermission` 与 `fs.realpathSync` 工作区边界守卫：`read-only` 仅放行只读/搜索/思考工具并拒绝一切写/执行工具；`workspace-write` 放行工作区内编辑与测试，强制拦截 `git push`、主分支合并、破坏性删除、全局配置写入与工作区逃逸。
    - `packages/host/src/__tests__/adapters-unit.test.ts` 15 项离线单元测试全部通过，覆盖权限护栏、工作区逃逸拦截、真实 stdio 假 ACP Agent 往返、NDJSON/Usage 解析、4 CLI 命令构建与 Windows `taskkill /PID <pid> /T /F` 进程树终止验证。
+
+### 6.3 2026-12-25 ACP 升级复测（四路全 ACP v1 通过）
+
+将已弃用的 `@zed-industries/codex-acp@0.16.0` 与 `@zed-industries/claude-code-acp@0.16.2` 升级为官方维护包 **`@agentclientprotocol/codex-acp@2.18.0`** 与 **`@agentclientprotocol/claude-agent-acp@0.119.2`**（未改动用户任何全局配置文件），并修复两点适配细节：
+
+1. `process-utils.ts` 通过解析 `package.json` 的 `bin` 字段定位 `@agentclientprotocol/claude-agent-acp` 入口（该包 `exports` 未直接暴露 `./dist/index.js`）。
+2. `claude-adapter.ts` 新增 `selectClaudeAcpMode`：在 `read-only` 模式下选用 `"default"` 而非 `"plan"`，避免 Claude Agent ACP 触发 `ExitPlanMode`（`kind: "switch_mode"` / `Approve Plan`）交互式切模式循环并在被拒后返回 `cancelled`；所有写/执行工具仍由 `evaluateAcpPermission` 严格拦截。
+
+升级后 `zimo doctor` 与真实四 Agent 端到端评测（`ZIMO_LIVE_E2E=1 pnpm evals:live`）实测结果：
+
+| Worker | 实际通道 (`transport`) | 端到端结果 | 耗时 | 实测 Token（in / out / cache） | Cost USD | 来源 |
+|---|---|---|---:|---|---:|---|
+| **AGY** (`1.6.4`) | **`acp`** | SUCCEEDED | 29.3s | `26216 / 3017 / null` | `null` | `worker_cli` |
+| **Codex** (`codex-cli 0.180.0`) | **`acp`** (`@agentclientprotocol/codex-acp@2.18.0`) | SUCCEEDED | 44.1s | `20422 / 741 / null` | `null` | `worker_cli` |
+| **Claude Code** (`2.1.358`) | **`acp`** (`@agentclientprotocol/claude-agent-acp@0.119.2`) | SUCCEEDED | 37.9s | `20028 / 1460 / null` | `$0.181608` | `worker_cli` |
+| **Grok Build** (`1.0.116`) | **`acp`** (`grok agent --no-leader stdio`) | SUCCEEDED | 8.2s | `38330 / 746 / null` | `null` | `worker_cli` |
+
+- 四路均通过真实 **ACP v1** 跑通端到端，Token 覆盖率由 `3/4 (75%)` 提升至 **`4/4 (100%)`**（`claude` 同时返回真实费用 `$0.181608`）；原生 CLI 仍保留作为容错降级路径。

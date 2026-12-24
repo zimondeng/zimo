@@ -229,6 +229,54 @@ export function resolveCodexNativeCommand(
 }
 
 export function resolveCodexAcpBinary(): ResolvedBinaryCommand | null {
+  // 1. Prefer official @agentclientprotocol/codex-acp (TypeScript/Node dist/index.js)
+  try {
+    const entryJs = requireFromHere.resolve(
+      "@agentclientprotocol/codex-acp/dist/index.js",
+    );
+    if (fs.existsSync(entryJs)) {
+      return {
+        command: process.execPath,
+        argsPrefix: [entryJs],
+        resolvedPath: entryJs,
+      };
+    }
+  } catch {
+    // Package not installed or different entry path; try package.json bin below
+  }
+
+  try {
+    const pkgJsonPath = requireFromHere.resolve(
+      "@agentclientprotocol/codex-acp/package.json",
+    );
+    const realPkgJson = fs.realpathSync(pkgJsonPath);
+    const pkgDir = path.dirname(realPkgJson);
+    const pkg = JSON.parse(fs.readFileSync(realPkgJson, "utf8")) as {
+      bin?: string | Record<string, string>;
+    };
+    const binRel =
+      typeof pkg.bin === "string"
+        ? pkg.bin
+        : pkg.bin?.["codex-acp"] ?? Object.values(pkg.bin ?? {})[0];
+    if (binRel) {
+      const resolvedBin = path.resolve(pkgDir, binRel);
+      if (fs.existsSync(resolvedBin)) {
+        return {
+          command: resolvedBin.endsWith(".js") || resolvedBin.endsWith(".mjs")
+            ? process.execPath
+            : resolvedBin,
+          argsPrefix:
+            resolvedBin.endsWith(".js") || resolvedBin.endsWith(".mjs")
+              ? [resolvedBin]
+              : [],
+          resolvedPath: resolvedBin,
+        };
+      }
+    }
+  } catch {
+    // Fall back to legacy @zed-industries/codex-acp if present
+  }
+
   try {
     const pkgJsonPath = requireFromHere.resolve(
       "@zed-industries/codex-acp/package.json",
@@ -236,51 +284,6 @@ export function resolveCodexAcpBinary(): ResolvedBinaryCommand | null {
     const realPkgJson = fs.realpathSync(pkgJsonPath);
     const pkgDir = path.dirname(realPkgJson);
     const wrapperJs = path.join(pkgDir, "bin", "codex-acp.js");
-
-    const platformPkg =
-      process.platform === "win32"
-        ? process.arch === "arm64"
-          ? "@zed-industries/codex-acp-win32-arm64"
-          : "@zed-industries/codex-acp-win32-x64"
-        : process.platform === "darwin"
-          ? process.arch === "arm64"
-            ? "@zed-industries/codex-acp-darwin-arm64"
-            : "@zed-industries/codex-acp-darwin-x64"
-          : process.arch === "arm64"
-            ? "@zed-industries/codex-acp-linux-arm64"
-            : "@zed-industries/codex-acp-linux-x64";
-
-    const binaryName =
-      process.platform === "win32" ? "codex-acp.exe" : "codex-acp";
-
-    try {
-      const pkgRequire = createRequire(realPkgJson);
-      const nativeBin = pkgRequire.resolve(`${platformPkg}/bin/${binaryName}`);
-      if (fs.existsSync(nativeBin)) {
-        return {
-          command: nativeBin,
-          argsPrefix: [],
-          resolvedPath: nativeBin,
-        };
-      }
-    } catch {
-      // Fall back to sibling pnpm directory search or node wrapper
-      const pnpmSibling = path.resolve(
-        pkgDir,
-        "..",
-        path.basename(platformPkg),
-        "bin",
-        binaryName,
-      );
-      if (fs.existsSync(pnpmSibling)) {
-        return {
-          command: pnpmSibling,
-          argsPrefix: [],
-          resolvedPath: pnpmSibling,
-        };
-      }
-    }
-
     if (fs.existsSync(wrapperJs)) {
       return {
         command: process.execPath,
@@ -295,19 +298,37 @@ export function resolveCodexAcpBinary(): ResolvedBinaryCommand | null {
 }
 
 export function resolveClaudeCodeAcpBinary(): ResolvedBinaryCommand | null {
-  try {
-    const entryJs = requireFromHere.resolve(
-      "@zed-industries/claude-code-acp/dist/index.js",
-    );
-    if (fs.existsSync(entryJs)) {
-      return {
-        command: process.execPath,
-        argsPrefix: [entryJs],
-        resolvedPath: entryJs,
+  // 1. Prefer official @agentclientprotocol/claude-agent-acp (exports "./package.json", bin -> dist/index.js)
+  for (const pkgName of [
+    "@agentclientprotocol/claude-agent-acp",
+    "@zed-industries/claude-code-acp",
+  ]) {
+    try {
+      const pkgJsonPath = requireFromHere.resolve(`${pkgName}/package.json`);
+      const realPkgJson = fs.realpathSync(pkgJsonPath);
+      const pkgDir = path.dirname(realPkgJson);
+      const pkg = JSON.parse(fs.readFileSync(realPkgJson, "utf8")) as {
+        bin?: string | Record<string, string>;
       };
+      const binRel =
+        typeof pkg.bin === "string"
+          ? pkg.bin
+          : pkg.bin?.["claude-agent-acp"] ??
+            pkg.bin?.["claude-code-acp"] ??
+            Object.values(pkg.bin ?? {})[0];
+      if (binRel) {
+        const entryJs = path.resolve(pkgDir, binRel);
+        if (fs.existsSync(entryJs)) {
+          return {
+            command: process.execPath,
+            argsPrefix: [entryJs],
+            resolvedPath: entryJs,
+          };
+        }
+      }
+    } catch {
+      // Try next candidate
     }
-  } catch {
-    // Package not installed
   }
   return null;
 }

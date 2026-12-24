@@ -26,6 +26,8 @@ export interface LoadedZimoConfig {
   zimoHome: string;
   configPath: string;
   configFileExists: boolean;
+  envFilePath: string;
+  envFileExists: boolean;
   config: ZimoConfig;
   allowedWorkspaces: string[];
   runner: ResolvedRunnerLlmConfig | null;
@@ -36,6 +38,8 @@ export interface RedactedConfigSummary {
   zimoHome: string;
   configPath: string;
   configFileExists: boolean;
+  envFilePath: string;
+  envFileExists: boolean;
   allowedWorkspaces: string[];
   runner: {
     configured: boolean;
@@ -120,11 +124,80 @@ export function initZimoConfig(options: InitZimoConfigOptions = {}): {
   return { zimoHome, configPath, created: true, config };
 }
 
+export function parseDotEnvContent(raw: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) {
+      continue;
+    }
+    const stripped = line.startsWith("export ") ? line.slice(7).trim() : line;
+    const eqIdx = stripped.indexOf("=");
+    if (eqIdx <= 0) {
+      continue;
+    }
+    const key = stripped.slice(0, eqIdx).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      continue;
+    }
+    let val = stripped.slice(eqIdx + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+    ) {
+      val = val.slice(1, -1);
+    }
+    result[key] = val;
+  }
+  return result;
+}
+
+export function loadZimoEnvFile(zimoHome: string): {
+  envFilePath: string;
+  envFileExists: boolean;
+  values: Record<string, string>;
+} {
+  const envFilePath = path.join(zimoHome, ".env");
+  if (!fs.existsSync(envFilePath)) {
+    return { envFilePath, envFileExists: false, values: {} };
+  }
+  const raw = fs.readFileSync(envFilePath, "utf8");
+  return {
+    envFilePath,
+    envFileExists: true,
+    values: parseDotEnvContent(raw),
+  };
+}
+
+export function resolveEffectiveZimoEnv(
+  zimoHome: string,
+  rawEnv: NodeJS.ProcessEnv = process.env,
+): {
+  envFilePath: string;
+  envFileExists: boolean;
+  effectiveEnv: NodeJS.ProcessEnv;
+} {
+  const { envFilePath, envFileExists, values: dotEnvValues } =
+    loadZimoEnvFile(zimoHome);
+  const effectiveEnv: NodeJS.ProcessEnv = { ...dotEnvValues };
+  for (const [k, v] of Object.entries(rawEnv)) {
+    if (v !== undefined) {
+      effectiveEnv[k] = v;
+    }
+  }
+  return { envFilePath, envFileExists, effectiveEnv };
+}
+
 export function loadZimoConfig(
   options: LoadZimoConfigOptions = {},
 ): LoadedZimoConfig {
-  const env = options.env ?? process.env;
-  const zimoHome = resolveZimoHome(options.zimoHome, env);
+  const rawEnv = options.env ?? process.env;
+  const zimoHome = resolveZimoHome(options.zimoHome, rawEnv);
+  const { envFilePath, envFileExists, effectiveEnv } = resolveEffectiveZimoEnv(
+    zimoHome,
+    rawEnv,
+  );
+
   const configPath = path.join(zimoHome, "config.json");
   const configFileExists = fs.existsSync(configPath);
 
@@ -143,19 +216,23 @@ export function loadZimoConfig(
     fileConfig = createDefaultZimoConfig();
   }
 
-  const envWorkspaces = parseAllowedWorkspacesEnv(env["ZIMO_ALLOWED_WORKSPACES"]);
+  const envWorkspaces = parseAllowedWorkspacesEnv(
+    effectiveEnv["ZIMO_ALLOWED_WORKSPACES"],
+  );
   const allowedWorkspaces = dedupeWorkspaces([
     ...fileConfig.allowedWorkspaces,
     ...envWorkspaces,
     ...(options.extraAllowedWorkspaces ?? []),
   ]);
 
-  const runner = resolveRunnerLlmConfig(fileConfig.runner, env);
+  const runner = resolveRunnerLlmConfig(fileConfig.runner, effectiveEnv);
 
   return {
     zimoHome,
     configPath,
     configFileExists,
+    envFilePath,
+    envFileExists,
     config: {
       ...fileConfig,
       allowedWorkspaces,
@@ -202,6 +279,8 @@ export function redactConfigForDisplay(
     zimoHome: loaded.zimoHome,
     configPath: loaded.configPath,
     configFileExists: loaded.configFileExists,
+    envFilePath: loaded.envFilePath,
+    envFileExists: loaded.envFileExists,
     allowedWorkspaces: [...loaded.allowedWorkspaces],
     runner: loaded.runner
       ? {
@@ -273,7 +352,7 @@ function resolveRunnerLlmConfig(
   };
 }
 
-function defaultProviderApiKeyEnv(provider: string): string | undefined {
+export function defaultProviderApiKeyEnv(provider: string): string | undefined {
   switch (provider.toLowerCase()) {
     case "openai":
       return "OPENAI_API_KEY";

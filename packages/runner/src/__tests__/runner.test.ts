@@ -21,6 +21,7 @@ import {
   initZimoConfig,
   loadZimoConfig,
   redactConfigForDisplay,
+  resolveEffectiveZimoEnv,
   resolvePiProvider,
   resolveRunnerApiKey,
   runZimoCli,
@@ -1270,5 +1271,109 @@ describe("zimo CLI (doctor, direct plan-then-code + approve + continue, trace)",
       NODE_USE_ENV_PROXY: "1",
     });
     expect(okCheck.warning).toBeNull();
+  });
+
+  it("supports zimo init and <zimoHome>/.env autoloading with secret redaction", async () => {
+    const tmpDir = createTempDir("zimo-init-env-");
+    const zimoHome = path.join(tmpDir, "zimo-home");
+    const workspace = path.join(tmpDir, "repo");
+    fs.mkdirSync(workspace, { recursive: true });
+
+    let out = "";
+    let err = "";
+    const code = await runZimoCli(
+      [
+        "init",
+        "--zimo-home",
+        zimoHome,
+        "--workspace",
+        workspace,
+        "--provider",
+        "openai",
+        "--model",
+        "gpt-5.2",
+        "--base-url",
+        "https://gateway.example.com/v1",
+        "--api-key-env",
+        "MY_GATEWAY_KEY",
+        "--json",
+      ],
+      {
+        env: {},
+        cwd: () => workspace,
+        stdout: {
+          write: (chunk: string | Uint8Array) => {
+            out += String(chunk);
+            return true;
+          },
+        },
+        stderr: {
+          write: (chunk: string | Uint8Array) => {
+            err += String(chunk);
+            return true;
+          },
+        },
+      },
+    );
+    expect(code).toBe(0);
+    expect(err).toBe("");
+    const initJson = JSON.parse(out) as {
+      created: boolean;
+      config: {
+        configFileExists: boolean;
+        envFileExists: boolean;
+        runner: {
+          configured: boolean;
+          provider: string;
+          model: string;
+          baseUrl: string;
+          apiKeyEnv: string;
+          apiKeyConfigured: boolean;
+        };
+      };
+    };
+    expect(initJson.created).toBe(true);
+    expect(initJson.config.configFileExists).toBe(true);
+    expect(initJson.config.envFileExists).toBe(false);
+    expect(initJson.config.runner.configured).toBe(true);
+    expect(initJson.config.runner.provider).toBe("openai");
+    expect(initJson.config.runner.apiKeyEnv).toBe("MY_GATEWAY_KEY");
+    expect(initJson.config.runner.apiKeyConfigured).toBe(false);
+
+    // Put key in <zimoHome>/.env and verify autoload + redaction + shell precedence
+    const secretFromFile = "sk-secret-from-dotenv-file-999";
+    const secretFromShell = "sk-secret-from-shell-override-888";
+    fs.writeFileSync(
+      path.join(zimoHome, ".env"),
+      `# Zimo local secrets\nMY_GATEWAY_KEY="${secretFromFile}"\n`,
+      "utf8",
+    );
+
+    const loadedFromDotEnv = loadZimoConfig({ zimoHome, env: {} });
+    expect(loadedFromDotEnv.envFileExists).toBe(true);
+    expect(loadedFromDotEnv.apiKeyConfigured).toBe(true);
+    expect(JSON.stringify(loadedFromDotEnv)).not.toContain(secretFromFile);
+    expect(
+      resolveRunnerApiKey(
+        loadedFromDotEnv.runner,
+        resolveEffectiveZimoEnv(zimoHome, {}).effectiveEnv,
+      ),
+    ).toBe(secretFromFile);
+
+    const redacted = redactConfigForDisplay(loadedFromDotEnv);
+    expect(JSON.stringify(redacted)).not.toContain(secretFromFile);
+
+    // Shell env must override .env
+    const loadedWithShell = loadZimoConfig({
+      zimoHome,
+      env: { MY_GATEWAY_KEY: secretFromShell },
+    });
+    expect(
+      resolveRunnerApiKey(
+        loadedWithShell.runner,
+        resolveEffectiveZimoEnv(zimoHome, { MY_GATEWAY_KEY: secretFromShell })
+          .effectiveEnv,
+      ),
+    ).toBe(secretFromShell);
   });
 });

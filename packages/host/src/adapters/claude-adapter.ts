@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
+import type * as acp from "@agentclientprotocol/sdk";
 import type {
   AcpCapabilities,
   AuthStatus,
+  ExecutionMode,
   WorkerAdapter,
   WorkerDispatchRequest,
   WorkerHooks,
@@ -11,7 +13,11 @@ import type {
   WorkerRunHandle,
   WorkerTransport,
 } from "@zimo/protocol";
-import { AcpRunner, probeAcpAgent } from "./acp-client.js";
+import {
+  AcpRunner,
+  probeAcpAgent,
+  selectDefaultAcpMode,
+} from "./acp-client.js";
 import {
   extractUsageFromObject,
   NativeCliRunner,
@@ -113,6 +119,27 @@ export function parseClaudeStreamEvent(
   }
 
   return { sessionId };
+}
+
+/**
+ * Selects a safe ACP session mode for `@agentclientprotocol/claude-agent-acp`.
+ * In `read-only` mode, Claude's `"plan"` mode triggers an interactive `ExitPlanMode`
+ * (`kind: "switch_mode"`, "Approve Plan") permission loop that aborts with `cancelled`
+ * when non-interactive clients reject mode switching. Using `"default"` keeps Claude
+ * answering directly while `evaluateAcpPermission` strictly blocks every mutating tool.
+ */
+export function selectClaudeAcpMode(
+  modes: acp.SessionModeState,
+  executionMode: ExecutionMode,
+): string | null {
+  const candidates = modes.availableModes ?? [];
+  if (executionMode === "read-only") {
+    const defaultMode = candidates.find((m) => m.id === "default");
+    if (defaultMode) {
+      return defaultMode.id;
+    }
+  }
+  return selectDefaultAcpMode(modes, executionMode);
 }
 
 export class ClaudeWorkerAdapter implements WorkerAdapter {
@@ -290,6 +317,7 @@ export class ClaudeWorkerAdapter implements WorkerAdapter {
           command: acpBin.command,
           args: [...acpBin.argsPrefix],
           env: this.env,
+          selectSessionMode: selectClaudeAcpMode,
         },
         { ...req, workspace: realWorkspace },
         hooks,

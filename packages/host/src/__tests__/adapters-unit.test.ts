@@ -13,6 +13,7 @@ import { buildAgyAcpArgs, buildAgyNativeArgs } from "../adapters/agy-adapter.js"
 import {
   buildClaudeNativeArgs,
   parseClaudeStreamEvent,
+  selectClaudeAcpMode,
 } from "../adapters/claude-adapter.js";
 import {
   buildCodexNativeExecArgs,
@@ -31,6 +32,8 @@ import {
   extractUsageFromObject,
   finalizeUsage,
   isPathInsideWorkspace,
+  resolveClaudeCodeAcpBinary,
+  resolveCodexAcpBinary,
   spawnProcess,
   terminateProcessTree,
 } from "../adapters/process-utils.js";
@@ -557,5 +560,28 @@ rl.on("line", async (line) => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("selects 'default' mode for Claude ACP in read-only mode to avoid ExitPlanMode cancel loop", () => {
+    const modes = {
+      currentModeId: "bypassPermissions",
+      availableModes: [
+        { id: "default", name: "Default" },
+        { id: "acceptEdits", name: "Accept Edits" },
+        { id: "plan", name: "Plan" },
+        { id: "bypassPermissions", name: "Bypass Permissions" },
+      ],
+    };
+    expect(selectClaudeAcpMode(modes, "read-only")).toBe("default");
+    expect(selectClaudeAcpMode(modes, "workspace-write")).toBe("acceptEdits");
+  });
+
+  it("resolves official @agentclientprotocol codex-acp and claude-agent-acp entrypoints", () => {
+    const codexAcp = resolveCodexAcpBinary();
+    const claudeAcp = resolveClaudeCodeAcpBinary();
+    expect(codexAcp?.resolvedPath).toContain("@agentclientprotocol");
+    expect(codexAcp?.resolvedPath).toContain("codex-acp");
+    expect(claudeAcp?.resolvedPath).toContain("@agentclientprotocol");
+    expect(claudeAcp?.resolvedPath).toContain("claude-agent-acp");
   });
 });

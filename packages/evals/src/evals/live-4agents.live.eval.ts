@@ -54,7 +54,7 @@ const LiveFourAgentTransportJudge = createJudge<ZimoEvalInput, ZimoEvalOutput>(
     const byWorker = new Map(output.dispatches.map((d) => [d.worker, d]));
     const expected: Record<WorkerName, string> = {
       agy: "acp",
-      codex: "native-cli",
+      codex: "acp",
       claude: "acp",
       grok: "acp",
     };
@@ -86,7 +86,7 @@ const LiveFourAgentTransportJudge = createJudge<ZimoEvalInput, ZimoEvalOutput>(
       score: passed ? 1 : 0,
       metadata: {
         rationale: passed
-          ? "All 4 live agents succeeded with expected transports (agy=acp, codex=native-cli, claude=acp, grok=acp)."
+          ? "All 4 live agents succeeded over ACP v1 (agy=acp, codex=acp, claude=acp, grok=acp)."
           : issues.join("; "),
       },
     };
@@ -474,10 +474,10 @@ describeEval(
           reason: `gateBlocked=${String(out.approvalGateBlocked)}(${String(out.approvalGateErrorCode)}), decided=${String(out.approvalDecidedStatus)}`,
         },
         {
-          name: "codex-native-cli-implement-succeeded",
+          name: "codex-acp-implement-succeeded",
           passed:
             codexDisp?.status === "SUCCEEDED" &&
-            codexDisp.transport === "native-cli" &&
+            codexDisp.transport === "acp" &&
             codexDisp.planVersion === 1 &&
             codexDisp.approvalId === out.approval?.approvalId,
           score: codexDisp?.status === "SUCCEEDED" ? 1 : 0,
@@ -522,7 +522,7 @@ describeEval(
             traceSummary!.runIds.length === 1 &&
             traceSummary!.dispatchIds.length === 4 &&
             traceSummary!.perWorker["agy"]?.primaryTransport === "acp" &&
-            traceSummary!.perWorker["codex"]?.primaryTransport === "native-cli" &&
+            traceSummary!.perWorker["codex"]?.primaryTransport === "acp" &&
             traceSummary!.perWorker["claude"]?.primaryTransport === "acp" &&
             traceSummary!.perWorker["grok"]?.primaryTransport === "acp",
           score: traceSummary?.dispatchIds.length === 4 ? 1 : 0,
@@ -567,7 +567,7 @@ describeEval(
         baseName: "live-eval-report",
         traceSummaries: traceSummary ? [traceSummary] : [],
         notes: [
-          "Live 4-agent E2E executed through REAL PiRunner -> REAL stdio JSON-RPC -> REAL zimo-host (no --mock-workers) -> REAL AGY (ACP), Codex (native-cli), Claude Code (ACP), and Grok Build (ACP).",
+          "Live 4-agent E2E executed through REAL PiRunner -> REAL stdio JSON-RPC -> REAL zimo-host (no --mock-workers) -> REAL AGY (ACP), Codex (ACP), Claude Code (ACP), and Grok Build (ACP).",
           "Isolated temp copy of fixtures/sample-ts-repo had clamp stripped prior to execution so AGY planned and Codex genuinely implemented clamp + unit tests from scratch; repository fixtures/sample-ts-repo remained untouched.",
           `Independent verification: typecheck=${String(independentTypecheck.passed)}, vitest=${String(independentVitest.passed)}, gitStatus="${gitEvidence.statusShort.replace(/\r?\n/g, ", ")}".`,
         ],
@@ -604,7 +604,7 @@ describeEval(
       expect(out.approvalDecidedStatus).toBe("APPROVED");
 
       expect(agyDisp?.transport).toBe("acp");
-      expect(codexDisp?.transport).toBe("native-cli");
+      expect(codexDisp?.transport).toBe("acp");
       expect(claudeDisp?.transport).toBe("acp");
       expect(claudeDisp?.nativeSessionId).toBeTruthy();
       expect(grokDisp?.transport).toBe("acp");
@@ -621,7 +621,7 @@ describeEval(
       expect(traceSummary!.runIds).toEqual([runId]);
       expect(traceSummary!.dispatchIds).toHaveLength(4);
       expect(traceSummary!.perWorker["agy"]?.primaryTransport).toBe("acp");
-      expect(traceSummary!.perWorker["codex"]?.primaryTransport).toBe("native-cli");
+      expect(traceSummary!.perWorker["codex"]?.primaryTransport).toBe("acp");
       expect(traceSummary!.perWorker["claude"]?.primaryTransport).toBe("acp");
       expect(traceSummary!.perWorker["grok"]?.primaryTransport).toBe("acp");
     });

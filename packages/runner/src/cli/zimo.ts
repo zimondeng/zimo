@@ -14,8 +14,12 @@ import {
 import { PiRunner } from "../agent/pi-runner.js";
 import { checkProxyEnvironment } from "../agent/provider.js";
 import {
+  DEFAULT_LLM_API_KEY_ENV,
+  defaultProviderApiKeyEnv,
+  initZimoConfig,
   loadZimoConfig,
   redactConfigForDisplay,
+  resolveEffectiveZimoEnv,
   resolveZimoHome,
   type LoadedZimoConfig,
 } from "../config/config.js";
@@ -45,6 +49,10 @@ const VALUE_FLAGS = new Set([
   "workspace",
   "zimo-home",
   "allowed-workspace",
+  "provider",
+  "model",
+  "base-url",
+  "api-key-env",
   "worker",
   "role",
   "workflow",
@@ -121,6 +129,7 @@ function printHelp(write: (s: string) => void): void {
       "zimo — Local CLI for Zimo Agent Orchestration",
       "",
       "Usage:",
+      "  zimo init [--workspace <dir>] [--provider <name>] [--model <id>] [--base-url <url>] [--api-key-env <ENV>] [--overwrite] [--json]",
       "  zimo doctor [--zimo-home <dir>] [--json]",
       "  zimo chat [--workspace <dir>] [--zimo-home <dir>]",
       '  zimo run "<prompt>" --workspace <dir> [--no-plan] [--worker <agy|codex|claude|grok>] [--role <role>] [--workflow <plan-then-code|single>] [--direct] [--json]',
@@ -337,6 +346,11 @@ export async function runZimoCli(
   const zimoHomeFlag = getFlag(parsed, "zimo-home");
   const extraAllowedWorkspaces = getFlagAll(parsed, "allowed-workspace");
 
+  // `init` writes <zimoHome>/config.json (never stores plaintext secrets) without spawning Host.
+  if (command === "init") {
+    return handleInit(parsed, env, cwd, jsonOutput, writeOut, writeErr);
+  }
+
   // `trace` reads local trace.jsonl directly without needing to spawn Host.
   if (command === "trace") {
     const runId = restArgs[0];
@@ -400,6 +414,7 @@ export async function runZimoCli(
   }
 
   const makeHostClient = createClientFactory(deps, loadedConfig, parsed);
+  const { effectiveEnv } = resolveEffectiveZimoEnv(loadedConfig.zimoHome, env);
 
   try {
     switch (command) {
@@ -407,7 +422,7 @@ export async function runZimoCli(
         return await handleDoctor(
           makeHostClient,
           loadedConfig,
-          env,
+          effectiveEnv,
           jsonOutput,
           writeOut,
         );
@@ -459,7 +474,7 @@ export async function runZimoCli(
           loadedConfig,
           restArgs,
           parsed,
-          env,
+          effectiveEnv,
           cwd,
           jsonOutput,
           writeOut,
@@ -472,7 +487,7 @@ export async function runZimoCli(
           loadedConfig,
           parsed,
           deps,
-          env,
+          effectiveEnv,
           cwd,
           writeOut,
           writeErr,
@@ -496,6 +511,88 @@ export async function runZimoCli(
     writeErr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
     return 1;
   }
+}
+
+function handleInit(
+  parsed: ParsedArgs,
+  env: NodeJS.ProcessEnv,
+  cwd: () => string,
+  jsonOutput: boolean,
+  writeOut: (s: string) => void,
+  writeErr: (s: string) => void,
+): number {
+  const zimoHomeFlag = getFlag(parsed, "zimo-home");
+  const zimoHome = resolveZimoHome(zimoHomeFlag, env);
+  const workspaces = [
+    ...getFlagAll(parsed, "workspace"),
+    ...getFlagAll(parsed, "allowed-workspace"),
+  ];
+  const resolvedWorkspaces =
+    workspaces.length > 0 ? workspaces.map((w) => path.resolve(w)) : [path.resolve(cwd())];
+
+  const provider = getFlag(parsed, "provider")?.trim();
+  const model = getFlag(parsed, "model")?.trim();
+  const baseUrl = getFlag(parsed, "base-url")?.trim();
+  const apiKeyEnv = getFlag(parsed, "api-key-env")?.trim();
+  const overwrite = parsed.booleans.has("overwrite");
+
+  if ((provider && !model) || (!provider && model)) {
+    writeErr(
+      "Argument error: --provider and --model must be specified together (e.g. --provider openai --model gpt-5.2).\n",
+    );
+    return 2;
+  }
+
+  const runner =
+    provider && model
+      ? {
+          provider,
+          model,
+          ...(baseUrl ? { baseUrl } : {}),
+          apiKeyEnv:
+            apiKeyEnv ??
+            defaultProviderApiKeyEnv(provider) ??
+            DEFAULT_LLM_API_KEY_ENV,
+        }
+      : undefined;
+
+  const initRes = initZimoConfig({
+    zimoHome,
+    env,
+    allowedWorkspaces: resolvedWorkspaces,
+    ...(runner ? { runner } : {}),
+    overwrite,
+  });
+
+  const reloaded = loadZimoConfig({ zimoHome, env });
+  const redacted = redactConfigForDisplay(reloaded);
+
+  if (jsonOutput) {
+    writeOut(
+      `${JSON.stringify({ created: initRes.created, overwritten: overwrite, config: redacted }, null, 2)}\n`,
+    );
+    return 0;
+  }
+
+  const lines: string[] = [
+    `Zimo Init (${initRes.created ? "created" : "existing config preserved — pass --overwrite to replace"})`,
+    `  ZIMO_HOME:         ${redacted.zimoHome}`,
+    `  config.json:       ${redacted.configPath}`,
+    `  .env file:         ${redacted.envFilePath} (${redacted.envFileExists ? "exists" : "optional — put API key env vars here"})`,
+    `  AllowedWorkspaces: ${redacted.allowedWorkspaces.join(", ") || "(none)"}`,
+    `  Runner LLM:        ${
+      redacted.runner.configured
+        ? `${redacted.runner.provider}/${redacted.runner.model}${redacted.runner.baseUrl ? ` @ ${redacted.runner.baseUrl}` : ""} (apiKeyEnv=${redacted.runner.apiKeyEnv}, apiKeyConfigured=${String(redacted.runner.apiKeyConfigured)})`
+        : "not configured yet — run `zimo init --overwrite --provider <name> --model <id> [--base-url <url>] [--api-key-env <ENV>]`"
+    }`,
+  ];
+  if (redacted.runner.configured && !redacted.runner.apiKeyConfigured && redacted.runner.apiKeyEnv) {
+    lines.push(
+      `  Next step:         Set ${redacted.runner.apiKeyEnv} in your shell or in ${redacted.envFilePath} (plaintext keys are never written to config.json).`,
+    );
+  }
+  writeOut(`${lines.join("\n")}\n`);
+  return 0;
 }
 
 async function handleDoctor(
@@ -550,11 +647,12 @@ async function handleDoctor(
     `  Node.js:           v${nodeVersion} (${nodeMajor >= 24 ? "OK" : "REQUIRES >= 24"})`,
     `  node:sqlite:       ${sqliteCheck.available ? "OK" : `UNAVAILABLE (${sqliteCheck.error ?? "unknown"})`}`,
     `  ZIMO_HOME:         ${redacted.zimoHome}`,
-    `  config.json:       ${redacted.configPath} (${redacted.configFileExists ? "exists" : "not created yet"})`,
+    `  config.json:       ${redacted.configPath} (${redacted.configFileExists ? "exists" : "not created yet — run `zimo init`"})`,
+    `  .env:              ${redacted.envFilePath} (${redacted.envFileExists ? "loaded" : "not present"})`,
     `  Runner LLM:        ${
       redacted.runner.configured
         ? `${redacted.runner.provider}/${redacted.runner.model}${redacted.runner.baseUrl ? ` @ ${redacted.runner.baseUrl}` : ""} (apiKeyEnv=${redacted.runner.apiKeyEnv}, apiKeyConfigured=${String(redacted.runner.apiKeyConfigured)})`
-        : "not configured (set ZIMO_LLM_PROVIDER + ZIMO_LLM_MODEL or use `zimo run --direct`)"
+        : "not configured (run `zimo init --provider <p> --model <m>`, set ZIMO_LLM_*, or use `zimo run --direct`)"
     }`,
     `  AllowedWorkspaces: ${
       redacted.allowedWorkspaces.length > 0

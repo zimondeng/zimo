@@ -20,9 +20,9 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "^0.119.2",
+    "@agentclientprotocol/codex-acp": "^2.18.0",
     "@agentclientprotocol/sdk": "^2.16.1",
-    "@zed-industries/claude-code-acp": "^0.16.2",
-    "@zed-industries/codex-acp": "^0.16.0",
     "@zimo/protocol": "workspace:*",
     "zod": "^4.6.7"
   }
