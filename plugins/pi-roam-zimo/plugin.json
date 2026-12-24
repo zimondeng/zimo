@@ -1,0 +1,9 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "zimo.orchestrator",
+	"version": "0.1.0",
+	"title": "Zimo",
+	"description": "Multi-agent ACP orchestrator (AGY, Codex, Claude Code, Grok) with human plan approvals, traces, and evals via zimo-host.",
+	"icon": "lan",
+	"default": "on"
+}
