@@ -1,0 +1,561 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type * as acp from "@agentclientprotocol/sdk";
+import type { WorkerDispatchRequest } from "@zimo/protocol";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  AcpRunner,
+  evaluateAcpPermission,
+  selectDefaultAcpMode,
+} from "../adapters/acp-client.js";
+import { buildAgyAcpArgs, buildAgyNativeArgs } from "../adapters/agy-adapter.js";
+import {
+  buildClaudeNativeArgs,
+  parseClaudeStreamEvent,
+} from "../adapters/claude-adapter.js";
+import {
+  buildCodexNativeExecArgs,
+  parseCodexJsonEvent,
+} from "../adapters/codex-adapter.js";
+import {
+  buildGrokAcpArgs,
+  buildGrokNativeArgs,
+  parseGrokStreamEvent,
+} from "../adapters/grok-adapter.js";
+import {
+  assertPathInsideWorkspace,
+  buildWindowsTaskkillArgs,
+  createNdjsonLineParser,
+  extractSessionIdFromObject,
+  extractUsageFromObject,
+  finalizeUsage,
+  isPathInsideWorkspace,
+  spawnProcess,
+  terminateProcessTree,
+} from "../adapters/process-utils.js";
+import {
+  createDefaultWorkerAdapterList,
+  createDefaultWorkerAdapters,
+} from "../adapters/registry.js";
+
+const SAMPLE_OPTIONS: acp.PermissionOption[] = [
+  { optionId: "allow_1", name: "Allow once", kind: "allow_once" },
+  { optionId: "allow_all", name: "Allow always", kind: "allow_always" },
+  { optionId: "reject_1", name: "Reject once", kind: "reject_once" },
+];
+
+function makePermReq(
+  toolCall: Partial<acp.ToolCallUpdate>,
+  options: acp.PermissionOption[] = SAMPLE_OPTIONS,
+): acp.RequestPermissionRequest {
+  return {
+    sessionId: "sess_test",
+    toolCall: {
+      toolCallId: "tc_1",
+      ...toolCall,
+    },
+    options,
+  };
+}
+
+function makeDispatchReq(
+  workspace: string,
+  overrides: Partial<WorkerDispatchRequest> = {},
+): WorkerDispatchRequest {
+  return {
+    dispatchId: "disp_unit_1",
+    taskId: "task_unit_1",
+    role: "developer",
+    mode: "read-only",
+    workspace,
+    prompt: "Check repo",
+    timeoutMs: 30_000,
+    artifactDir: workspace,
+    ...overrides,
+  };
+}
+
+describe("ACP permission guard & mode selection", () => {
+  let workspace: string;
+  let outsideDir: string;
+
+  beforeEach(() => {
+    workspace = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-ws-"));
+    outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-outside-"));
+    fs.writeFileSync(path.join(workspace, "index.ts"), "export const x = 1;\n");
+    fs.writeFileSync(path.join(outsideDir, "secret.txt"), "secret\n");
+  });
+
+  afterEach(() => {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  it("allows read/search/think/fetch inside workspace in read-only mode", () => {
+    for (const kind of ["read", "search", "think", "fetch"] as const) {
+      const decision = evaluateAcpPermission(
+        makePermReq({
+          kind,
+          title: `Tool ${kind}`,
+          locations: [{ path: path.join(workspace, "index.ts") }],
+        }),
+        { mode: "read-only", workspace },
+      );
+      expect(decision.allowed).toBe(true);
+      expect(decision.response.outcome).toEqual({
+        outcome: "selected",
+        optionId: "allow_1",
+      });
+    }
+  });
+
+  it("rejects edit, delete, move, execute, switch_mode in read-only mode", () => {
+    for (const kind of [
+      "edit",
+      "delete",
+      "move",
+      "execute",
+      "switch_mode",
+    ] as const) {
+      const decision = evaluateAcpPermission(
+        makePermReq({
+          kind,
+          title: `Tool ${kind}`,
+          locations: [{ path: path.join(workspace, "index.ts") }],
+        }),
+        { mode: "read-only", workspace },
+      );
+      expect(decision.allowed).toBe(false);
+      expect(decision.response.outcome).toEqual({
+        outcome: "selected",
+        optionId: "reject_1",
+      });
+    }
+  });
+
+  it("rejects paths outside workspace even in read-only or workspace-write mode", () => {
+    const outsideFile = path.join(outsideDir, "secret.txt");
+    const readDecision = evaluateAcpPermission(
+      makePermReq({
+        kind: "read",
+        locations: [{ path: outsideFile }],
+      }),
+      { mode: "read-only", workspace },
+    );
+    expect(readDecision.allowed).toBe(false);
+    expect(readDecision.reason).toContain("path_outside_workspace");
+
+    const writeDecision = evaluateAcpPermission(
+      makePermReq({
+        kind: "edit",
+        rawInput: { file_path: path.join(workspace, "..", path.basename(outsideDir), "secret.txt") },
+      }),
+      { mode: "workspace-write", workspace },
+    );
+    expect(writeDecision.allowed).toBe(false);
+    expect(writeDecision.reason).toContain("path_outside_workspace");
+  });
+
+  it("allows scoped edits and tests inside workspace in workspace-write mode", () => {
+    const editDecision = evaluateAcpPermission(
+      makePermReq({
+        kind: "edit",
+        locations: [{ path: path.join(workspace, "index.ts") }],
+      }),
+      { mode: "workspace-write", workspace },
+    );
+    expect(editDecision.allowed).toBe(true);
+
+    const execDecision = evaluateAcpPermission(
+      makePermReq({
+        kind: "execute",
+        title: "Run tests",
+        rawInput: { command: "pnpm test", cwd: workspace },
+      }),
+      { mode: "workspace-write", workspace },
+    );
+    expect(execDecision.allowed).toBe(true);
+  });
+
+  it("rejects git push, destructive commands, and global config writes in workspace-write mode", () => {
+    const forbiddenCommands = [
+      "git push origin main",
+      "git merge main",
+      "git reset --hard HEAD~1",
+      "rm -rf /tmp/foo",
+      "Remove-Item -Recurse -Force C:\\temp",
+      "echo x >> ~/.codex/config.toml",
+    ];
+    for (const command of forbiddenCommands) {
+      const decision = evaluateAcpPermission(
+        makePermReq({
+          kind: "execute",
+          rawInput: { command, cwd: workspace },
+        }),
+        { mode: "workspace-write", workspace },
+      );
+      expect(decision.allowed, `Expected "${command}" to be blocked`).toBe(false);
+      expect(decision.response.outcome).toEqual({
+        outcome: "selected",
+        optionId: "reject_1",
+      });
+    }
+  });
+
+  it("returns cancelled outcome when no reject option exists", () => {
+    const decision = evaluateAcpPermission(
+      makePermReq(
+        { kind: "edit" },
+        [{ optionId: "only_allow", name: "Allow", kind: "allow_once" }],
+      ),
+      { mode: "read-only", workspace },
+    );
+    expect(decision.allowed).toBe(false);
+    expect(decision.response.outcome).toEqual({ outcome: "cancelled" });
+  });
+
+  it("selects safe ACP session modes and avoids bypass/danger modes", () => {
+    const modes: acp.SessionModeState = {
+      currentModeId: "default",
+      availableModes: [
+        { id: "bypassPermissions", name: "Bypass Permissions" },
+        { id: "plan", name: "Plan Mode" },
+        { id: "acceptEdits", name: "Accept Edits" },
+      ],
+    };
+    expect(selectDefaultAcpMode(modes, "read-only")).toBe("plan");
+    expect(selectDefaultAcpMode(modes, "workspace-write")).toBe("acceptEdits");
+  });
+});
+
+describe("Workspace path containment", () => {
+  let root: string;
+  let sibling: string;
+
+  beforeEach(() => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-path-"));
+    root = path.join(base, "repo");
+    sibling = path.join(base, "repo-evil");
+    fs.mkdirSync(root, { recursive: true });
+    fs.mkdirSync(sibling, { recursive: true });
+  });
+
+  afterEach(() => {
+    fs.rmSync(path.dirname(root), { recursive: true, force: true });
+  });
+
+  it("allows existing and not-yet-created files inside workspace and blocks escapes", () => {
+    expect(isPathInsideWorkspace(path.join(root, "src", "new.ts"), root)).toBe(true);
+    expect(assertPathInsideWorkspace(path.join(root, "a.txt"), root)).toContain("a.txt");
+
+    expect(isPathInsideWorkspace(path.join(sibling, "pwn.txt"), root)).toBe(false);
+    expect(isPathInsideWorkspace(path.join(root, "..", "repo-evil", "pwn.txt"), root)).toBe(false);
+    expect(() =>
+      assertPathInsideWorkspace(path.join(sibling, "pwn.txt"), root),
+    ).toThrow(/escapes allowed workspace/i);
+  });
+});
+
+describe("NDJSON, usage, and event parsing", () => {
+  it("parses chunked NDJSON safely without crashing on non-JSON lines", () => {
+    const objects: Record<string, unknown>[] = [];
+    const rawNonJson: string[] = [];
+    const parser = createNdjsonLineParser(
+      (obj) => objects.push(obj),
+      (line) => rawNonJson.push(line),
+    );
+
+    parser.push('{"type":"init","session_id":"s1"}\r\nnot-json-warning\n{"type":"do');
+    parser.push('ne","ok":true}\n');
+    parser.flush();
+
+    expect(objects).toHaveLength(2);
+    expect(extractSessionIdFromObject(objects[0])).toBe("s1");
+    expect(rawNonJson).toEqual(["not-json-warning"]);
+  });
+
+  it("extracts real usage without fabricating zero values when absent", () => {
+    const codexUsage = extractUsageFromObject({
+      type: "turn.completed",
+      usage: {
+        input_tokens: 17948,
+        cached_input_tokens: 3840,
+        cache_write_input_tokens: 0,
+        output_tokens: 9,
+      },
+    });
+    expect(codexUsage).toEqual({
+      inputTokens: 17948,
+      outputTokens: 9,
+      cacheTokens: 3840,
+      costUsd: null,
+      source: "worker_cli",
+      reason: null,
+    });
+
+    const claudeUsage = extractUsageFromObject({
+      type: "result",
+      total_cost_usd: 0.0125,
+      usage: {
+        input_tokens: 1200,
+        output_tokens: 350,
+        cache_read_input_tokens: 800,
+        cache_creation_input_tokens: 200,
+      },
+    });
+    expect(claudeUsage).toEqual({
+      inputTokens: 1200,
+      outputTokens: 350,
+      cacheTokens: 1000,
+      costUsd: 0.0125,
+      source: "worker_cli",
+      reason: null,
+    });
+
+    expect(extractUsageFromObject({ type: "ping" })).toBeNull();
+    expect(finalizeUsage(null, "acp_usage_not_exposed")).toEqual({
+      inputTokens: null,
+      outputTokens: null,
+      cacheTokens: null,
+      costUsd: null,
+      source: "unavailable",
+      reason: "acp_usage_not_exposed",
+    });
+  });
+
+  it("parses Codex, Claude, and Grok native CLI events accurately", () => {
+    expect(
+      parseCodexJsonEvent({ type: "thread.started", thread_id: "thr_123" }),
+    ).toEqual({ sessionId: "thr_123" });
+    expect(
+      parseCodexJsonEvent({
+        type: "item.completed",
+        item: { type: "agent_message", text: "ZIMO_SMOKE_OK", phase: "final_answer" },
+      }),
+    ).toEqual({ outputText: "ZIMO_SMOKE_OK", isFinal: true });
+
+    expect(
+      parseClaudeStreamEvent({
+        type: "assistant",
+        session_id: "cl_1",
+        message: {
+          model: "claude-sonnet-4-6",
+          content: [{ type: "text", text: "ZIMO_SMOKE_OK" }],
+        },
+      }),
+    ).toMatchObject({
+      sessionId: "cl_1",
+      model: "claude-sonnet-4-6",
+      chunkText: "ZIMO_SMOKE_OK",
+    });
+
+    // Grok thinking deltas must NOT leak into outputText
+    expect(
+      parseGrokStreamEvent({
+        type: "thinking",
+        subtype: "delta",
+        text: "internal chain of thought",
+        session_id: "gk_1",
+      }),
+    ).toEqual({ sessionId: "gk_1" });
+    expect(
+      parseGrokStreamEvent({
+        type: "result",
+        session_id: "gk_1",
+        result: "ZIMO_SMOKE_OK",
+      }),
+    ).toMatchObject({
+      sessionId: "gk_1",
+      finalOutput: "ZIMO_SMOKE_OK",
+    });
+  });
+});
+
+describe("Command builders & registry", () => {
+  it("builds safe args for all 4 adapters", () => {
+    const reqRo = makeDispatchReq("/repo", { mode: "read-only" });
+    const reqRw = makeDispatchReq("/repo", {
+      mode: "workspace-write",
+      nativeSessionId: "sess_42",
+    });
+
+    expect(buildAgyAcpArgs("/repo")).toEqual(["acp", "--stdio", "--add-dir", "/repo"]);
+    expect(buildAgyNativeArgs(reqRo)).toContain("--no-server");
+    expect(buildAgyNativeArgs(reqRo)).toContain("plan");
+    expect(buildAgyNativeArgs(reqRw)).toContain("accept-edits");
+    expect(buildAgyNativeArgs(reqRw)).toContain("--resume");
+
+    const codexRo = buildCodexNativeExecArgs(reqRo, "/tmp/last.txt");
+    expect(codexRo).toContain("read-only");
+    expect(codexRo).not.toContain("danger-full-access");
+    expect(codexRo.at(-1)).toBe("-");
+
+    const codexResume = buildCodexNativeExecArgs(reqRw, "/tmp/last.txt");
+    expect(codexResume.slice(0, 2)).toEqual(["exec", "resume"]);
+    expect(codexResume).toContain("sess_42");
+
+    const claudeRo = buildClaudeNativeArgs(reqRo);
+    expect(claudeRo).toContain("--verbose");
+    expect(claudeRo).toContain("--permission-prompts");
+    expect(claudeRo).toContain("none");
+    expect(claudeRo).toContain("plan");
+
+    const claudeRw = buildClaudeNativeArgs(reqRw);
+    expect(claudeRw).toContain("acceptEdits");
+    expect(claudeRw).toContain("--resume");
+
+    expect(buildGrokAcpArgs()).toEqual(["agent", "--no-leader", "stdio"]);
+    expect(buildGrokNativeArgs(reqRo)).toContain("--no-memory");
+    expect(buildGrokNativeArgs(reqRw)).toContain("-r");
+  });
+
+  it("creates all 4 default adapters from registry", () => {
+    const map = createDefaultWorkerAdapters({ preferAcp: false });
+    expect(Object.keys(map).sort()).toEqual(["agy", "claude", "codex", "grok"]);
+    expect(map.agy.transport).toBe("native-cli");
+    expect(map.codex.transport).toBe("native-cli");
+    expect(map.claude.transport).toBe("native-cli");
+    expect(map.grok.transport).toBe("native-cli");
+
+    const list = createDefaultWorkerAdapterList();
+    expect(list.map((a) => a.name)).toEqual(["agy", "codex", "claude", "grok"]);
+  });
+});
+
+describe("Windows process kill helper & real AcpRunner stdio loop", () => {
+  it("formats taskkill arguments correctly and terminates a live child process cleanly", async () => {
+    expect(buildWindowsTaskkillArgs(9876)).toEqual(["/PID", "9876", "/T", "/F"]);
+
+    const sleeper = spawnProcess(process.execPath, [
+      "-e",
+      "setInterval(() => {}, 1000);",
+    ]);
+    expect(sleeper.pid).toBeTruthy();
+
+    await terminateProcessTree(sleeper.pid, sleeper, 200);
+    expect(sleeper.exitCode !== null || sleeper.signalCode !== null).toBe(true);
+  });
+
+  it("executes full ACP stdio session with permission guard and fs containment", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-acp-fake-"));
+    const sampleFile = path.join(tmpDir, "data.txt");
+    fs.writeFileSync(sampleFile, "hello from workspace\n", "utf8");
+
+    const fakeAgentScript = path.join(tmpDir, "fake-acp-agent.mjs");
+    fs.writeFileSync(
+      fakeAgentScript,
+      `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let nextId = 100;
+const pending = new Map();
+
+function askClient(method, params) {
+  const id = nextId++;
+  return new Promise((resolve) => {
+    pending.set(id, resolve);
+    send({ jsonrpc: "2.0", id, method, params });
+  });
+}
+
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === undefined) {
+    const resolver = pending.get(msg.id);
+    if (resolver) {
+      pending.delete(msg.id);
+      resolver(msg);
+    }
+    return;
+  }
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "fake-acp", version: "1.0.0" },
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } },
+      },
+    });
+  } else if (msg.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "fake_sess_1" },
+    });
+  } else if (msg.method === "session/prompt") {
+    const readResp = await askClient("fs/read_text_file", {
+      sessionId: "fake_sess_1",
+      path: ${JSON.stringify(sampleFile)},
+    });
+    const denyWrite = await askClient("session/request_permission", {
+      sessionId: "fake_sess_1",
+      toolCall: { toolCallId: "tc_edit", kind: "edit", title: "Edit file" },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "fake_sess_1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: readResp.result.content.trim() + "|" + denyWrite.result.outcome.optionId,
+          },
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { stopReason: "end_turn" },
+    });
+  }
+});
+`,
+      "utf8",
+    );
+
+    try {
+      const runner = new AcpRunner();
+      const chunks: string[] = [];
+      const handle = await runner.dispatch(
+        {
+          worker: "agy",
+          command: process.execPath,
+          args: [fakeAgentScript],
+        },
+        makeDispatchReq(tmpDir, { mode: "read-only" }),
+        {
+          onStarted: () => {},
+          onProgress: (c) => chunks.push(c),
+        },
+      );
+      const res = await handle.done;
+      expect(res.status).toBe("SUCCEEDED");
+      expect(res.transport).toBe("acp");
+      expect(res.nativeSessionId).toBe("fake_sess_1");
+      expect(res.outputText).toBe("hello from workspace|deny");
+      expect(chunks.join("")).toBe("hello from workspace|deny");
+      expect(res.usage).toEqual({
+        inputTokens: null,
+        outputTokens: null,
+        cacheTokens: null,
+        costUsd: null,
+        source: "unavailable",
+        reason: "acp_usage_not_exposed",
+      });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

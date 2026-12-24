@@ -87,3 +87,39 @@
 3. **`claude -p --output-format stream-json` 参数要求**：确认该组合在 `2.1.358` 下是否要求同时传递 `--verbose`。
 4. **Windows 非交互退出与取消行为**：各 CLI 的退出码规范、权限拒绝时是否非阻塞失败（避免卡在交互式 prompt）、以及 `taskkill /PID <pid> /T /F` 取消后是否完全释放子进程树。
 5. **`agy --print` 与共享服务器生命周期**：确认 `agy --print` 是否会拉起共享 `agy server`，以及是否需要固定传 `--no-server` 以保证单次任务进程可干净取消与回收。
+
+---
+
+## 6. M3 真实有界 Smoke Test 与 ACP 协议实测结果（已实测）
+
+> 实测日期：2026-12-24（北京时间）  
+> 实测环境：Windows / PowerShell 5.1，`HTTP_PROXY=http://127.0.0.1:10808`、`HTTPS_PROXY=http://127.0.0.1:10808`、`NODE_USE_ENV_PROXY=1`  
+> 实测协议栈：`@agentclientprotocol/sdk@2.16.1`（`acp.client` + `acp.ndJsonStream`）+ `packages/host/src/adapters/*`  
+> 实测任务：隔离临时目录（含 `README.txt`），只读模式（`mode: "read-only"`），Prompt 为 `"Reply with exactly the token ZIMO_SMOKE_OK and nothing else."`，超时 90s。
+
+### 6.1 四个真实 Adapter 实测矩阵
+
+| Worker | 实际生效传输 (`transport`) | 探测状态 (`available` / `authStatus`) | ACP 能力（实测 `initialize`） | `outputText` | `nativeSessionId` | 实测 `usage`（严格诚实上报） | 耗时 / 退出码 / 孤儿进程 |
+|---|---|---|---|---|---|---|---|
+| **AGY** (`1.6.4`) | **`acp`**（`agy acp --stdio --add-dir <ws>`） | `true` / `authenticated` | `protocolVersion: 1`, `loadSession: true`, `resumeSession: true`, `forkSession: true` | `ZIMO_SMOKE_OK` | `5cbdc169-1826-4e45-b440-ee4bfab6e6f3` | `inputTokens: 23065`, `outputTokens: 831`, `cacheTokens: null`, `costUsd: null`, `source: "worker_cli"`（模型 `gemini-4-neon`） | `12487ms` / `0` / 无残留进程 |
+| **Codex** (`codex-cli 0.180.0`) | **`native-cli`**（`codex exec --json -C <ws> -s read-only -o <file> --skip-git-repo-check -`） | `true` / `authenticated` | `@zed-industries/codex-acp@0.16.0` 启动报错（见 6.2 备注），自动诚实回退原生 CLI | `ZIMO_SMOKE_OK` | `01a2a9d3-4833-77b3-a95e-cc6eca17f071` | `inputTokens: 17950`, `outputTokens: 9`, `cacheTokens: 3840`, `costUsd: null`, `source: "worker_cli"` | `8298ms` / `0` / 无残留进程 |
+| **Claude Code** (`2.1.358`) | **`acp`**（`@zed-industries/claude-code-acp@0.16.2`） | `true` / `authenticated` | `protocolVersion: 1`, `loadSession: true`, `resumeSession: true`, `forkSession: true` | `ZIMO_SMOKE_OK` | `cde3aa54-aa90-44b9-8393-efaad0f071a9` | `inputTokens: null`, `outputTokens: null`, `cacheTokens: null`, `costUsd: null`, `source: "unavailable"`, `reason: "acp_usage_not_exposed"` | `3697ms` / `0` / 无残留进程 |
+| **Grok Build** (`1.0.116`) | **`acp`**（`grok agent --no-leader stdio`） | `true` / `authenticated` | `protocolVersion: 1`, `loadSession: true`, `resumeSession: true`, `forkSession: false` | `ZIMO_SMOKE_OK` | `01a2a9d3-7dcb-7562-bd8d-b08e52cd14b9` | `inputTokens: 18731`, `outputTokens: 421`, `cacheTokens: null`, `costUsd: null`, `source: "worker_cli"`（模型 `magpie`） | `5270ms` / `0` / 无残留进程 |
+
+### 6.2 关键实测发现与适配器落地细节
+
+1. **三路真 ACP v1 + 一路受控原生 CLI 回退**：
+   - `agy acp --stdio`、`@zed-industries/claude-code-acp@0.16.2`、`grok agent --no-leader stdio` 均原生支持 **ACP v1** 握手、会话创建（`session/new`）、流式输出（`agent_message_chunk`）以及客户端权限回调（`session/request_permission`）。
+   - `grok agent --no-leader stdio` 实测支持标准 ACP v1 并通过 `usage_update` 返回真实输入/输出 Token（`--no-leader` 避免与外部共享 leader 串线，便于单次任务取消与隔离）；同时保留 `grok -p --output-format stream-json --no-memory` 作为降级后备（实测其原生流中包含 `type: "thinking"` 推理增量，解析器已严格过滤避免污染 `outputText`）。
+   - `@zed-industries/codex-acp@0.16.0` 在本机读取用户 `C:\Users\Administrator\.codex\config.toml` 时因配置 schema 版本漂移失败（`config.toml:153:1: invalid type: string "codex/gpt-6.1-terra", expected struct AgentRoleToml`，本地安装的是较新的 `codex-cli 0.180.0`）。遵守不篡改用户全局配置原则，`CodexWorkerAdapter` 在 `probe()` 探测失败后自动平滑回退到原生 `codex exec --json` 并如实标注 `transport: "native-cli"`（若未来升级 `codex-acp` 或配置兼容，将自动无缝切回 ACP）。
+2. **Codex 原生 JSONL 与 Windows 进程启动**：
+   - `codex.cmd` 为 npm 全局批处理包装，适配器优先直接通过 `process.execPath`（`node.exe`）执行同级 `node_modules/@openai/codex/bin/codex.js`，规避 `cmd.exe` 引号转义问题并直接掌控真实子进程 PID；prompt 通过 `stdin`（`-`）传入。
+   - 实测 JSONL 事件顺序为 `thread.started`（提供 `thread_id`）→ `turn.started` → `item.completed`（`item.type === "agent_message"`）→ `turn.completed`（提供真实 `input_tokens` / `cached_input_tokens` / `cache_write_input_tokens` / `output_tokens`）。
+   - 实测 `codex exec resume --help` 不接受 `-C`/`-s`，续聊时通过子进程 `cwd` 锁定工作目录并传入 `--json -o <lastMsgFile> --skip-git-repo-check <SESSION_ID> -`。
+3. **Usage 诚实度与成本字段**：
+   - `agy`、`codex`、`grok` 均实测返回真实 Token 计数（`source: "worker_cli"`），未返回的 `costUsd` / `cacheTokens` 严格保持 `null`。
+   - `claude-code-acp` 当前在 ACP 模式下未暴露 Token/费用指标，严格返回全 `null` + `source: "unavailable"` + `reason: "acp_usage_not_exposed"`，不填 `0`、不估算。
+4. **Windows 进程树清理与权限护栏**：
+   - 全部 4 个真实 Smoke Test 结束后 250ms 复查 PID 均已彻底退出（`pidStillAlive: false`，零孤儿进程），`stderr` 均为空。
+   - `acp-client.ts` 已对所有 ACP 会话强制实施 `evaluateAcpPermission` 与 `fs.realpathSync` 工作区边界守卫：`read-only` 仅放行只读/搜索/思考工具并拒绝一切写/执行工具；`workspace-write` 放行工作区内编辑与测试，强制拦截 `git push`、主分支合并、破坏性删除、全局配置写入与工作区逃逸。
+   - `packages/host/src/__tests__/adapters-unit.test.ts` 15 项离线单元测试全部通过，覆盖权限护栏、工作区逃逸拦截、真实 stdio 假 ACP Agent 往返、NDJSON/Usage 解析、4 CLI 命令构建与 Windows `taskkill /PID <pid> /T /F` 进程树终止验证。
