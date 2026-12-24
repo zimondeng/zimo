@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -930,5 +931,201 @@ describe("HostService core control plane", () => {
       }),
       "WORKER_UNAVAILABLE",
     );
+  });
+
+  it("executes independent dispatches concurrently and probes workers in parallel while preserving order", async () => {
+    const rootDir = makeTempDir("zimo-host-parallel-");
+    cleanupDirs.push(rootDir);
+    const zimoHome = path.join(rootDir, "zimo-home");
+    const workspace = path.join(rootDir, "ws");
+    fs.mkdirSync(workspace, { recursive: true });
+
+    const host = createHostService({
+      zimoHome,
+      allowedWorkspaces: [workspace],
+      adapters: createMockWorkerAdapters({
+        codex: { delayMs: 260, outputText: "codex done" },
+        grok: { delayMs: 260, outputText: "grok done" },
+      }),
+    });
+    activeServices.push(host);
+
+    const listed = await host.listWorkers({ schemaVersion: SCHEMA_VERSION });
+    expect(listed.workers.map((w) => w.name)).toEqual([
+      "agy",
+      "codex",
+      "claude",
+      "grok",
+    ]);
+
+    const t1 = await host.createTask({
+      schemaVersion: SCHEMA_VERSION,
+      goal: "Parallel codex",
+      workspace,
+    });
+    const t2 = await host.createTask({
+      schemaVersion: SCHEMA_VERSION,
+      runId: t1.runId,
+      goal: "Parallel grok",
+      workspace,
+    });
+
+    const start = Date.now();
+    await Promise.all([
+      host.dispatchTask({
+        schemaVersion: SCHEMA_VERSION,
+        idempotencyKey: "par-host-1",
+        taskId: t1.taskId,
+        worker: "codex",
+        role: "researcher",
+        workspace,
+        prompt: "Task 1",
+        mode: "read-only",
+      }),
+      host.dispatchTask({
+        schemaVersion: SCHEMA_VERSION,
+        idempotencyKey: "par-host-2",
+        taskId: t2.taskId,
+        worker: "grok",
+        role: "researcher",
+        workspace,
+        prompt: "Task 2",
+        mode: "read-only",
+      }),
+    ]);
+    await host.waitForAllActive();
+    const wallClockMs = Date.now() - start;
+
+    const r1 = await host.readResult({
+      schemaVersion: SCHEMA_VERSION,
+      taskId: t1.taskId,
+    });
+    const r2 = await host.readResult({
+      schemaVersion: SCHEMA_VERSION,
+      taskId: t2.taskId,
+    });
+    expect(r1.status).toBe("SUCCEEDED");
+    expect(r2.status).toBe("SUCCEEDED");
+    expect(wallClockMs).toBeLessThan(460);
+    expect(host.db.getExecution(r1.dispatchId)?.hostPid).toBe(process.pid);
+  });
+
+  it("does not reconcile in-flight executions owned by another live host PID", async () => {
+    const rootDir = makeTempDir("zimo-host-livepid-");
+    cleanupDirs.push(rootDir);
+    const zimoHome = path.join(rootDir, "zimo-home");
+    const workspace = path.join(rootDir, "ws");
+    fs.mkdirSync(workspace, { recursive: true });
+
+    const liveOtherHost = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    try {
+      const otherPid = liveOtherHost.pid!;
+      const db = new HostDatabase(path.join(zimoHome, "state.sqlite"));
+      const now = new Date().toISOString();
+      db.insertRun({
+        runId: "run_livepid",
+        goal: "Live PID isolation",
+        workspace: fs.realpathSync(workspace),
+        status: "ACTIVE",
+        createdAt: now,
+        updatedAt: now,
+      });
+      db.insertTask({
+        taskId: "task_live",
+        runId: "run_livepid",
+        parentTaskId: null,
+        goal: "Live host task",
+        constraints: [],
+        acceptance: [],
+        workspace: fs.realpathSync(workspace),
+        planVersion: 0,
+        status: "RUNNING",
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+      });
+      db.insertTask({
+        taskId: "task_dead",
+        runId: "run_livepid",
+        parentTaskId: null,
+        goal: "Dead host task",
+        constraints: [],
+        acceptance: [],
+        workspace: fs.realpathSync(workspace),
+        planVersion: 0,
+        status: "RUNNING",
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+      });
+      db.insertExecution({
+        dispatchId: "disp_other_live",
+        taskId: "task_live",
+        sessionId: null,
+        attempt: 1,
+        worker: "codex",
+        transport: "acp",
+        role: "researcher",
+        mode: "read-only",
+        planVersion: null,
+        approvalId: null,
+        idempotencyKey: "livepid-1",
+        pid: null,
+        hostPid: otherPid,
+        status: "RUNNING",
+        exitCode: null,
+        outcome: null,
+        outputArtifactId: null,
+        usage: null,
+        errorMessage: null,
+        startedAt: now,
+        endedAt: null,
+      });
+      db.insertExecution({
+        dispatchId: "disp_dead",
+        taskId: "task_dead",
+        sessionId: null,
+        attempt: 1,
+        worker: "grok",
+        transport: "acp",
+        role: "researcher",
+        mode: "read-only",
+        planVersion: null,
+        approvalId: null,
+        idempotencyKey: "livepid-2",
+        pid: null,
+        hostPid: 99999999,
+        status: "RUNNING",
+        exitCode: null,
+        outcome: null,
+        outputArtifactId: null,
+        usage: null,
+        errorMessage: null,
+        startedAt: now,
+        endedAt: null,
+      });
+      db.close();
+
+      const host = createHostService({
+        zimoHome,
+        allowedWorkspaces: [workspace],
+        adapters: createMockWorkerAdapters(),
+      });
+      activeServices.push(host);
+
+      expect(host.db.getExecution("disp_other_live")?.status).toBe("RUNNING");
+      expect(host.db.getTask("task_live")?.status).toBe("RUNNING");
+      expect(host.db.getExecution("disp_dead")?.status).toBe("UNKNOWN");
+      expect(host.db.getTask("task_dead")?.status).toBe("UNKNOWN");
+    } finally {
+      try {
+        liveOtherHost.kill();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
   });
 });

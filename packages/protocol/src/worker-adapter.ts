@@ -76,7 +76,29 @@ export interface WorkerRunHandle {
   done: Promise<WorkerExecutionResult>;
 }
 
+export interface WorkerPermissionDecisionEvent {
+  toolCallId?: string | null;
+  kind?: string | null;
+  title?: string | null;
+  allowed: boolean;
+  reason: string;
+  selectedOptionId?: string | null;
+  selectedOutcome?: string | null;
+  sourceChannel?: "request_permission" | "fs_read" | "fs_write";
+  paths?: string[];
+}
+
+export interface WorkerActivityEvent {
+  kind: "tool_call" | "tool_call_update" | "thought";
+  toolCallId?: string | null;
+  title?: string | null;
+  status?: string | null;
+  toolKind?: string | null;
+}
+
 export interface WorkerHooks {
+  onPermissionDecision?: (event: WorkerPermissionDecisionEvent) => void;
+  onActivity?: (event: WorkerActivityEvent) => void;
   onStarted: (pid: number | null) => void;
   onProgress: (chunk: string) => void;
 }

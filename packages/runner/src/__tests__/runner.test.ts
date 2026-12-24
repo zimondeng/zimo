@@ -1376,4 +1376,265 @@ describe("zimo CLI (doctor, direct plan-then-code + approve + continue, trace)",
       ),
     ).toBe(secretFromShell);
   });
+
+  it("supports --workflow parallel --plan-file and --prompt-file in direct CLI", async () => {
+    const tmp = createTempDir("zimo-cli-parallel-");
+    const scriptPath = createFakeHostScript(tmp);
+    const zimoHome = path.join(tmp, "home");
+    const workspace = path.join(tmp, "repo");
+    fs.mkdirSync(workspace, { recursive: true });
+
+    const planFile = path.join(tmp, "parallel-plan.json");
+    fs.writeFileSync(
+      planFile,
+      JSON.stringify({
+        workspace,
+        branches: [
+          {
+            id: "codex-branch",
+            worker: "codex",
+            role: "researcher",
+            mode: "read-only",
+            prompt: "Research Alma",
+          },
+          {
+            id: "claude-branch",
+            worker: "claude",
+            role: "researcher",
+            mode: "read-only",
+            prompt: "Research Bunny",
+          },
+        ],
+        synthesize: {
+          worker: "agy",
+          role: "planner",
+          mode: "read-only",
+          prompt: "Synthesize both branches",
+        },
+      }),
+      "utf8",
+    );
+
+    const promptFile = path.join(tmp, "prompt.txt");
+    fs.writeFileSync(promptFile, "\uFEFFPrompt loaded from file", "utf8");
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ZIMO_HOME: zimoHome,
+      ZIMO_ALLOWED_WORKSPACES: workspace,
+    };
+
+    const runCli = async (argv: string[]) => {
+      let out = "";
+      let err = "";
+      const code = await runZimoCli(argv, {
+        env,
+        cwd: () => workspace,
+        stdout: {
+          write: (chunk: string | Uint8Array) => {
+            out += String(chunk);
+            return true;
+          },
+        },
+        stderr: {
+          write: (chunk: string | Uint8Array) => {
+            err += String(chunk);
+            return true;
+          },
+        },
+        createHostClient: (opts) =>
+          new HostClient(
+            makeFakeHostClientOptions(
+              scriptPath,
+              opts.zimoHome ?? zimoHome,
+              [...(opts.allowedWorkspaces ?? [workspace])],
+              opts.privilegedCli === true,
+            ),
+          ),
+      });
+      return { code, out, err };
+    };
+
+    const parRes = await runCli([
+      "run",
+      "--direct",
+      "--workflow",
+      "parallel",
+      "--plan-file",
+      planFile,
+      "--workspace",
+      workspace,
+      "--json",
+    ]);
+    expect(parRes.code).toBe(0);
+    expect(parRes.err).toBe("");
+    const parJson = JSON.parse(parRes.out) as {
+      workflow: string;
+      status: string;
+      runId: string;
+      branches: Array<{ id: string; status: string; taskId: string; dispatchId: string }>;
+      synthesis: { status: string; taskId: string; dispatchId: string };
+    };
+    expect(parJson.workflow).toBe("parallel");
+    expect(parJson.status).toBe("SUCCEEDED");
+    expect(parJson.branches).toHaveLength(2);
+    expect(parJson.branches.every((b) => b.status === "SUCCEEDED")).toBe(true);
+    expect(parJson.synthesis.status).toBe("SUCCEEDED");
+
+    const singleFileRes = await runCli([
+      "run",
+      "--direct",
+      "--workflow",
+      "single",
+      "--worker",
+      "codex",
+      "--role",
+      "researcher",
+      "--prompt-file",
+      promptFile,
+      "--workspace",
+      workspace,
+      "--json",
+    ]);
+    expect(singleFileRes.code).toBe(0);
+    const singleJson = JSON.parse(singleFileRes.out) as { status: string };
+    expect(singleJson.status).toBe("SUCCEEDED");
+  });
+
+  it("executes two dispatch_task calls in the same PiRunner turn in parallel", async () => {
+    const timeline: Array<{ id: string; start: number; end: number }> = [];
+    const fakeClient: import("../rpc/host-client.js").HostRpcClient = {
+      privilegedCli: false,
+      hostInfo: async () => ({
+        protocolVersion: 1,
+        hostImpl: "ts",
+        zimoHome: "/tmp",
+        allowedWorkspaces: ["/ws"],
+      }),
+      listWorkers: async () => ({ workers: [] }),
+      createTask: async (params) => ({
+        runId: params.runId ?? "run_par",
+        taskId: `task_${Math.random().toString(36).slice(2, 8)}`,
+        status: "READY",
+        workspace: params.workspace,
+        version: 1,
+        createdAt: new Date().toISOString(),
+      }),
+      requestApproval: async () => {
+        throw new Error("unexpected");
+      },
+      decideApproval: async () => {
+        throw new Error("unexpected");
+      },
+      dispatchTask: async (params) => ({
+        dispatchId: `disp_${params.taskId}`,
+        taskId: params.taskId,
+        sessionId: "sess_1",
+        attempt: 1,
+        worker: params.worker,
+        status: "RUNNING",
+        idempotentHit: false,
+        startedAt: new Date().toISOString(),
+      }),
+      queryTask: async () => ({
+        task: null,
+        executions: [],
+        approvals: [],
+        latestApproval: null,
+        artifacts: [],
+      }),
+      messageWorker: async () => {
+        throw new Error("unexpected");
+      },
+      cancelTask: async () => {
+        throw new Error("unexpected");
+      },
+      readResult: async () => {
+        throw new Error("unexpected");
+      },
+      waitForDispatch: async (dispatchId, opts) => {
+        const start = Date.now();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        const end = Date.now();
+        timeline.push({ id: dispatchId, start, end });
+        return {
+          dispatchId,
+          taskId: opts?.taskId ?? "t",
+          sessionId: "sess_1",
+          worker: "codex",
+          role: "researcher",
+          status: "SUCCEEDED",
+          outcome: "end_turn",
+          summary: "ok",
+          outputText: "ok",
+          nativeSessionId: null,
+          exitCode: 0,
+          stdoutRef: null,
+          stderrRef: null,
+          outputRef: null,
+          diffRef: null,
+          testResultRef: null,
+          usage: {
+            inputTokens: null,
+            outputTokens: null,
+            cacheTokens: null,
+            costUsd: null,
+            source: "unavailable",
+            reason: "mock",
+          },
+          errorMessage: null,
+          startedAt: new Date(start).toISOString(),
+          endedAt: new Date(end).toISOString(),
+        };
+      },
+      onEvent: () => () => {},
+      close: async () => {},
+    };
+
+    const streamFn = createScriptedRunnerStreamFn([
+      {
+        toolCalls: [
+          {
+            id: "tc1",
+            name: "dispatch_task",
+            arguments: {
+              taskId: "t1",
+              worker: "codex",
+              role: "researcher",
+              workspace: "/ws",
+              prompt: "p1",
+              mode: "read-only",
+            },
+          },
+          {
+            id: "tc2",
+            name: "dispatch_task",
+            arguments: {
+              taskId: "t2",
+              worker: "grok",
+              role: "researcher",
+              workspace: "/ws",
+              prompt: "p2",
+              mode: "read-only",
+            },
+          },
+        ],
+      },
+      {
+        text: "Both branches completed in parallel.",
+      },
+    ]);
+
+    const runner = new PiRunner({
+      hostClient: fakeClient,
+      streamFn,
+      defaultWorkspace: "/ws",
+    });
+
+    const result = await runner.prompt("Run two research branches");
+    expect(result.finalText).toContain("Both branches completed");
+    expect(timeline).toHaveLength(2);
+    const [a, b] = timeline;
+    expect(Math.max(a!.start, b!.start)).toBeLessThan(Math.min(a!.end, b!.end));
+  });
 });

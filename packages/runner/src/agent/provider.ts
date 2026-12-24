@@ -86,7 +86,7 @@ export function createSyntheticOfflineModel(
   };
 }
 
-function isLocalBaseUrl(baseUrl: string | undefined): boolean {
+export function isLocalBaseUrl(baseUrl: string | undefined): boolean {
   if (!baseUrl) {
     return false;
   }

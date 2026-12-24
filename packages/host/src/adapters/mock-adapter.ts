@@ -139,6 +139,12 @@ export class MockWorkerAdapter implements WorkerAdapter {
       let settled = false;
       let workTimer: NodeJS.Timeout | null = null;
       let timeoutTimer: NodeJS.Timeout | null = null;
+      let emittedOutput = "";
+
+      const emitChunk = (chunk: string): void => {
+        emittedOutput += chunk;
+        hooks.onProgress(chunk);
+      };
 
       const settle = (result: WorkerExecutionResult): void => {
         if (settled) {
@@ -171,9 +177,9 @@ export class MockWorkerAdapter implements WorkerAdapter {
             (this.config.nativeSessionId !== undefined
               ? this.config.nativeSessionId
               : null),
-          stdout: "",
+          stdout: emittedOutput ? `${emittedOutput}\n` : "",
           stderr: "cancelled",
-          outputText: "",
+          outputText: emittedOutput,
           outcome: "cancelled",
           usage:
             this.config.usage ??
@@ -204,9 +210,9 @@ export class MockWorkerAdapter implements WorkerAdapter {
             transport: this.transport,
             status: "FAILED",
             nativeSessionId: req.nativeSessionId ?? null,
-            stdout: "",
+            stdout: emittedOutput ? `${emittedOutput}\n` : "",
             stderr: "execution timed out",
-            outputText: "",
+            outputText: emittedOutput,
             outcome: "timeout",
             usage:
               this.config.usage ??
@@ -224,6 +230,11 @@ export class MockWorkerAdapter implements WorkerAdapter {
       }
 
       if (this.config.shouldTimeout) {
+        if (this.config.progressChunks?.length) {
+          for (const chunk of this.config.progressChunks) {
+            emitChunk(chunk);
+          }
+        }
         // Intentionally never resolve until timeout or cancel triggers.
         return;
       }
@@ -236,7 +247,7 @@ export class MockWorkerAdapter implements WorkerAdapter {
           if (settled || controller.signal.aborted) {
             return;
           }
-          hooks.onProgress(chunk);
+          emitChunk(chunk);
         }
 
         let custom: Partial<WorkerExecutionResult> | void = undefined;

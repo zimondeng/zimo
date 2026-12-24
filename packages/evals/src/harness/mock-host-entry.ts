@@ -35,12 +35,16 @@ function parseArgs(argv: readonly string[]): {
   privilegedCli: boolean;
   unavailableWorkers: WorkerName[];
   failingWorkers: WorkerName[];
+  timing: Partial<Record<WorkerName, Partial<MockWorkerBehavior>>>;
+  progressChunks: string[];
 } {
   let zimoHome = process.env["ZIMO_HOME"] ?? path.join(os.homedir(), ".zimo");
   const allowedWorkspaces: string[] = [];
   let privilegedCli = false;
   const unavailableWorkers: WorkerName[] = [];
   const failingWorkers: WorkerName[] = [];
+  const timing: Partial<Record<WorkerName, Partial<MockWorkerBehavior>>> = {};
+  const progressChunks: string[] = [];
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -58,6 +62,16 @@ function parseArgs(argv: readonly string[]): {
         unavailableWorkers.push(w);
       }
       i += 1;
+    } else if (arg === "--timeout-worker" || arg === "--delay-worker") {
+      const [w, delay] = (argv[++i] ?? "").split(":");
+      if (!w || !isWorkerName(w)) throw new Error("Invalid mock worker");
+      const behavior = timing[w] ??= {};
+      if (arg === "--timeout-worker") behavior.shouldTimeout = true;
+      else if (delay && /^\d+$/.test(delay)) behavior.delayMs = Number(delay);
+      else throw new Error("Invalid worker delay");
+    } else if (arg === "--progress-chunk" && argv[i + 1] !== undefined) {
+      progressChunks.push(argv[i + 1]!);
+      i += 1;
     } else if (arg === "--fail-worker" && argv[i + 1]) {
       const w = argv[i + 1]!;
       if (isWorkerName(w)) {
@@ -73,6 +87,8 @@ function parseArgs(argv: readonly string[]): {
     privilegedCli,
     unavailableWorkers,
     failingWorkers,
+    timing,
+    progressChunks,
   };
 }
 
@@ -81,7 +97,14 @@ async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   fs.mkdirSync(args.zimoHome, { recursive: true });
 
-  const overrides: Partial<Record<WorkerName, Partial<MockWorkerBehavior>>> = {};
+  const overrides = args.timing;
+  if (args.progressChunks.length > 0) {
+    for (const behavior of Object.values(overrides)) {
+      if (behavior) {
+        behavior.progressChunks = [...args.progressChunks];
+      }
+    }
+  }
   for (const w of args.unavailableWorkers) {
     overrides[w] = {
       ...(overrides[w] ?? {}),

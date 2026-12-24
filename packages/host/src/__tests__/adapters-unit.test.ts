@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   AcpRunner,
   evaluateAcpPermission,
+  evaluateReadOnlyExecute,
   selectDefaultAcpMode,
 } from "../adapters/acp-client.js";
 import { buildAgyAcpArgs, buildAgyNativeArgs } from "../adapters/agy-adapter.js";
@@ -16,6 +17,8 @@ import {
   selectClaudeAcpMode,
 } from "../adapters/claude-adapter.js";
 import {
+  buildCodexAcpArgs,
+  buildCodexAcpEnv,
   buildCodexNativeExecArgs,
   parseCodexJsonEvent,
 } from "../adapters/codex-adapter.js";
@@ -229,6 +232,224 @@ describe("ACP permission guard & mode selection", () => {
     };
     expect(selectDefaultAcpMode(modes, "read-only")).toBe("plan");
     expect(selectDefaultAcpMode(modes, "workspace-write")).toBe("acceptEdits");
+  });
+
+  it("allows strictly safe read-only execute commands and network access checks", () => {
+    const allowedCalls: acp.ToolCallUpdate[] = [
+      {
+        toolCallId: "tc-ps-loop",
+        kind: "execute",
+        title:
+          "foreach ($proxy in @('http://127.0.0.1:10808','http://127.0.0.1:7897','direct')) { $opts=if($proxy -eq 'direct'){@('--noproxy','*')}else{@('-x',$proxy)}; $proxy; curl.exe -q -sS -IL --max-time 10 @opts https://github.com/yetone/alma | Select-String '^HTTP'; if($LASTEXITCODE -eq 0){break} }",
+        rawInput: {
+          command:
+            "foreach ($proxy in @('http://127.0.0.1:10808','http://127.0.0.1:7897','direct')) { $opts=if($proxy -eq 'direct'){@('--noproxy','*')}else{@('-x',$proxy)}; $proxy; curl.exe -q -sS -IL --max-time 10 @opts https://github.com/yetone/alma | Select-String '^HTTP'; if($LASTEXITCODE -eq 0){break} }",
+        },
+      },
+      {
+        toolCallId: "tc-ps-wrapped",
+        kind: "execute",
+        rawInput: {
+          command:
+            'powershell.exe -NoProfile -Command "curl.exe -sSL -x http://127.0.0.1:10808 https://raw.githubusercontent.com/yetone/alma/main/README.md"',
+        },
+      },
+      {
+        toolCallId: "tc-pwsh-quoted-path",
+        kind: "execute",
+        rawInput: {
+          command:
+            "\"C:\\\\Users\\\\Administrator\\\\AppData\\\\Local\\\\Microsoft\\\\WindowsApps\\\\pwsh.exe\" -Command 'curl.exe -sSL -x http://127.0.0.1:10808 https://raw.githubusercontent.com/yetone/alma/main/README.md | Select-Object -First 3'",
+        },
+      },
+      {
+        toolCallId: "tc-pwsh-quoted-spaces",
+        kind: "execute",
+        rawInput: {
+          command:
+            '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile -Command "git status"',
+        },
+      },
+      {
+        toolCallId: "tc-irm",
+        kind: "execute",
+        rawInput: {
+          command: "Invoke-RestMethod -Uri https://api.github.com/repos/yetone/alma",
+        },
+      },
+      {
+        toolCallId: "tc-git-status",
+        kind: "execute",
+        rawInput: { command: "git status" },
+      },
+      {
+        toolCallId: "tc-git-ls-remote",
+        kind: "execute",
+        rawInput: { command: "git ls-remote https://github.com/yetone/alma.git" },
+      },
+      {
+        toolCallId: "tc-rg",
+        kind: "execute",
+        rawInput: { command: "rg evaluateAcpPermission packages/host/src" },
+      },
+      {
+        toolCallId: "tc-curl-stderr",
+        kind: "execute",
+        rawInput: {
+          command: "curl.exe -sSL https://github.com/yetone/alma 2>&1",
+        },
+      },
+      {
+        toolCallId: "tc-net",
+        kind: "execute",
+        title: "https network access to github.com",
+        rawInput: { url: "https://github.com" },
+      },
+    ];
+
+    for (const tc of allowedCalls) {
+      const res = evaluateReadOnlyExecute(tc);
+      expect(res.allowed, `Expected allowed for ${tc.toolCallId} (${res.reason})`).toBe(true);
+      const decision = evaluateAcpPermission(makePermReq(tc), {
+        mode: "read-only",
+        workspace,
+      });
+      expect(decision.allowed).toBe(true);
+    }
+  });
+
+  it("blocks unsafe execute commands and privilege escalations in read-only mode", () => {
+    const blockedCalls: acp.ToolCallUpdate[] = [
+      {
+        toolCallId: "blk-curl-out",
+        kind: "execute",
+        rawInput: { command: "curl.exe -o out.txt https://example.com" },
+      },
+      {
+        toolCallId: "blk-curl-post",
+        kind: "execute",
+        rawInput: { command: "curl.exe -X POST https://example.com" },
+      },
+      {
+        toolCallId: "blk-curl-data",
+        kind: "execute",
+        rawInput: { command: "curl.exe -d 'a=1' https://example.com" },
+      },
+      {
+        toolCallId: "blk-iwr-out",
+        kind: "execute",
+        rawInput: {
+          command: "Invoke-WebRequest https://example.com -OutFile out.txt",
+        },
+      },
+      {
+        toolCallId: "blk-git-clone",
+        kind: "execute",
+        rawInput: { command: "git clone https://github.com/yetone/alma.git" },
+      },
+      {
+        toolCallId: "blk-redirect",
+        kind: "execute",
+        rawInput: { command: "git status > out.txt" },
+      },
+      {
+        toolCallId: "blk-pipe-outfile",
+        kind: "execute",
+        rawInput: { command: "rg foo | Out-File bar.txt" },
+      },
+      {
+        toolCallId: "blk-node",
+        kind: "execute",
+        rawInput: { command: 'node -e "console.log(1)"' },
+      },
+      {
+        toolCallId: "blk-if-evil",
+        kind: "execute",
+        rawInput: { command: "if (evil.exe) { curl.exe https://x.com }" },
+      },
+      {
+        toolCallId: "blk-additional-perms",
+        kind: "execute",
+        title: "https network access to github.com",
+        rawInput: {
+          url: "https://github.com",
+          additionalPermissions: { fileSystem: { write: [workspace] } },
+        },
+      },
+    ];
+
+    for (const tc of blockedCalls) {
+      const res = evaluateReadOnlyExecute(tc);
+      expect(res.allowed, `Expected blocked for ${tc.toolCallId}`).toBe(false);
+    }
+  });
+
+  it("prefers non-cancelling decline option over cancel when rejecting permission", () => {
+    const decision = evaluateAcpPermission(
+      makePermReq(
+        { kind: "edit", locations: [{ path: path.join(workspace, "index.ts") }] },
+        [
+          { optionId: "allow_once", name: "Yes, proceed", kind: "allow_once" },
+          {
+            optionId: "cancel",
+            name: "No, and tell Codex what to do differently",
+            kind: "reject_once",
+          },
+          {
+            optionId: "decline",
+            name: "No, continue without running it",
+            kind: "reject_once",
+          },
+        ],
+      ),
+      { mode: "read-only", workspace },
+    );
+    expect(decision.allowed).toBe(false);
+    expect(decision.response.outcome).toEqual({
+      outcome: "selected",
+      optionId: "decline",
+    });
+  });
+
+  it("configures codex-acp via INITIAL_AGENT_MODE/CODEX_CONFIG without legacy -c flags for Node binary", () => {
+    const nodeEnv = buildCodexAcpEnv(
+      "read-only",
+      { EXISTING: "1", CODEX_CONFIG: '{"foo":"bar"}' },
+      "gpt-5.4",
+    );
+    expect(nodeEnv["INITIAL_AGENT_MODE"]).toBe("read-only");
+    expect(nodeEnv["EXISTING"]).toBe("1");
+    expect(JSON.parse(nodeEnv["CODEX_CONFIG"]!)).toEqual({
+      foo: "bar",
+      model: "gpt-5.4",
+    });
+
+    const nodeArgs = buildCodexAcpArgs(
+      {
+        command: process.execPath,
+        argsPrefix: ["/fake/codex-acp/dist/index.js"],
+        resolvedPath: "/fake/codex-acp/dist/index.js",
+      },
+      "read-only",
+      "gpt-5.4",
+    );
+    expect(nodeArgs).toEqual(["/fake/codex-acp/dist/index.js"]);
+
+    const customArgs = buildCodexAcpArgs(
+      {
+        command: "/custom/codex-acp",
+        argsPrefix: [],
+        resolvedPath: "/custom/codex-acp",
+      },
+      "workspace-write",
+      "gpt-5.4",
+    );
+    expect(customArgs).toEqual([
+      "-c",
+      'sandbox_mode="workspace-write"',
+      "-c",
+      'model="gpt-5.4"',
+    ]);
   });
 });
 

@@ -4,6 +4,7 @@ import path from "node:path";
 import type {
   AcpCapabilities,
   AuthStatus,
+  ExecutionMode,
   WorkerAdapter,
   WorkerDispatchRequest,
   WorkerHooks,
@@ -28,6 +29,57 @@ export interface CodexAdapterOptions {
   acpBinaryPath?: string;
   defaultModel?: string;
   env?: NodeJS.ProcessEnv;
+}
+
+export function buildCodexAcpEnv(
+  reqMode: ExecutionMode,
+  baseEnv?: NodeJS.ProcessEnv,
+  defaultModel?: string,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  env["INITIAL_AGENT_MODE"] =
+    reqMode === "workspace-write" ? "workspace-write" : "read-only";
+
+  if (defaultModel) {
+    let configObj: Record<string, unknown> = {};
+    const existingRaw = env["CODEX_CONFIG"];
+    if (existingRaw) {
+      try {
+        const parsed = JSON.parse(existingRaw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          configObj = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Ignore malformed inherited CODEX_CONFIG and replace with a clean object
+      }
+    }
+    configObj["model"] = defaultModel;
+    env["CODEX_CONFIG"] = JSON.stringify(configObj);
+  }
+
+  return env;
+}
+
+export function buildCodexAcpArgs(
+  acpBin: ResolvedBinaryCommand,
+  reqMode: ExecutionMode,
+  defaultModel?: string,
+): string[] {
+  const args = [...acpBin.argsPrefix];
+  // Node-based @agentclientprotocol/codex-acp@2.x reads INITIAL_AGENT_MODE and CODEX_CONFIG from env
+  // and ignores legacy `-c sandbox_mode=...` CLI arguments.
+  if (acpBin.command !== process.execPath) {
+    args.push(
+      "-c",
+      reqMode === "read-only"
+        ? 'sandbox_mode="read-only"'
+        : 'sandbox_mode="workspace-write"',
+    );
+    if (defaultModel) {
+      args.push("-c", `model="${defaultModel}"`);
+    }
+  }
+  return args;
 }
 
 export function buildCodexNativeExecArgs(
@@ -299,22 +351,15 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     if (this.preferAcp && this.cachedAcpVerified === true && acpBin) {
       this.activeTransport = "acp";
       this.handleTransport.set(req.dispatchId, "acp");
-      const acpArgs = [...acpBin.argsPrefix];
-      if (req.mode === "read-only") {
-        acpArgs.push("-c", 'sandbox_mode="read-only"');
-      } else {
-        acpArgs.push("-c", 'sandbox_mode="workspace-write"');
-      }
-      if (this.defaultModel) {
-        acpArgs.push("-c", `model="${this.defaultModel}"`);
-      }
+      const acpArgs = buildCodexAcpArgs(acpBin, req.mode, this.defaultModel);
+      const acpEnv = buildCodexAcpEnv(req.mode, this.env, this.defaultModel);
 
       const handle = await this.acpRunner.dispatch(
         {
           worker: this.name,
           command: acpBin.command,
           args: acpArgs,
-          env: this.env,
+          env: acpEnv,
         },
         { ...req, workspace: realWorkspace },
         hooks,

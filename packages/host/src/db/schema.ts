@@ -2,17 +2,17 @@ import type { DatabaseSync } from "node:sqlite";
 
 export const HOST_SQLITE_PRAGMAS = `
 PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 15000;
 PRAGMA foreign_keys = ON;
 `.trim();
 
 /**
  * Language-neutral 7-table SQLite DDL aligned with docs/p0-spec.md §4.1,
- * plus the `transport` column on `executions` for ACP vs native-cli vs mock tracking.
+ * plus the `transport` and `host_pid` columns on `executions` for ACP tracking
+ * and multi-process startup reconciliation safety.
  */
 export const HOST_SQLITE_DDL = `
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-
 CREATE TABLE IF NOT EXISTS runs (
   run_id      TEXT PRIMARY KEY,
   goal        TEXT NOT NULL,
@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS executions (
   approval_id         TEXT REFERENCES approvals(approval_id),
   idempotency_key     TEXT NOT NULL UNIQUE,
   pid                 INTEGER,
+  host_pid            INTEGER,
   status              TEXT NOT NULL,
   exit_code           INTEGER,
   outcome             TEXT,
@@ -122,9 +123,20 @@ CREATE INDEX IF NOT EXISTS idx_events_task_id ON events(task_id);
 `;
 
 export function initializeHostSchema(db: DatabaseSync): void {
+  db.exec("PRAGMA busy_timeout = 15000;");
+  db.exec("PRAGMA foreign_keys = ON;");
+
+  const modeRow = db.prepare("PRAGMA journal_mode;").get() as
+    | { journal_mode?: unknown }
+    | undefined;
+  if (String(modeRow?.journal_mode ?? "").toLowerCase() !== "wal") {
+    db.exec("PRAGMA journal_mode = WAL;");
+  }
+  db.exec("PRAGMA synchronous = NORMAL;");
+
   db.exec(HOST_SQLITE_DDL);
 
-  // Forward-compatible migration if an existing state.sqlite predates the transport column.
+  // Forward-compatible migrations for existing state.sqlite files.
   const columns = db
     .prepare("PRAGMA table_info(executions)")
     .all() as Array<{ name?: unknown }>;
@@ -133,5 +145,9 @@ export function initializeHostSchema(db: DatabaseSync): void {
     db.exec(
       "ALTER TABLE executions ADD COLUMN transport TEXT NOT NULL DEFAULT 'native-cli'",
     );
+  }
+  const hasHostPid = columns.some((col) => col.name === "host_pid");
+  if (!hasHostPid) {
+    db.exec("ALTER TABLE executions ADD COLUMN host_pid INTEGER");
   }
 }

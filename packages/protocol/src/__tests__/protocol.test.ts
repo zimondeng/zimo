@@ -113,7 +113,7 @@ describe("@zimo/protocol schemas and framing", () => {
   });
 
   it("validates TraceEventSchema and event notifications", () => {
-    expect(TraceEventTypeSchema.options).toHaveLength(10);
+    expect(TraceEventTypeSchema.options).toHaveLength(11);
 
     const event = TraceEventSchema.parse({
       schemaVersion: 1,
@@ -133,6 +133,11 @@ describe("@zimo/protocol schemas and framing", () => {
       agentVersion: "codex-cli 0.180.0",
       usage: createUnavailableUsage("cli_subscription_usage_not_exposed"),
     });
+
+    expect(TraceEventSchema.parse({
+      ...event, eventType: "permission.decided", status: "DENIED",
+      payload: { allowed: false, reason: "git_push_forbidden" },
+    }).eventType).toBe("permission.decided");
 
     const notification = EventNotificationSchema.parse({
       jsonrpc: "2.0",

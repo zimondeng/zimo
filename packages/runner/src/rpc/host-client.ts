@@ -133,6 +133,7 @@ const TERMINAL_EXECUTION_STATUSES: ReadonlySet<ExecutionStatus> = new Set([
 ]);
 
 const MAX_STDERR_LINES = 200;
+export const DEFAULT_WAIT_GRACE_BUFFER_MS = 15_000;
 
 export function isHarmlessHostStderrLine(line: string): boolean {
   const trimmed = line.trim();
@@ -584,7 +585,7 @@ export class HostClient implements HostRpcClient {
           // Process already exited.
         }
         done();
-      }, 2_000);
+      }, 6_000);
       killTimer.unref?.();
     });
     this.child = null;

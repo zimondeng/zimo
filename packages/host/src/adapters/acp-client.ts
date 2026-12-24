@@ -116,6 +116,669 @@ const READ_ONLY_TOOL_NAME_ALLOW =
 const MUTATING_TOOL_NAME_DENY =
   /\b(write|edit|patch|replace|create|delete|remove|rm|move|mv|rename|exec|execute|bash|shell|terminal|command|run|apply)\b/i;
 
+const READ_ONLY_DENYLIST_PATTERNS: readonly RegExp[] = [
+  /(?:^|\s)(?:-o|--output|-O|--remote-name|-T|--upload-file|-d|--data|--data-raw|--data-binary|--data-urlencode|--data-ascii|-F|--form|--json|-OutFile)(?:\s|=|$)/i,
+  /(?:^|\s)(?:-X|--request)\s+(?:POST|PUT|PATCH|DELETE|MKCOL|MOVE|COPY)\b/i,
+  /(?:^|\s)-Method\s+(?:Post|Put|Patch|Delete)\b/i,
+  /(?:-EncodedCommand\b|-enc\b|\bInvoke-Expression\b|\biex\b|\bInvoke-Command\b|\bStart-Process\b|\bStart-Job\b|\beval\b)/i,
+  /\bsed\s+(?:-[a-z]*i|--in-place)\b/i,
+  /\bfind\b.*\s-(?:exec|execdir|delete|ok|okdir)\b/i,
+];
+
+const READ_ONLY_FORBIDDEN_VERBS = new Set([
+  "powershell",
+  "powershell.exe",
+  "pwsh",
+  "pwsh.exe",
+  "cmd",
+  "cmd.exe",
+  "bash",
+  "sh",
+  "zsh",
+  "wsl",
+  "node",
+  "node.exe",
+  "python",
+  "python.exe",
+  "python3",
+  "python3.exe",
+  "py",
+  "py.exe",
+  "perl",
+  "ruby",
+  "php",
+  "rm",
+  "rmdir",
+  "rd",
+  "del",
+  "erase",
+  "mv",
+  "move",
+  "cp",
+  "copy",
+  "xcopy",
+  "robocopy",
+  "mkdir",
+  "md",
+  "touch",
+  "tee",
+  "chmod",
+  "chown",
+  "chgrp",
+  "ln",
+  "dd",
+  "truncate",
+  "mkfs",
+  "attrib",
+  "icacls",
+  "tar",
+  "unzip",
+  "7z",
+  "expand-archive",
+  "compress-archive",
+  "out-file",
+  "set-content",
+  "add-content",
+  "clear-content",
+  "new-item",
+  "remove-item",
+  "move-item",
+  "copy-item",
+  "rename-item",
+  "set-item",
+  "clear-item",
+  "tee-object",
+  "export-csv",
+  "export-clixml",
+  "import-module",
+  "install-module",
+  "npm",
+  "pnpm",
+  "yarn",
+  "bun",
+  "npx",
+  "pip",
+  "pip3",
+  "uv",
+  "poetry",
+  "cargo",
+  "rustup",
+  "winget",
+  "choco",
+  "scoop",
+  "apt",
+  "apt-get",
+  "brew",
+  "yum",
+  "dnf",
+  "pacman",
+  "msiexec",
+  "patch",
+]);
+
+const SAFE_READ_ONLY_VERBS = new Set([
+  // Read-only network GET/HEAD
+  "curl",
+  "curl.exe",
+  "invoke-webrequest",
+  "iwr",
+  "invoke-restmethod",
+  "irm",
+  // Read-only git / gh (validated further by subcommand rules)
+  "git",
+  "git.exe",
+  "gh",
+  "gh.exe",
+  // Read-only local inspection & formatting
+  "rg",
+  "rg.exe",
+  "grep",
+  "findstr",
+  "findstr.exe",
+  "select-string",
+  "sls",
+  "get-content",
+  "gc",
+  "cat",
+  "type",
+  "head",
+  "tail",
+  "wc",
+  "ls",
+  "dir",
+  "get-childitem",
+  "gci",
+  "tree",
+  "find",
+  "pwd",
+  "get-location",
+  "gl",
+  "which",
+  "where",
+  "where.exe",
+  "get-command",
+  "gcm",
+  "get-item",
+  "gi",
+  "test-path",
+  "stat",
+  "file",
+  "echo",
+  "write-output",
+  "write-host",
+  "printf",
+  "sort",
+  "sort-object",
+  "uniq",
+  "cut",
+  "tr",
+  "sed",
+  "select-object",
+  "select",
+  "where-object",
+  "measure-object",
+  "measure",
+  "format-table",
+  "ft",
+  "format-list",
+  "fl",
+  "out-string",
+  "convertfrom-json",
+  "convertto-json",
+  "jq",
+  "jq.exe",
+  "env",
+  "printenv",
+]);
+
+const SAFE_GIT_SUBCOMMANDS = new Set([
+  "status",
+  "log",
+  "diff",
+  "show",
+  "ls-remote",
+  "ls-tree",
+  "ls-files",
+  "rev-parse",
+  "describe",
+  "shortlog",
+  "blame",
+  "grep",
+  "cat-file",
+  "for-each-ref",
+  "remote",
+  "branch",
+]);
+
+function extractPrimaryCommandString(toolCall: acp.ToolCallUpdate): string {
+  const raw = toolCall.rawInput;
+  if (typeof raw === "string") {
+    return raw.trim();
+  }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const rec = raw as Record<string, unknown>;
+    for (const key of ["command", "cmd", "shell_command"]) {
+      const val = rec[key];
+      if (typeof val === "string" && val.trim().length > 0) {
+        return val.trim();
+      }
+      if (Array.isArray(val) && val.length > 0) {
+        const items = val.map(String);
+        const flagIdx = items.findIndex((tok) =>
+          /^(?:-command|-c|\/c|-lc)$/i.test(tok),
+        );
+        if (flagIdx !== -1 && flagIdx + 1 < items.length) {
+          const rest = items.slice(flagIdx + 1).join(" ").trim();
+          if (rest.length > 0) return rest;
+        }
+        return items.join(" ").trim();
+      }
+    }
+  }
+  return (toolCall.title ?? "").trim();
+}
+
+function hasOuterMatchingQuotes(input: string): boolean {
+  if (input.length < 2) return false;
+  const quote = input[0];
+  if (quote !== '"' && quote !== "'") return false;
+  if (input[input.length - 1] !== quote) return false;
+  for (let i = 1; i < input.length - 1; i += 1) {
+    if (quote === '"' && input[i] === "\\" && i + 1 < input.length - 1) {
+      i += 1;
+      continue;
+    }
+    if (input[i] === quote) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function stripSingleShellWrapper(command: string): string {
+  let body = command.trim();
+  const patterns: readonly RegExp[] = [
+    /^(?:"(?:(?:[A-Za-z]:)?[^"]*[\\/])?(?:powershell|pwsh)(?:\.exe)?"|'(?:(?:[A-Za-z]:)?[^']*[\\/])?(?:powershell|pwsh)(?:\.exe)?'|(?:(?:[A-Za-z]:)?[^\s]*[\\/])?(?:powershell|pwsh)(?:\.exe)?)(?:\s+(?:-noprofile|-noninteractive|-nologo|-sta|-mta|-executionpolicy\s+\S+))*\s+(?:-command|-c)\s+([\s\S]+)$/i,
+    /^(?:"(?:(?:[A-Za-z]:)?[^"]*[\\/])?cmd(?:\.exe)?"|'(?:(?:[A-Za-z]:)?[^']*[\\/])?cmd(?:\.exe)?'|(?:(?:[A-Za-z]:)?[^\s]*[\\/])?cmd(?:\.exe)?)(?:\s+(?:\/d|\/s|\/q))*\s+\/c\s+([\s\S]+)$/i,
+    /^(?:"(?:[^"]*[\\/])?(?:bash|sh|zsh)"|'(?:[^']*[\\/])?(?:bash|sh|zsh)'|(?:[^\s]*[\\/])?(?:bash|sh|zsh))\s+-(?:l)?c\s+([\s\S]+)$/i,
+  ];
+  for (const pattern of patterns) {
+    const match = body.match(pattern);
+    if (match?.[1]) {
+      body = match[1].trim();
+      break;
+    }
+  }
+  if (hasOuterMatchingQuotes(body)) {
+    body = body.slice(1, -1).trim();
+  }
+  return body;
+}
+
+function tokenizeSegment(segment: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (quote) {
+      if (quote === '"' && ch === "\\" && i + 1 < segment.length) {
+        current += segment[i + 1]!;
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current.length > 0) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function normalizeVerb(rawToken: string): string {
+  const stripped = rawToken.replace(/^['"]|['"]$/g, "");
+  const parts = stripped.split(/[\\/]/);
+  return (parts[parts.length - 1] ?? stripped).toLowerCase();
+}
+
+function isSafePsExpr(expr: string): boolean {
+  const trimmed = expr.trim();
+  if (!trimmed) return false;
+  // Strip single- and double-quoted literals (already validated free of ` and $( )
+  const stripped = trimmed
+    .replace(/'[^']*'/g, " '' ")
+    .replace(/"(?:\\.|[^"\\])*"/g, ' "" ');
+  // Remove safe PowerShell array wrapper `@(` ... `)` and simple grouping parens
+  const tokens = stripped
+    .replace(/@\(/g, " ")
+    .replace(/[(),]/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return true;
+  for (const tok of tokens) {
+    if (
+      tok === "''" ||
+      tok === '""' ||
+      tok === "in" ||
+      tok === "*" ||
+      /^\$[A-Za-z_][A-Za-z0-9_?:]*$/.test(tok) ||
+      /^-?(?:eq|ne|gt|ge|lt|le|like|notlike|match|notmatch|contains|notcontains|in|notin|and|or|not)$/i.test(
+        tok,
+      ) ||
+      /^-?\d+(?:\.\d+)?$/.test(tok) ||
+      /^\$(?:true|false|null)$/i.test(tok)
+    ) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function isSafeControlOrLiteralSegment(segment: string): boolean {
+  const trimmed = segment.trim();
+  if (!trimmed) return true;
+  if (/^(?:break|continue|else)$/i.test(trimmed)) return true;
+  if (/^\$[A-Za-z_][A-Za-z0-9_?:]*$/.test(trimmed)) return true;
+  if (/^@\([\s\S]*\)$/.test(trimmed) && isSafePsExpr(trimmed)) return true;
+  if (hasOuterMatchingQuotes(trimmed)) return true;
+
+  const controlMatch = trimmed.match(/^(?:foreach|if|elseif)\s*\(([\s\S]*)\)$/i);
+  if (controlMatch?.[1] && isSafePsExpr(controlMatch[1])) {
+    return true;
+  }
+
+  const assignMatch = trimmed.match(
+    /^\$[A-Za-z_][A-Za-z0-9_?:]*\s*=\s*([\s\S]+)$/,
+  );
+  if (assignMatch?.[1]) {
+    const rhs = assignMatch[1].trim();
+    const rhsIf = rhs.match(/^if\s*\(([\s\S]*)\)$/i);
+    if (rhsIf?.[1] && isSafePsExpr(rhsIf[1])) return true;
+    if (isSafePsExpr(rhs)) return true;
+  }
+
+  return false;
+}
+
+function isSafeGitArgs(tokens: readonly string[]): boolean {
+  let i = 1;
+  while (i < tokens.length) {
+    const tok = tokens[i]!;
+    if (tok === "-C" || tok === "-c" || tok === "--git-dir" || tok === "--work-tree") {
+      i += 2;
+      continue;
+    }
+    if (tok === "--no-pager" || tok === "-p" || tok === "--paginate") {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      return false;
+    }
+    break;
+  }
+  const sub = tokens[i]?.toLowerCase();
+  if (!sub || !SAFE_GIT_SUBCOMMANDS.has(sub)) {
+    return false;
+  }
+  const rest = tokens.slice(i + 1);
+  if (sub === "remote") {
+    if (rest.length === 0) return true;
+    const arg0 = rest[0]!.toLowerCase();
+    return arg0 === "-v" || arg0 === "--verbose" || arg0 === "show" || arg0 === "get-url";
+  }
+  if (sub === "branch") {
+    const mutatingFlags = new Set([
+      "-d",
+      "-D",
+      "-m",
+      "-M",
+      "-c",
+      "-C",
+      "-f",
+      "--delete",
+      "--move",
+      "--copy",
+      "--force",
+      "--set-upstream-to",
+      "-u",
+      "--unset-upstream",
+    ]);
+    for (const arg of rest) {
+      if (mutatingFlags.has(arg)) return false;
+      if (!arg.startsWith("-")) return false;
+    }
+    return true;
+  }
+  return true;
+}
+
+function isSafeGhArgs(tokens: readonly string[]): boolean {
+  const s1 = tokens[1]?.toLowerCase();
+  const s2 = tokens[2]?.toLowerCase();
+  if (!s1) return false;
+  if (s1 === "status") return true;
+  if (s1 === "repo" && s2 === "view") return true;
+  if (s1 === "pr" && (s2 === "view" || s2 === "list" || s2 === "diff")) return true;
+  if (s1 === "issue" && (s2 === "view" || s2 === "list")) return true;
+  if (s1 === "release" && (s2 === "view" || s2 === "list")) return true;
+  if (s1 === "api") {
+    for (let i = 2; i < tokens.length; i += 1) {
+      const tok = tokens[i]!;
+      if (
+        tok === "-f" ||
+        tok === "-F" ||
+        tok === "--field" ||
+        tok === "--raw-field" ||
+        tok === "--input" ||
+        tok.startsWith("--field=") ||
+        tok.startsWith("--raw-field=") ||
+        tok.startsWith("--input=")
+      ) {
+        return false;
+      }
+      if (tok === "-X" || tok === "--method") {
+        const method = tokens[i + 1]?.toUpperCase();
+        if (method && method !== "GET" && method !== "HEAD") return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+function scanAndSplitShellSegments(body: string): {
+  segments: string[];
+  rejectedReason: string | null;
+} {
+  const segments: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+
+  const flush = () => {
+    const trimmed = current.trim();
+    if (trimmed.length > 0) {
+      segments.push(trimmed);
+    }
+    current = "";
+  };
+
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i]!;
+    const next = body[i + 1] ?? "";
+    const prev = i > 0 ? body[i - 1]! : "";
+
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === "`") {
+        return { segments: [], rejectedReason: "read_only_rejected_backtick" };
+      }
+      if (ch === "$" && next === "(") {
+        return { segments: [], rejectedReason: "read_only_rejected_substitution" };
+      }
+      current += ch;
+      if (ch === "\\" && i + 1 < body.length) {
+        current += next;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+
+    if (ch === "`") {
+      return { segments: [], rejectedReason: "read_only_rejected_backtick" };
+    }
+    if ((ch === "$" || ch === "<") && next === "(") {
+      return { segments: [], rejectedReason: "read_only_rejected_substitution" };
+    }
+
+    // Allow harmless fd duplication: 2>&1, 1>&2, >&2
+    if (ch === ">" && next === "&") {
+      const rest = body.slice(i);
+      const fdDup = rest.match(/^>&[12](?=$|[\s;|)&}])/);
+      if (fdDup) {
+        if ((prev === "1" || prev === "2") && /(?:^|\s)$/.test(body.slice(0, i - 1))) {
+          current = current.slice(0, -1).trimEnd();
+        }
+        i += fdDup[0].length - 1;
+        continue;
+      }
+      return { segments: [], rejectedReason: "read_only_rejected_redirect" };
+    }
+
+    if (ch === ">") {
+      return { segments: [], rejectedReason: "read_only_rejected_redirect" };
+    }
+
+    if (ch === "&" && next === "&") {
+      flush();
+      i += 1;
+      continue;
+    }
+    if (ch === "|") {
+      flush();
+      if (next === "|") i += 1;
+      continue;
+    }
+    if (ch === "&") {
+      return { segments: [], rejectedReason: "read_only_rejected_background" };
+    }
+    if (ch === ";" || ch === "\n" || ch === "\r" || ch === "{" || ch === "}") {
+      flush();
+      continue;
+    }
+
+    current += ch;
+  }
+
+  flush();
+  return { segments, rejectedReason: null };
+}
+
+export function evaluateReadOnlyExecute(toolCall: acp.ToolCallUpdate): {
+  allowed: boolean;
+  reason: string;
+} {
+  const raw =
+    toolCall.rawInput &&
+    typeof toolCall.rawInput === "object" &&
+    !Array.isArray(toolCall.rawInput)
+      ? (toolCall.rawInput as Record<string, unknown>)
+      : null;
+
+  // 1. Reject additionalPermissions escalation (e.g. filesystem write)
+  if (raw && raw["additionalPermissions"] != null) {
+    const ap = raw["additionalPermissions"];
+    if (typeof ap === "object" && !Array.isArray(ap)) {
+      const entries = Object.entries(ap as Record<string, unknown>);
+      const hasDisallowed = entries.some(([key, value]) => {
+        if (value == null || value === false) return false;
+        if (key === "network") return false;
+        if (Array.isArray(value)) return value.length > 0;
+        if (typeof value === "object") {
+          return Object.keys(value as Record<string, unknown>).length > 0;
+        }
+        return true;
+      });
+      if (hasDisallowed) {
+        return {
+          allowed: false,
+          reason: "read_only_rejected_additional_permissions",
+        };
+      }
+    } else if (ap) {
+      return {
+        allowed: false,
+        reason: "read_only_rejected_additional_permissions",
+      };
+    }
+  }
+
+  // 2. Check Codex network-access permission request shape
+  const isNetworkRequest =
+    /^https?\s+network\s+access\s+to\s+/i.test(toolCall.title ?? "") &&
+    typeof raw?.["url"] === "string" &&
+    /^https?:\/\//i.test(String(raw["url"]));
+
+  const hasExplicitCommand =
+    typeof raw?.["command"] === "string" ||
+    Array.isArray(raw?.["command"]) ||
+    typeof raw?.["cmd"] === "string" ||
+    Array.isArray(raw?.["cmd"]) ||
+    typeof raw?.["shell_command"] === "string";
+
+  if (isNetworkRequest && !hasExplicitCommand) {
+    return { allowed: true, reason: "read_only_allowed_network_access" };
+  }
+
+  // 3. Extract and unwrap at most ONE outer shell wrapper
+  const rawCommand = extractPrimaryCommandString(toolCall);
+  const body = stripSingleShellWrapper(rawCommand);
+  if (!body) {
+    return { allowed: false, reason: "read_only_rejected_kind:execute" };
+  }
+
+  // 4. Hard denylist checks (HTTP write flags, mutating methods, dynamic eval, sed -i, find -exec)
+  for (const rule of READ_ONLY_DENYLIST_PATTERNS) {
+    if (rule.test(body)) {
+      return { allowed: false, reason: "read_only_rejected_kind:execute" };
+    }
+  }
+
+  const { segments, rejectedReason } = scanAndSplitShellSegments(body);
+  if (rejectedReason) {
+    return { allowed: false, reason: rejectedReason };
+  }
+  if (segments.length === 0) {
+    return { allowed: false, reason: "read_only_rejected_kind:execute" };
+  }
+
+  // 5. Strict positive allowlist across EVERY segment
+  let hasAllowlistedCommand = false;
+  for (const segment of segments) {
+    if (isSafeControlOrLiteralSegment(segment)) {
+      continue;
+    }
+    const tokens = tokenizeSegment(segment);
+    if (tokens.length === 0) continue;
+
+    const verb = normalizeVerb(tokens[0]!);
+    if (READ_ONLY_FORBIDDEN_VERBS.has(verb) || !SAFE_READ_ONLY_VERBS.has(verb)) {
+      return { allowed: false, reason: "read_only_rejected_kind:execute" };
+    }
+    if ((verb === "git" || verb === "git.exe") && !isSafeGitArgs(tokens)) {
+      return { allowed: false, reason: "read_only_rejected_kind:execute" };
+    }
+    if ((verb === "gh" || verb === "gh.exe") && !isSafeGhArgs(tokens)) {
+      return { allowed: false, reason: "read_only_rejected_kind:execute" };
+    }
+    hasAllowlistedCommand = true;
+  }
+
+  if (!hasAllowlistedCommand) {
+    return { allowed: false, reason: "read_only_rejected_kind:execute" };
+  }
+
+  return {
+    allowed: true,
+    reason: isNetworkRequest
+      ? "read_only_allowed_network_access"
+      : "read_only_allowed_safe_execute",
+  };
+}
+
 function collectCandidatePaths(
   toolCall: acp.ToolCallUpdate,
 ): string[] {
@@ -181,12 +844,42 @@ function selectOption(
   options: acp.PermissionOption[],
   allow: boolean,
 ): acp.RequestPermissionResponse {
-  const preferredKinds: acp.PermissionOptionKind[] = allow
-    ? ["allow_once", "allow_always"]
-    : ["reject_once", "reject_always"];
+  if (allow) {
+    const preferredKinds: acp.PermissionOptionKind[] = [
+      "allow_once",
+      "allow_always",
+    ];
+    for (const kind of preferredKinds) {
+      const match = options.find((opt) => opt.kind === kind);
+      if (match) {
+        return {
+          outcome: {
+            outcome: "selected",
+            optionId: match.optionId,
+          },
+        };
+      }
+    }
+    return {
+      outcome: {
+        outcome: "cancelled",
+      },
+    };
+  }
 
-  for (const kind of preferredKinds) {
-    const match = options.find((opt) => opt.kind === kind);
+  // Prefer non-cancelling decline options before cancel options so codex-acp
+  // continues the turn instead of aborting with stopReason: "cancelled".
+  const rejectPriority: Array<(opt: acp.PermissionOption) => boolean> = [
+    (opt) =>
+      opt.kind === "reject_once" &&
+      (/\bdecline\b/i.test(opt.optionId) || /continue without/i.test(opt.name)),
+    (opt) => opt.kind === "reject_once" && !/\bcancel\b/i.test(opt.optionId),
+    (opt) => opt.kind === "reject_always" && !/\bcancel\b/i.test(opt.optionId),
+    (opt) => opt.kind === "reject_once",
+    (opt) => opt.kind === "reject_always",
+  ];
+  for (const predicate of rejectPriority) {
+    const match = options.find(predicate);
     if (match) {
       return {
         outcome: {
@@ -243,6 +936,14 @@ export function evaluateAcpPermission(
         allowed: true,
         reason: `read_only_allowed_kind:${kind}`,
         response: selectOption(options, true),
+      };
+    }
+    if (kind === "execute") {
+      const execDecision = evaluateReadOnlyExecute(toolCall);
+      return {
+        allowed: execDecision.allowed,
+        reason: execDecision.reason,
+        response: selectOption(options, execDecision.allowed),
       };
     }
     if (kind && MUTATING_KINDS.has(kind)) {
@@ -498,7 +1199,10 @@ export class AcpRunner {
     let timedOut = false;
     let cancelled = false;
     let cancelRequested = false;
+    let cancelPromise: Promise<void> | null = null;
     let connection: acp.ClientConnection | null = null;
+    const lastActivityKeyByTool = new Map<string, string>();
+    let lastThoughtActivityMs = 0;
 
     child.stderr?.on("data", (chunk: Buffer | string) => {
       stderr += chunk.toString();
@@ -512,31 +1216,35 @@ export class AcpRunner {
       }
     };
 
-    const performCancel = async (gracePeriodMs: number, isTimeout: boolean) => {
-      if (cancelRequested) return;
-      cancelRequested = true;
+    const performCancel = (gracePeriodMs: number, isTimeout: boolean): Promise<void> => {
       if (isTimeout) {
         timedOut = true;
       } else {
         cancelled = true;
       }
-
-      if (connection && sessionId) {
-        try {
-          await connection.agent.notify(acp.methods.agent.session.cancel, {
-            sessionId,
-          });
-        } catch {
-          // Best-effort cancellation notification
+      if (cancelPromise) {
+        return cancelPromise;
+      }
+      cancelRequested = true;
+      cancelPromise = (async () => {
+        if (connection && sessionId) {
+          try {
+            await connection.agent.notify(acp.methods.agent.session.cancel, {
+              sessionId,
+            });
+          } catch {
+            // Best-effort cancellation notification
+          }
         }
-      }
 
-      try {
-        connection?.close();
-      } catch {
-        // Ignore
-      }
-      await terminateProcessTree(pid, child, gracePeriodMs);
+        try {
+          connection?.close();
+        } catch {
+          // Ignore
+        }
+        await terminateProcessTree(pid, child, gracePeriodMs);
+      })();
+      return cancelPromise;
     };
 
     this.activeControllers.set(req.dispatchId, {
@@ -566,8 +1274,27 @@ export class AcpRunner {
                 toolCallId: params.toolCall.toolCallId,
                 kind: params.toolCall.kind ?? null,
                 title: params.toolCall.title ?? null,
+                rawInput: params.toolCall.rawInput ?? null,
+                options: params.options.map((o) => ({
+                  optionId: o.optionId,
+                  kind: o.kind,
+                  name: o.name,
+                })),
                 allowed: decision.allowed,
                 reason: decision.reason,
+                selected: decision.response.outcome,
+              });
+              const { outcome } = decision.response;
+              hooks.onPermissionDecision?.({
+                toolCallId: params.toolCall.toolCallId,
+                kind: params.toolCall.kind ?? null,
+                title: params.toolCall.title ?? null,
+                allowed: decision.allowed,
+                reason: decision.reason,
+                selectedOutcome: outcome.outcome,
+                selectedOptionId: outcome.outcome === "selected" ? outcome.optionId : null,
+                sourceChannel: "request_permission",
+                paths: collectCandidatePaths(params.toolCall),
               });
               return decision.response;
             },
@@ -582,6 +1309,11 @@ export class AcpRunner {
                   realWorkspace,
                 );
               } catch (err) {
+                hooks.onPermissionDecision?.({
+                  kind: "read", title: "fs/read_text_file", allowed: false,
+                  reason: `path_outside_workspace:${params.path}`,
+                  sourceChannel: "fs_read", paths: [params.path],
+                });
                 throw acp.RequestError.invalidParams(
                   undefined,
                   err instanceof Error ? err.message : String(err),
@@ -604,6 +1336,11 @@ export class AcpRunner {
             acp.methods.client.fs.writeTextFile,
             async ({ params }) => {
               if (req.mode !== "workspace-write") {
+                hooks.onPermissionDecision?.({
+                  kind: "edit", title: "fs/write_text_file", allowed: false,
+                  reason: "read_only_rejected_fs_write",
+                  sourceChannel: "fs_write", paths: [params.path],
+                });
                 throw acp.RequestError.invalidRequest(
                   undefined,
                   "fs/write_text_file is forbidden in read-only mode",
@@ -616,6 +1353,11 @@ export class AcpRunner {
                   realWorkspace,
                 );
               } catch (err) {
+                hooks.onPermissionDecision?.({
+                  kind: "edit", title: "fs/write_text_file", allowed: false,
+                  reason: `path_outside_workspace:${params.path}`,
+                  sourceChannel: "fs_write", paths: [params.path],
+                });
                 throw acp.RequestError.invalidParams(
                   undefined,
                   err instanceof Error ? err.message : String(err),
@@ -645,6 +1387,40 @@ export class AcpRunner {
                 const chunkText = update.content.text;
                 outputText += chunkText;
                 hooks.onProgress(chunkText);
+              } else if (
+                update.sessionUpdate === "tool_call" ||
+                update.sessionUpdate === "tool_call_update"
+              ) {
+                const u = update as Record<string, unknown>;
+                const toolCallId =
+                  typeof u["toolCallId"] === "string" ? u["toolCallId"] : null;
+                const title =
+                  typeof u["title"] === "string" ? u["title"] : null;
+                const status =
+                  typeof u["status"] === "string" ? u["status"] : null;
+                const toolKind =
+                  typeof u["kind"] === "string" ? u["kind"] : null;
+                const key = toolCallId ?? title ?? update.sessionUpdate;
+                const activitySig = `${status ?? ""}|${title ?? ""}`;
+                if (lastActivityKeyByTool.get(key) !== activitySig) {
+                  lastActivityKeyByTool.set(key, activitySig);
+                  hooks.onActivity?.({
+                    kind: update.sessionUpdate,
+                    toolCallId,
+                    title,
+                    status,
+                    toolKind,
+                  });
+                }
+              } else if (update.sessionUpdate === "agent_thought_chunk") {
+                const nowMs = Date.now();
+                if (nowMs - lastThoughtActivityMs >= 10_000) {
+                  lastThoughtActivityMs = nowMs;
+                  hooks.onActivity?.({
+                    kind: "thought",
+                    title: "reasoning",
+                  });
+                }
               } else if (update.sessionUpdate === "usage_update") {
                 const fromMeta = extractUsageFromObject(
                   update._meta,
@@ -834,10 +1610,10 @@ export class AcpRunner {
           dispatchId: req.dispatchId,
           worker: config.worker,
           transport: "acp",
-          status: cancelled || isCancelledStop
-            ? "CANCELLED"
-            : timedOut
-              ? "FAILED"
+          status: timedOut
+            ? "FAILED"
+            : cancelled || isCancelledStop
+              ? "CANCELLED"
               : isSuccessStop
                 ? "SUCCEEDED"
                 : "FAILED",
@@ -845,16 +1621,17 @@ export class AcpRunner {
           stdout: transcriptLines.join("\n"),
           stderr,
           outputText: outputText.trim(),
-          outcome: promptResp.stopReason,
+          outcome: timedOut ? "timeout" : promptResp.stopReason,
           usage: finalizeUsage(observedUsage, "acp_usage_not_exposed"),
           exitCode: child.exitCode ?? 0,
           timedOut,
-          cancelled: cancelled || isCancelledStop,
+          cancelled: !timedOut && (cancelled || isCancelledStop),
           durationMs: Date.now() - startedAt,
           agentVersion,
           model,
-          errorMessage:
-            promptResp.stopReason === "refusal"
+          errorMessage: timedOut
+            ? `ACP execution timed out after ${req.timeoutMs}ms`
+            : promptResp.stopReason === "refusal"
               ? "Agent refused the prompt"
               : null,
         };

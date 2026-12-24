@@ -28,7 +28,13 @@ import {
   type HostClientOptions,
   type HostRpcClient,
 } from "../rpc/host-client.js";
-import { runDirectTask } from "./direct-orchestrator.js";
+import {
+  runDirectTask,
+  runParallelDirectWorkflow,
+  type ParallelBranchSpec,
+  type ParallelDirectRunResult,
+  type ParallelSynthesizeSpec,
+} from "./direct-orchestrator.js";
 
 export interface ZimoCliDependencies {
   stdout?: Pick<NodeJS.WriteStream, "write">;
@@ -56,6 +62,8 @@ const VALUE_FLAGS = new Set([
   "worker",
   "role",
   "workflow",
+  "plan-file",
+  "prompt-file",
   "continue-task",
   "approval",
   "comment",
@@ -132,7 +140,7 @@ function printHelp(write: (s: string) => void): void {
       "  zimo init [--workspace <dir>] [--provider <name>] [--model <id>] [--base-url <url>] [--api-key-env <ENV>] [--overwrite] [--json]",
       "  zimo doctor [--zimo-home <dir>] [--json]",
       "  zimo chat [--workspace <dir>] [--zimo-home <dir>]",
-      '  zimo run "<prompt>" --workspace <dir> [--no-plan] [--worker <agy|codex|claude|grok>] [--role <role>] [--workflow <plan-then-code|single>] [--direct] [--json]',
+      '  zimo run "<prompt>" --workspace <dir> [--no-plan] [--worker <agy|codex|claude|grok>] [--role <role>] [--workflow <plan-then-code|single|parallel>] [--prompt-file <path>] [--plan-file <spec.json>] [--direct] [--json]',
       "  zimo run --direct --continue-task <taskId> --approval <approvalId> --workspace <dir>",
       "  zimo status [taskId] [--run <runId>] [--limit <n>] [--json]",
       '  zimo approve <approvalId> [--task <taskId>] [--plan-version <n>] [--comment "..."] [--json]',
@@ -875,16 +883,11 @@ async function handleRun(
   writeOut: (s: string) => void,
   writeErr: (s: string) => void,
 ): Promise<number> {
-  const prompt = restArgs.join(" ").trim();
+  const positionalPrompt = restArgs.join(" ").trim();
+  const promptFileRaw = getFlag(parsed, "prompt-file");
+  const planFileRaw = getFlag(parsed, "plan-file");
   const continueTaskId = getFlag(parsed, "continue-task");
   const approvalId = getFlag(parsed, "approval");
-
-  if (!prompt && !continueTaskId) {
-    writeErr(
-      'Usage: zimo run "<prompt>" --workspace <dir> [--no-plan] [--worker <name>] [--role <role>] [--direct] [--json]\n',
-    );
-    return 2;
-  }
 
   const workspace = path.resolve(getFlag(parsed, "workspace") ?? cwd());
   const noPlan = parsed.booleans.has("no-plan");
@@ -897,6 +900,122 @@ async function handleRun(
   const constraints = getFlagAll(parsed, "constraint");
   const acceptance = getFlagAll(parsed, "acceptance");
 
+  if (positionalPrompt && promptFileRaw) {
+    writeErr("Provide either a positional prompt or --prompt-file, not both.\n");
+    return 2;
+  }
+
+  let prompt = positionalPrompt;
+  if (promptFileRaw) {
+    const promptPath = path.resolve(cwd(), promptFileRaw);
+    prompt = fs.readFileSync(promptPath, "utf8").replace(/^\uFEFF/, "").trim();
+  }
+
+  const workflow =
+    workflowRaw === "plan-then-code" ||
+    workflowRaw === "single" ||
+    workflowRaw === "parallel"
+      ? workflowRaw
+      : undefined;
+
+  if (workflowRaw && !workflow) {
+    writeErr(
+      `Unsupported --workflow "${workflowRaw}". Expected plan-then-code, single, or parallel.\n`,
+    );
+    return 2;
+  }
+
+  if (workflow === "parallel") {
+    if (!planFileRaw) {
+      writeErr(
+        "Usage: zimo run --direct --workflow parallel --plan-file <spec.json> [--workspace <dir>] [--json]\n",
+      );
+      return 2;
+    }
+    const planPath = path.resolve(cwd(), planFileRaw);
+    const rawSpec = JSON.parse(
+      fs.readFileSync(planPath, "utf8").replace(/^\uFEFF/, ""),
+    ) as {
+      goal?: string;
+      workspace?: string;
+      branches?: ParallelBranchSpec[];
+      synthesize?: ParallelSynthesizeSpec;
+      timeoutMs?: number;
+      maxConcurrency?: number;
+      requireAllBranches?: boolean;
+    };
+
+    if (!Array.isArray(rawSpec.branches) || rawSpec.branches.length === 0) {
+      writeErr("Parallel --plan-file must contain a non-empty `branches` array.\n");
+      return 2;
+    }
+
+    const baseWorkspace = path.resolve(
+      getFlag(parsed, "workspace") ?? rawSpec.workspace ?? cwd(),
+    );
+    const branches: ParallelBranchSpec[] = rawSpec.branches.map((b) => ({
+      ...b,
+      worker: b.worker ? WorkerNameSchema.parse(b.worker) : undefined,
+      role: b.role ? WorkerRoleSchema.parse(b.role) : undefined,
+      workspace: b.workspace
+        ? path.resolve(baseWorkspace, b.workspace)
+        : baseWorkspace,
+    }));
+    const synthesize: ParallelSynthesizeSpec | undefined = rawSpec.synthesize
+      ? {
+          ...rawSpec.synthesize,
+          worker: rawSpec.synthesize.worker
+            ? WorkerNameSchema.parse(rawSpec.synthesize.worker)
+            : undefined,
+          role: rawSpec.synthesize.role
+            ? WorkerRoleSchema.parse(rawSpec.synthesize.role)
+            : undefined,
+          workspace: rawSpec.synthesize.workspace
+            ? path.resolve(baseWorkspace, rawSpec.synthesize.workspace)
+            : baseWorkspace,
+        }
+      : undefined;
+
+    const effectiveTimeoutMs =
+      timeoutMs !== undefined && !Number.isNaN(timeoutMs)
+        ? timeoutMs
+        : rawSpec.timeoutMs;
+
+    const client = makeHostClient(false);
+    try {
+      const result = await runParallelDirectWorkflow(client, {
+        workspace: baseWorkspace,
+        ...(rawSpec.goal ? { goal: rawSpec.goal } : {}),
+        branches,
+        ...(synthesize ? { synthesize } : {}),
+        ...(effectiveTimeoutMs !== undefined
+          ? { timeoutMs: effectiveTimeoutMs }
+          : {}),
+        ...(rawSpec.maxConcurrency !== undefined
+          ? { maxConcurrency: rawSpec.maxConcurrency }
+          : {}),
+        ...(rawSpec.requireAllBranches !== undefined
+          ? { requireAllBranches: rawSpec.requireAllBranches }
+          : {}),
+      });
+      if (jsonOutput) {
+        writeOut(`${JSON.stringify(result, null, 2)}\n`);
+      } else {
+        formatParallelResult(result, writeOut);
+      }
+      return result.status === "SUCCEEDED" ? 0 : 1;
+    } finally {
+      await client.close();
+    }
+  }
+
+  if (!prompt && !continueTaskId) {
+    writeErr(
+      'Usage: zimo run "<prompt>" --workspace <dir> [--no-plan] [--worker <name>] [--role <role>] [--prompt-file <path>] [--workflow <plan-then-code|single|parallel>] [--direct] [--json]\n',
+    );
+    return 2;
+  }
+
   let worker: WorkerName | undefined;
   if (workerRaw) {
     worker = WorkerNameSchema.parse(workerRaw);
@@ -905,10 +1024,6 @@ async function handleRun(
   if (roleRaw) {
     role = WorkerRoleSchema.parse(roleRaw);
   }
-  const workflow =
-    workflowRaw === "plan-then-code" || workflowRaw === "single"
-      ? workflowRaw
-      : undefined;
 
   const useDirect =
     direct ||
@@ -1047,6 +1162,48 @@ function formatDirectResult(
   }
 
   if (result.error) {
+    lines.push("", `Error: ${result.error}`);
+  }
+
+  writeOut(`${lines.join("\n")}\n`);
+}
+
+function formatParallelResult(
+  result: ParallelDirectRunResult,
+  writeOut: (s: string) => void,
+): void {
+  const lines: string[] = [
+    `Workflow:  ${result.workflow}`,
+    `Status:    ${result.status}`,
+    `RunId:     ${result.runId}`,
+    `WallClock: ${result.parallelWallClockMs}ms (sum=${result.sumBranchDurationMs}ms)`,
+    "",
+    "Branches:",
+  ];
+
+  for (const branch of result.branches) {
+    lines.push(
+      `  - ${branch.id}: ${branch.status} (${branch.workerUsed ?? "none"}/${branch.roleUsed}, ${branch.durationMs}ms, taskId=${branch.taskId || "none"}, dispatchId=${branch.dispatchId ?? "none"})`,
+    );
+    if (branch.error) {
+      lines.push(`    error: ${branch.error}`);
+    }
+  }
+
+  if (result.synthesis) {
+    const s = result.synthesis;
+    lines.push(
+      "",
+      `Synthesis: ${s.status} (${s.workerUsed ?? "none"}/${s.roleUsed}, ${s.durationMs}ms, taskId=${s.taskId || "none"}, dispatchId=${s.dispatchId ?? "none"})`,
+    );
+    if (s.executionResult?.outputText) {
+      lines.push("", s.executionResult.outputText);
+    } else if (s.error) {
+      lines.push(`Error: ${s.error}`);
+    }
+  }
+
+  if (result.error && !result.synthesis) {
     lines.push("", `Error: ${result.error}`);
   }
 

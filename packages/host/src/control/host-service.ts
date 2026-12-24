@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -49,6 +50,7 @@ import {
   type WorkerRunHandle,
 } from "@zimo/protocol";
 import type { z } from "zod";
+import { isProcessAlive } from "../adapters/process-utils.js";
 import {
   HostDatabase,
   toExecutionSummary,
@@ -82,6 +84,7 @@ interface ActiveExecution {
   worker: WorkerName;
   role: WorkerRole;
   mode: ExecutionMode;
+  workspace: string;
   artifactDir: string;
   startedAtMs: number;
   adapter: WorkerAdapter;
@@ -90,6 +93,7 @@ interface ActiveExecution {
   settled: boolean;
   cancelRequested: boolean;
   timedOutByHost: boolean;
+  flushProgress: () => void;
   finalizePromise: Promise<void>;
   resolveFinalize: () => void;
 }
@@ -191,9 +195,11 @@ export class HostService {
 
   private readonly adapters: Map<WorkerName, WorkerAdapter>;
   private readonly probeCache = new Map<WorkerName, WorkerProbeResult>();
+  private readonly probeInFlight = new Map<WorkerName, Promise<WorkerProbeResult>>();
   private readonly activeExecutions = new Map<string, ActiveExecution>();
   private readonly defaultTimeoutMs: number;
   private readonly defaultCancelGracePeriodMs: number;
+  private closing = false;
   private closed = false;
 
   constructor(options: HostServiceOptions) {
@@ -234,6 +240,15 @@ export class HostService {
     const now = new Date().toISOString();
 
     for (const exec of inFlight) {
+      // Do not mark executions belonging to another live zimo-host process as UNKNOWN.
+      if (
+        exec.hostPid != null &&
+        exec.hostPid !== process.pid &&
+        isProcessAlive(exec.hostPid)
+      ) {
+        continue;
+      }
+
       const task = this.db.getTask(exec.taskId);
       this.db.transaction(() => {
         this.db.markExecutionUnknown(
@@ -338,15 +353,12 @@ export class HostService {
       "list_workers",
     );
 
-    const workers: WorkerProbeResult[] = [];
-    for (const name of WORKER_ORDER) {
-      const adapter = this.adapters.get(name);
-      if (!adapter) {
-        continue;
-      }
-      const probe = await this.probeWorker(adapter, params.refresh === true);
-      workers.push(probe);
-    }
+    const registered = WORKER_ORDER.map((name) => this.adapters.get(name)).filter(
+      (adapter): adapter is WorkerAdapter => Boolean(adapter),
+    );
+    const workers = await Promise.all(
+      registered.map((adapter) => this.probeWorker(adapter, params.refresh === true)),
+    );
 
     return { workers };
   }
@@ -1264,32 +1276,35 @@ export class HostService {
   }
 
   async close(): Promise<void> {
-    if (this.closed) {
+    if (this.closing || this.closed) {
       return;
     }
-    this.closed = true;
+    this.closing = true;
 
     const active = [...this.activeExecutions.values()];
     for (const item of active) {
+      item.cancelRequested = true;
       if (item.timeoutTimer) {
         clearTimeout(item.timeoutTimer);
         item.timeoutTimer = null;
       }
       try {
-        await item.adapter.cancel(item.handle, 200);
+        await item.adapter.cancel(item.handle, 500);
       } catch {
         // Ignore shutdown cancel errors.
       }
     }
 
+    const closeWaitMs = Math.max(this.defaultCancelGracePeriodMs + 1_000, 3_000);
     await Promise.race([
       Promise.all(active.map((item) => item.finalizePromise)),
       new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 1_000);
+        const timer = setTimeout(resolve, closeWaitMs);
         timer.unref?.();
       }),
     ]);
 
+    this.closed = true;
     this.db.close();
   }
 
@@ -1304,26 +1319,42 @@ export class HostService {
       if (cached) {
         return cached;
       }
+      const existing = this.probeInFlight.get(adapter.name);
+      if (existing) {
+        return existing;
+      }
     }
-    let result: WorkerProbeResult;
-    try {
-      result = await adapter.probe();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      result = {
-        name: adapter.name,
-        available: false,
-        version: null,
-        authStatus: "unknown",
-        roles: [...adapter.defaultRoles],
-        supportsResume: false,
-        binaryPath: null,
-        transport: adapter.transport,
-        reason: msg,
-      };
+
+    const probePromise = (async (): Promise<WorkerProbeResult> => {
+      let result: WorkerProbeResult;
+      try {
+        result = await adapter.probe();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        result = {
+          name: adapter.name,
+          available: false,
+          version: null,
+          authStatus: "unknown",
+          roles: [...adapter.defaultRoles],
+          supportsResume: false,
+          binaryPath: null,
+          transport: adapter.transport,
+          reason: msg,
+        };
+      }
+      this.probeCache.set(adapter.name, result);
+      return result;
+    })().finally(() => {
+      if (this.probeInFlight.get(adapter.name) === probePromise) {
+        this.probeInFlight.delete(adapter.name);
+      }
+    });
+
+    if (!refresh) {
+      this.probeInFlight.set(adapter.name, probePromise);
     }
-    this.probeCache.set(adapter.name, result);
-    return result;
+    return probePromise;
   }
 
   private async requireAvailableAdapter(
@@ -1504,6 +1535,7 @@ export class HostService {
         approvalId: input.approvalId,
         idempotencyKey: input.idempotencyKey,
         pid: null,
+        hostPid: process.pid,
         status: "STARTING",
         exitCode: null,
         outcome: null,
@@ -1528,8 +1560,86 @@ export class HostService {
 
     let startedEmitted = false;
     let currentStatus: "STARTING" | "RUNNING" = "STARTING";
+    let progressBuffer = "";
+    let progressFlushTimer: NodeJS.Timeout | null = null;
 
-    const hooks = {
+    const flushProgress = (): void => {
+      if (progressFlushTimer) {
+        clearTimeout(progressFlushTimer);
+        progressFlushTimer = null;
+      }
+      if (this.closed || progressBuffer.length === 0) {
+        progressBuffer = "";
+        return;
+      }
+      const chunk = progressBuffer;
+      progressBuffer = "";
+      for (let offset = 0; offset < chunk.length; offset += 4_096) {
+        this.traceWriter.emit({
+          runId: input.task.runId,
+          taskId: input.task.taskId,
+          dispatchId,
+          sessionId: input.sessionId,
+          eventType: "worker.progress",
+          source: "worker",
+          status: "RUNNING",
+          payload: {
+            worker: input.adapter.name,
+            chunk: chunk.slice(offset, offset + 4_096),
+          },
+        });
+      }
+    };
+
+    const hooks: import("@zimo/protocol").WorkerHooks = {
+      onPermissionDecision: (event) => {
+        if (this.closed) return;
+        flushProgress();
+        this.traceWriter.emit({
+          runId: input.task.runId,
+          taskId: input.task.taskId,
+          dispatchId,
+          sessionId: input.sessionId,
+          eventType: "permission.decided",
+          source: "host",
+          status: event.allowed ? "ALLOWED" : "DENIED",
+          payload: {
+            worker: input.adapter.name,
+            role: input.role,
+            mode: input.mode,
+            toolCallId: event.toolCallId ?? null,
+            kind: event.kind ?? null,
+            title: event.title ?? null,
+            allowed: event.allowed,
+            reason: event.reason,
+            selectedOutcome: event.selectedOutcome ?? null,
+            selectedOptionId: event.selectedOptionId ?? null,
+            sourceChannel: event.sourceChannel ?? "request_permission",
+            ...(event.paths?.length ? { paths: event.paths } : {}),
+          },
+        });
+      },
+      onActivity: (event) => {
+        if (this.closed || this.closing) return;
+        flushProgress();
+        this.traceWriter.emit({
+          runId: input.task.runId,
+          taskId: input.task.taskId,
+          dispatchId,
+          sessionId: input.sessionId,
+          eventType: "worker.progress",
+          source: "worker",
+          status: "RUNNING",
+          payload: {
+            worker: input.adapter.name,
+            kind: event.kind,
+            toolCallId: event.toolCallId ?? null,
+            title: event.title ?? null,
+            toolStatus: event.status ?? null,
+            toolKind: event.toolKind ?? null,
+          },
+        });
+      },
       onStarted: (pid: number | null): void => {
         if (this.closed) {
           return;
@@ -1559,22 +1669,19 @@ export class HostService {
         }
       },
       onProgress: (chunk: string): void => {
-        if (this.closed || chunk.length === 0) {
+        if (this.closed || this.closing || chunk.length === 0) {
           return;
         }
-        this.traceWriter.emit({
-          runId: input.task.runId,
-          taskId: input.task.taskId,
-          dispatchId,
-          sessionId: input.sessionId,
-          eventType: "worker.progress",
-          source: "worker",
-          status: "RUNNING",
-          payload: {
-            worker: input.adapter.name,
-            chunk: chunk.slice(0, 4_096),
-          },
-        });
+        progressBuffer += chunk;
+        if (progressBuffer.length >= 512) {
+          flushProgress();
+        } else if (!progressFlushTimer) {
+          progressFlushTimer = setTimeout(() => {
+            progressFlushTimer = null;
+            flushProgress();
+          }, 250);
+          progressFlushTimer.unref?.();
+        }
       },
     };
 
@@ -1655,6 +1762,7 @@ export class HostService {
       worker: input.adapter.name,
       role: input.role,
       mode: input.mode,
+      workspace: input.workspace,
       artifactDir,
       startedAtMs,
       adapter: input.adapter,
@@ -1663,6 +1771,7 @@ export class HostService {
       settled: false,
       cancelRequested: false,
       timedOutByHost: false,
+      flushProgress,
       finalizePromise,
       resolveFinalize,
     };
@@ -1679,6 +1788,22 @@ export class HostService {
         void active.adapter
           .cancel(active.handle, this.defaultCancelGracePeriodMs)
           .catch(() => undefined)
+          .then(async () => {
+            if (active.settled) {
+              return;
+            }
+            const settleGraceMs = Math.min(
+              this.defaultCancelGracePeriodMs,
+              1_500,
+            );
+            await Promise.race([
+              active.handle.done.catch(() => undefined),
+              new Promise<void>((resolve) => {
+                const timer = setTimeout(resolve, settleGraceMs);
+                timer.unref?.();
+              }),
+            ]);
+          })
           .finally(() => {
             if (!active.settled) {
               this.finalizeExecution(active, {
@@ -1756,6 +1881,8 @@ export class HostService {
       active.resolveFinalize();
       return;
     }
+
+    active.flushProgress();
 
     const endedAt = new Date().toISOString();
     const timedOut = result.timedOut || active.timedOutByHost;
@@ -1931,6 +2058,61 @@ export class HostService {
       });
     }
 
+    let verification: {
+      emptyOutput: boolean;
+      timedOut: boolean;
+      cancelled: boolean;
+      gitChecked: boolean;
+      changedFiles: string[];
+      untrackedFiles: string[];
+    } = {
+      emptyOutput: (result.outputText ?? "").trim().length === 0,
+      timedOut,
+      cancelled,
+      gitChecked: false,
+      changedFiles: [],
+      untrackedFiles: [],
+    };
+    if (active.mode === "workspace-write" && fs.existsSync(active.workspace)) {
+      try {
+        const gitRes = spawnSync(
+          "git",
+          ["-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=all"],
+          {
+            cwd: active.workspace,
+            encoding: "utf8",
+            windowsHide: true,
+            timeout: 3_000,
+          },
+        );
+        if (gitRes.status === 0 && typeof gitRes.stdout === "string") {
+          const changedFiles: string[] = [];
+          const untrackedFiles: string[] = [];
+          for (const rawLine of gitRes.stdout.trimEnd().split(/\r?\n/)) {
+            if (rawLine.length < 4) continue;
+            const code = rawLine.slice(0, 2);
+            const rest = rawLine.slice(3).trim();
+            const paths = rest.includes(" -> ")
+              ? rest.split(" -> ").map((p) => p.trim().replace(/\\/g, "/"))
+              : [rest.replace(/\\/g, "/")];
+            if (code === "??") {
+              untrackedFiles.push(...paths);
+            } else {
+              changedFiles.push(...paths);
+            }
+          }
+          verification = {
+            ...verification,
+            gitChecked: true,
+            changedFiles,
+            untrackedFiles,
+          };
+        }
+      } catch {
+        // Best-effort zero-token post-execution check only
+      }
+    }
+
     this.traceWriter.emit({
       runId: active.runId,
       taskId: active.taskId,
@@ -1956,6 +2138,7 @@ export class HostService {
         taskStatus: nextTaskStatus,
         nativeSessionId: result.nativeSessionId,
         errorMessage: finalErrorMessage,
+        verification,
       },
     });
 

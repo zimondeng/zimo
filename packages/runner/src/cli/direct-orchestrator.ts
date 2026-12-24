@@ -13,15 +13,19 @@ import {
   type TranscriptContext,
   type Usage as PiUsage,
 } from "@earendil-works/pi-ai";
-import type {
-  ExecutionMode,
-  ReadResultResult,
-  RequestApprovalResult,
-  WorkerName,
-  WorkerProbeResult,
-  WorkerRole,
+import {
+  DEFAULT_DISPATCH_TIMEOUT_MS,
+  type ExecutionMode,
+  type ReadResultResult,
+  type RequestApprovalResult,
+  type WorkerName,
+  type WorkerProbeResult,
+  type WorkerRole,
 } from "@zimo/protocol";
-import type { HostRpcClient } from "../rpc/host-client.js";
+import {
+  DEFAULT_WAIT_GRACE_BUFFER_MS,
+  type HostRpcClient,
+} from "../rpc/host-client.js";
 
 export const DEFAULT_ROLE_ROUTING: Readonly<
   Record<WorkerRole, readonly WorkerName[]>
@@ -226,7 +230,7 @@ export async function runDirectTask(
 
   const result = await client.waitForDispatch(dispatch.dispatchId, {
     taskId: created.taskId,
-    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    timeoutMs: (options.timeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS) + DEFAULT_WAIT_GRACE_BUFFER_MS,
   });
 
   return {
@@ -313,7 +317,7 @@ async function runPlanThenCodePhase1(
 
   const planResult = await client.waitForDispatch(dispatch.dispatchId, {
     taskId: created.taskId,
-    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    timeoutMs: (options.timeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS) + DEFAULT_WAIT_GRACE_BUFFER_MS,
   });
 
   if (planResult.status !== "SUCCEEDED") {
@@ -446,7 +450,7 @@ async function continueApprovedDirectTask(
 
   const executionResult = await client.waitForDispatch(dispatch.dispatchId, {
     taskId: queried.task.taskId,
-    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    timeoutMs: (options.timeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS) + DEFAULT_WAIT_GRACE_BUFFER_MS,
   });
 
   return {
@@ -482,6 +486,367 @@ function inferRoleFromWorker(
     default:
       return undefined;
   }
+}
+
+export interface ParallelBranchSpec {
+  id: string;
+  prompt: string;
+  worker?: WorkerName;
+  role?: WorkerRole;
+  mode?: ExecutionMode;
+  workspace?: string;
+  goal?: string;
+  constraints?: string[];
+  acceptance?: string[];
+  timeoutMs?: number;
+}
+
+export interface ParallelSynthesizeSpec {
+  prompt: string;
+  worker?: WorkerName;
+  role?: WorkerRole;
+  mode?: ExecutionMode;
+  workspace?: string;
+  goal?: string;
+  constraints?: string[];
+  acceptance?: string[];
+  timeoutMs?: number;
+  maxBranchChars?: number;
+}
+
+export interface ParallelDirectRunOptions {
+  workspace: string;
+  runId?: string;
+  goal?: string;
+  branches: readonly ParallelBranchSpec[];
+  synthesize?: ParallelSynthesizeSpec;
+  timeoutMs?: number;
+  maxConcurrency?: number;
+  requireAllBranches?: boolean;
+}
+
+export interface ParallelBranchResult {
+  id: string;
+  taskId: string;
+  dispatchId: string | null;
+  workerUsed: WorkerName | null;
+  roleUsed: WorkerRole;
+  mode: ExecutionMode;
+  status: string;
+  startedAt: string;
+  endedAt: string;
+  durationMs: number;
+  executionResult?: ReadResultResult;
+  error?: string;
+}
+
+export interface ParallelDirectRunResult {
+  workflow: "parallel";
+  runId: string;
+  status: "SUCCEEDED" | "FAILED" | "PARTIAL";
+  parallelWallClockMs: number;
+  sumBranchDurationMs: number;
+  branches: ParallelBranchResult[];
+  synthesis?: ParallelBranchResult;
+  error?: string;
+}
+
+function buildSynthesisPrompt(
+  spec: ParallelSynthesizeSpec,
+  branches: readonly ParallelBranchResult[],
+): string {
+  const maxChars = spec.maxBranchChars ?? 14_000;
+  const sections = branches.map((b) => {
+    const raw = b.executionResult?.outputText ?? "";
+    const text =
+      raw.length > maxChars
+        ? `${raw.slice(0, maxChars)}\n\n[truncated at ${maxChars} chars; full output length ${raw.length}]`
+        : raw;
+    return [
+      `### Branch \`${b.id}\` (${b.workerUsed ?? "none"} / ${b.roleUsed} / ${b.status})`,
+      `- taskId: ${b.taskId || "(none)"}`,
+      `- dispatchId: ${b.dispatchId ?? "(none)"}`,
+      `- durationMs: ${b.durationMs}`,
+      ...(b.error ? [`- error: ${b.error}`] : []),
+      "",
+      text || "(empty output)",
+    ].join("\n");
+  });
+
+  return [spec.prompt.trim(), "", "---", "", ...sections].join("\n");
+}
+
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  maxConcurrency: number | undefined,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (
+    !maxConcurrency ||
+    maxConcurrency <= 0 ||
+    maxConcurrency >= items.length
+  ) {
+    return await Promise.all(items.map((item, idx) => fn(item, idx)));
+  }
+
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(maxConcurrency, items.length));
+
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const idx = nextIndex;
+      nextIndex += 1;
+      if (idx >= items.length) {
+        return;
+      }
+      results[idx] = await fn(items[idx]!, idx);
+    }
+  });
+
+  await Promise.all(runners);
+  return results;
+}
+
+/**
+ * Runs multiple independent branch tasks concurrently under a single shared `runId`,
+ * then optionally dispatches a synthesis task receiving all branch outputs.
+ */
+export async function runParallelDirectWorkflow(
+  client: HostRpcClient,
+  options: ParallelDirectRunOptions,
+): Promise<ParallelDirectRunResult> {
+  if (!options.branches || options.branches.length === 0) {
+    throw new Error("Parallel workflow requires at least one branch.");
+  }
+
+  const { workers } = await client.listWorkers();
+  const runId = options.runId ?? `run_${randomUUID().replace(/-/g, "")}`;
+
+  // Ensure worker selection is resolved upfront before launching tasks.
+  const preparedBranches = options.branches.map((branch) => {
+    const role: WorkerRole =
+      branch.role ?? inferRoleFromWorker(branch.worker) ?? "researcher";
+    const mode: ExecutionMode = branch.mode ?? defaultModeForRole(role);
+    const selection = selectWorkerForRole(
+      workers,
+      role,
+      branch.worker,
+      Boolean(branch.worker),
+    );
+    return { branch, role, mode, selection };
+  });
+
+  const wallStartMs = Date.now();
+  const branches = await runWithConcurrency(
+    preparedBranches,
+    options.maxConcurrency,
+    async ({ branch, role, mode, selection }): Promise<ParallelBranchResult> => {
+      const branchStartMs = Date.now();
+      const startedAt = new Date(branchStartMs).toISOString();
+
+      if (!selection.worker) {
+        const endedAt = new Date().toISOString();
+        return {
+          id: branch.id,
+          taskId: "",
+          dispatchId: null,
+          workerUsed: null,
+          roleUsed: role,
+          mode,
+          status: "FAILED",
+          startedAt,
+          endedAt,
+          durationMs: Date.now() - branchStartMs,
+          error: selection.reason ?? `No available worker for role "${role}"`,
+        };
+      }
+
+      try {
+        const workspace = branch.workspace ?? options.workspace;
+        const created = await client.createTask({
+          runId,
+          goal: branch.goal ?? branch.prompt,
+          workspace,
+          constraints: branch.constraints ?? [],
+          acceptance: branch.acceptance ?? [],
+        });
+
+        const timeoutMs = branch.timeoutMs ?? options.timeoutMs;
+        const dispatch = await client.dispatchTask({
+          idempotencyKey: `par_${created.taskId}_${branch.id}_${selection.worker.name}_${randomUUID()}`,
+          taskId: created.taskId,
+          worker: selection.worker.name,
+          role,
+          workspace: created.workspace,
+          prompt: branch.prompt,
+          mode,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        });
+
+        const result = await client.waitForDispatch(dispatch.dispatchId, {
+          taskId: created.taskId,
+          timeoutMs: (timeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS) + DEFAULT_WAIT_GRACE_BUFFER_MS,
+        });
+
+        const endedAt = new Date().toISOString();
+        return {
+          id: branch.id,
+          taskId: created.taskId,
+          dispatchId: result.dispatchId,
+          workerUsed: selection.worker.name,
+          roleUsed: role,
+          mode,
+          status: result.status,
+          startedAt,
+          endedAt,
+          durationMs: Date.now() - branchStartMs,
+          executionResult: result,
+          ...(result.errorMessage ? { error: result.errorMessage } : {}),
+        };
+      } catch (err) {
+        const endedAt = new Date().toISOString();
+        return {
+          id: branch.id,
+          taskId: "",
+          dispatchId: null,
+          workerUsed: selection.worker.name,
+          roleUsed: role,
+          mode,
+          status: "FAILED",
+          startedAt,
+          endedAt,
+          durationMs: Date.now() - branchStartMs,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+  const parallelWallClockMs = Date.now() - wallStartMs;
+  const sumBranchDurationMs = branches.reduce((acc, b) => acc + b.durationMs, 0);
+
+  const succeededCount = branches.filter((b) => b.status === "SUCCEEDED").length;
+  const allSucceeded = succeededCount === branches.length;
+  const requireAll = options.requireAllBranches !== false;
+  const shouldSynthesize =
+    Boolean(options.synthesize) &&
+    (requireAll ? allSucceeded : succeededCount > 0);
+
+  let synthesis: ParallelBranchResult | undefined;
+  if (shouldSynthesize && options.synthesize) {
+    const spec = options.synthesize;
+    const role: WorkerRole =
+      spec.role ?? inferRoleFromWorker(spec.worker) ?? "planner";
+    const mode: ExecutionMode = spec.mode ?? "read-only";
+    const selection = selectWorkerForRole(
+      workers,
+      role,
+      spec.worker,
+      Boolean(spec.worker),
+    );
+    const synthStartMs = Date.now();
+    const startedAt = new Date(synthStartMs).toISOString();
+
+    if (!selection.worker) {
+      synthesis = {
+        id: "synthesize",
+        taskId: "",
+        dispatchId: null,
+        workerUsed: null,
+        roleUsed: role,
+        mode,
+        status: "FAILED",
+        startedAt,
+        endedAt: new Date().toISOString(),
+        durationMs: Date.now() - synthStartMs,
+        error: selection.reason ?? `No available worker for synthesis role "${role}"`,
+      };
+    } else {
+      try {
+        const promptText = buildSynthesisPrompt(spec, branches);
+        const created = await client.createTask({
+          runId,
+          goal: spec.goal ?? spec.prompt,
+          workspace: spec.workspace ?? options.workspace,
+          constraints: spec.constraints ?? [],
+          acceptance: spec.acceptance ?? [],
+        });
+        const timeoutMs = spec.timeoutMs ?? options.timeoutMs;
+        const dispatch = await client.dispatchTask({
+          idempotencyKey: `syn_${created.taskId}_${selection.worker.name}_${randomUUID()}`,
+          taskId: created.taskId,
+          worker: selection.worker.name,
+          role,
+          workspace: created.workspace,
+          prompt: promptText,
+          mode,
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        });
+        const result = await client.waitForDispatch(dispatch.dispatchId, {
+          taskId: created.taskId,
+          timeoutMs: (timeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS) + DEFAULT_WAIT_GRACE_BUFFER_MS,
+        });
+        synthesis = {
+          id: "synthesize",
+          taskId: created.taskId,
+          dispatchId: result.dispatchId,
+          workerUsed: selection.worker.name,
+          roleUsed: role,
+          mode,
+          status: result.status,
+          startedAt,
+          endedAt: new Date().toISOString(),
+          durationMs: Date.now() - synthStartMs,
+          executionResult: result,
+          ...(result.errorMessage ? { error: result.errorMessage } : {}),
+        };
+      } catch (err) {
+        synthesis = {
+          id: "synthesize",
+          taskId: "",
+          dispatchId: null,
+          workerUsed: selection.worker.name,
+          roleUsed: role,
+          mode,
+          status: "FAILED",
+          startedAt,
+          endedAt: new Date().toISOString(),
+          durationMs: Date.now() - synthStartMs,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+  }
+
+  let status: "SUCCEEDED" | "FAILED" | "PARTIAL";
+  if (allSucceeded && (!synthesis || synthesis.status === "SUCCEEDED")) {
+    status = "SUCCEEDED";
+  } else if (succeededCount > 0 || synthesis?.status === "SUCCEEDED") {
+    status = "PARTIAL";
+  } else {
+    status = "FAILED";
+  }
+
+  const errorParts: string[] = [];
+  for (const b of branches) {
+    if (b.status !== "SUCCEEDED") {
+      errorParts.push(`branch "${b.id}": ${b.error ?? b.status}`);
+    }
+  }
+  if (synthesis && synthesis.status !== "SUCCEEDED") {
+    errorParts.push(`synthesize: ${synthesis.error ?? synthesis.status}`);
+  }
+
+  return {
+    workflow: "parallel",
+    runId,
+    status,
+    parallelWallClockMs,
+    sumBranchDurationMs,
+    branches,
+    ...(synthesis ? { synthesis } : {}),
+    ...(errorParts.length > 0 ? { error: errorParts.join("; ") } : {}),
+  };
 }
 
 // ============================================================================

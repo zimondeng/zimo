@@ -51,6 +51,7 @@ export interface PiRunnerOptions {
   defaultWorkspace?: string;
   systemPrompt?: string;
   maxTurns?: number;
+  toolExecution?: "parallel" | "sequential";
   awaitDispatch?: boolean;
   env?: NodeJS.ProcessEnv;
   onEvent?: (event: AgentEvent) => void;
@@ -76,7 +77,7 @@ export function buildRunnerSystemPrompt(options?: {
     "## Mandatory Operating & Safety Rules",
     "1. ALWAYS call `list_workers` first before dispatching any work so you know real availability, authStatus, transport, and resume capability.",
     "2. Report unavailable or unauthenticated workers honestly. If the default worker is unavailable, either fall back to an available compatible worker and explain why, or report the blocker honestly. Never fabricate execution results.",
-    "3. NEVER fan out unnecessarily to all 4 workers when one worker or a focused sequential handoff suffices.",
+    "3. Avoid unnecessary fan-out when one worker suffices, EXCEPT when the user explicitly requests multiple independent read-only/research subtasks (e.g., researching distinct articles/repos with `grok` and `codex`): create separate tasks under the same `runId` and issue their `dispatch_task` calls in parallel in the same turn.",
     "4. For non-trivial code changes (unless the user explicitly opts out of planning), run a `planner` (`agy` or available fallback) in `read-only` mode first, then freeze the plan using `request_approval`.",
     "5. When `request_approval` puts a task in `WAITING_USER`, STOP IMMEDIATELY and hand back to the user with the `approvalId`, `taskId`, `planVersion`, `planPath`, a concise plan summary, and instructions to run `zimo approve <approvalId>`. NEVER attempt to self-approve or bypass the approval gate.",
     "6. When dispatching a `developer` in `workspace-write` mode after user approval, pass the exact approved `approvalId`, `planVersion`, constraints, and acceptance criteria.",
@@ -192,7 +193,7 @@ export class PiRunner {
       },
       streamFn,
       ...(getApiKey ? { getApiKey } : {}),
-      toolExecution: "sequential",
+      toolExecution: options.toolExecution ?? "parallel",
       missingToolError: (toolCall) => {
         if (toolCall.name === "decide_approval") {
           return "Tool `decide_approval` is strictly restricted to the human user via local CLI (`zimo approve` / `zimo reject`). Stop and ask the user to approve.";

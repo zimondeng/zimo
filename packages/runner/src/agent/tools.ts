@@ -7,6 +7,7 @@ import type { JsonValue } from "@earendil-works/pi-ai";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import {
   CLI_ONLY_RPC_METHODS,
+  DEFAULT_DISPATCH_TIMEOUT_MS,
   RUNNER_TOOL_METHODS,
   ZimoRpcError,
   type CancelTaskResult,
@@ -20,7 +21,10 @@ import {
   type RequestApprovalResult,
   type RunnerToolMethod,
 } from "@zimo/protocol";
-import type { HostRpcClient } from "../rpc/host-client.js";
+import {
+  DEFAULT_WAIT_GRACE_BUFFER_MS,
+  type HostRpcClient,
+} from "../rpc/host-client.js";
 
 const WORKER_NAMES = ["agy", "codex", "claude", "grok"] as const;
 const WORKER_ROLES = [
@@ -439,9 +443,9 @@ export function buildRunnerTools(
         if (shouldWait) {
           const result = await client.waitForDispatch(dispatch.dispatchId, {
             taskId: params.taskId,
-            ...(params.timeoutMs !== undefined
-              ? { timeoutMs: params.timeoutMs }
-              : {}),
+            timeoutMs:
+              (params.timeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS) +
+              DEFAULT_WAIT_GRACE_BUFFER_MS,
             ...(signal ? { signal } : {}),
           });
           return okResult<DispatchToolDetails>({ dispatch, result });
@@ -509,9 +513,9 @@ export function buildRunnerTools(
         if (shouldWait) {
           const result = await client.waitForDispatch(dispatch.dispatchId, {
             taskId: params.taskId,
-            ...(params.timeoutMs !== undefined
-              ? { timeoutMs: params.timeoutMs }
-              : {}),
+            timeoutMs:
+              (params.timeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS) +
+              DEFAULT_WAIT_GRACE_BUFFER_MS,
             ...(signal ? { signal } : {}),
           });
           return okResult<MessageWorkerToolDetails>({ dispatch, result });

@@ -44,6 +44,38 @@ export interface SessionRecord {
 
 export interface ExecutionRecord extends ExecutionSummary {
   transport: WorkerTransport;
+  hostPid?: number | null;
+}
+
+const SQLITE_BUSY_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function isSqliteBusyError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return false;
+  }
+  const rec = err as { code?: unknown; errcode?: unknown; message?: unknown };
+  const msg = typeof rec.message === "string" ? rec.message : String(err);
+  return (
+    rec.code === "SQLITE_BUSY" ||
+    rec.errcode === 5 ||
+    /SQLITE_BUSY|database is locked|database table is locked/i.test(msg)
+  );
+}
+
+function withSqliteBusyRetry<T>(fn: () => T, maxAttempts = 6): T {
+  let attempt = 0;
+  while (true) {
+    try {
+      return fn();
+    } catch (err) {
+      attempt += 1;
+      if (!isSqliteBusyError(err) || attempt >= maxAttempts) {
+        throw err;
+      }
+      const delayMs = Math.min(150, 25 * attempt);
+      Atomics.wait(SQLITE_BUSY_SLEEP_BUFFER, 0, 0, delayMs);
+    }
+  }
 }
 
 export interface StoredEventRecord {
@@ -218,6 +250,7 @@ function mapExecutionRow(row: RawRow): ExecutionRecord {
     approvalId: asNullableString(row.approval_id),
     idempotencyKey: asString(row.idempotency_key, "idempotency_key"),
     pid: asNullableNumber(row.pid),
+    hostPid: asNullableNumber(row.host_pid),
     status: asString(row.status, "status") as ExecutionStatus,
     exitCode: asNullableNumber(row.exit_code),
     outcome: asNullableString(row.outcome),
@@ -283,7 +316,7 @@ export class HostDatabase {
     }
     this.db = new DatabaseSync(dbPath, {
       enableForeignKeyConstraints: true,
-      timeout: 5_000,
+      timeout: 15_000,
     });
     initializeHostSchema(this.db);
   }
@@ -294,29 +327,46 @@ export class HostDatabase {
 
   transaction<T>(fn: () => T): T {
     const isOuter = this.transactionDepth === 0;
-    const savepoint = `sp_${this.transactionDepth}`;
     if (isOuter) {
-      this.db.exec("BEGIN IMMEDIATE");
-    } else {
-      this.db.exec(`SAVEPOINT ${savepoint}`);
+      return withSqliteBusyRetry(() => {
+        let begun = false;
+        this.db.exec("BEGIN IMMEDIATE");
+        begun = true;
+        this.transactionDepth += 1;
+        try {
+          const result = fn();
+          this.transactionDepth -= 1;
+          this.db.exec("COMMIT");
+          return result;
+        } catch (err) {
+          this.transactionDepth -= 1;
+          if (begun) {
+            try {
+              this.db.exec("ROLLBACK");
+            } catch {
+              // Ignore rollback failure when transaction already ended
+            }
+          }
+          throw err;
+        }
+      });
     }
+
+    const savepoint = `sp_${this.transactionDepth}`;
+    this.db.exec(`SAVEPOINT ${savepoint}`);
     this.transactionDepth += 1;
     try {
       const result = fn();
       this.transactionDepth -= 1;
-      if (isOuter) {
-        this.db.exec("COMMIT");
-      } else {
-        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
-      }
+      this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
       return result;
     } catch (err) {
       this.transactionDepth -= 1;
-      if (isOuter) {
-        this.db.exec("ROLLBACK");
-      } else {
+      try {
         this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
         this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+      } catch {
+        // Ignore rollback failure when savepoint already ended
       }
       throw err;
     }
@@ -661,9 +711,9 @@ export class HostDatabase {
       .prepare(
         `INSERT INTO executions (
            dispatch_id, task_id, session_id, attempt, worker, transport, role, mode,
-           plan_version, approval_id, idempotency_key, pid, status, exit_code, outcome,
+           plan_version, approval_id, idempotency_key, pid, host_pid, status, exit_code, outcome,
            output_artifact_id, usage_json, error_message, started_at, ended_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         execution.dispatchId,
@@ -678,6 +728,7 @@ export class HostDatabase {
         execution.approvalId,
         execution.idempotencyKey,
         execution.pid,
+        execution.hostPid ?? null,
         execution.status,
         execution.exitCode,
         execution.outcome,
@@ -822,26 +873,28 @@ export class HostDatabase {
   // ---- Events ----
 
   insertEvent(event: InsertEventInput): void {
-    this.db
-      .prepare(
-        `INSERT INTO events (
-           event_id, run_id, task_id, dispatch_id, session_id, event_type,
-           source, status, duration_ms, payload_json, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        event.eventId,
-        event.runId,
-        event.taskId,
-        event.dispatchId,
-        event.sessionId,
-        event.eventType,
-        event.source,
-        event.status,
-        event.durationMs,
-        event.payloadJson,
-        event.createdAt,
-      );
+    withSqliteBusyRetry(() => {
+      this.db
+        .prepare(
+          `INSERT INTO events (
+             event_id, run_id, task_id, dispatch_id, session_id, event_type,
+             source, status, duration_ms, payload_json, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          event.eventId,
+          event.runId,
+          event.taskId,
+          event.dispatchId,
+          event.sessionId,
+          event.eventType,
+          event.source,
+          event.status,
+          event.durationMs,
+          event.payloadJson,
+          event.createdAt,
+        );
+    });
   }
 
   listEventsByRun(runId: string): StoredEventRecord[] {

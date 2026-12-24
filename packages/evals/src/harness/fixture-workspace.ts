@@ -47,7 +47,22 @@ export interface IsolatedFixtureHandle {
   cleanup: () => void;
 }
 
-function stripClampFromTempFixture(workspaceDir: string): void {
+const isolated = new Set<string>();
+
+export function assertIsolatedFixture(workspaceDir: string): void {
+  if (!isolated.has(fs.realpathSync(workspaceDir))) {
+    throw new Error("Expected an active isolated fixture");
+  }
+  for (const name of ["src", "tests"]) {
+    const dir = path.join(workspaceDir, name);
+    if (fs.existsSync(dir) && fs.lstatSync(dir).isSymbolicLink()) {
+      throw new Error(`Unsafe fixture directory: ${name}`);
+    }
+  }
+}
+
+export function stripClampFromTempFixture(workspaceDir: string): void {
+  assertIsolatedFixture(workspaceDir);
   const mathPath = path.join(workspaceDir, "src", "math.ts");
   const indexPath = path.join(workspaceDir, "src", "index.ts");
   const mathTestPath = path.join(workspaceDir, "tests", "math.test.ts");
@@ -137,6 +152,8 @@ export function createIsolatedFixtureCopy(
 
   writeStandaloneTsconfig(repoRoot, workspaceDir);
 
+  const realWorkspace = fs.realpathSync(workspaceDir);
+  isolated.add(realWorkspace);
   if (options.removeClamp) {
     stripClampFromTempFixture(workspaceDir);
   }
@@ -168,11 +185,12 @@ export function createIsolatedFixtureCopy(
   }
 
   const cleanup = (): void => {
+    isolated.delete(realWorkspace);
     safeRemoveTempDir(workspaceDir);
   };
 
   return {
-    workspaceDir: fs.realpathSync(workspaceDir),
+    workspaceDir: realWorkspace,
     sourceFixtureDir,
     cleanup,
   };
@@ -225,10 +243,10 @@ export interface FixtureCommandResult {
  * Independently runs Vitest on the isolated fixture copy using the workspace's
  * installed Vitest CLI.
  */
-export function runFixtureVitest(workspaceDir: string): FixtureCommandResult {
+export function runFixtureVitest(workspaceDir: string, ...filters: string[]): FixtureCommandResult {
   const repoRoot = resolveRepoRoot();
   const vitestEntry = path.join(repoRoot, "node_modules", "vitest", "vitest.mjs");
-  const res = spawnSync(process.execPath, [vitestEntry, "run"], {
+  const res = spawnSync(process.execPath, [vitestEntry, "run", ...filters], {
     cwd: workspaceDir,
     encoding: "utf8",
     windowsHide: true,
@@ -271,13 +289,21 @@ export function runFixtureTypecheck(workspaceDir: string): FixtureCommandResult 
   };
 }
 
+export function fixturePorcelain(workspaceDir: string): string {
+  const result = runGit(workspaceDir, ["-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=all"]);
+  if (result.status !== 0) throw new Error(result.stderr || "git status failed");
+  return result.stdout.trimEnd();
+}
+
 export function getFixtureGitDiff(workspaceDir: string): {
+  porcelainAll: string;
   statusShort: string;
   diff: string;
 } {
   const statusRes = runGit(workspaceDir, ["status", "--short"]);
   const diffRes = runGit(workspaceDir, ["diff"]);
   return {
+    porcelainAll: fixturePorcelain(workspaceDir),
     statusShort: statusRes.stdout.trim(),
     diff: diffRes.stdout.trim(),
   };

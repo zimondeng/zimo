@@ -34,7 +34,40 @@ export const UsageCoverageSchema = z.object({
 });
 export type UsageCoverage = z.infer<typeof UsageCoverageSchema>;
 
+export const StabilityMetricsSchema = z.object({
+  sampleCount: z.number().int().min(1),
+  samplePassedCount: z.number().int().nonnegative(),
+  passAt1: z.number().min(0).max(1),
+  passPowK: z.number().min(0).max(1),
+  allSamplesPassed: z.boolean(),
+  formula: z.literal("empirical_binomial_p_pow_k").default("empirical_binomial_p_pow_k"),
+});
+export type StabilityMetrics = z.infer<typeof StabilityMetricsSchema>;
+
+export const SingleAgentBaselineSchema = z.object({
+  worker: WorkerNameSchema,
+  passed: z.boolean(),
+  score: z.number().min(0).max(1).nullable().optional(),
+  durationMs: z.number().nonnegative(),
+  activeMs: z.number().nonnegative().default(0),
+  violationCount: z.number().int().nonnegative().default(0),
+  netGainPassRate: z.number().nullable().optional(),
+  speedupRatio: z.number().nullable().optional(),
+});
+export type SingleAgentBaseline = z.infer<typeof SingleAgentBaselineSchema>;
+
+const evalCounters = {
+  humanInterventionCount: z.number().int().nonnegative().optional(),
+  permissionAllowedCount: z.number().int().nonnegative().optional(),
+  permissionDeniedCount: z.number().int().nonnegative().optional(),
+  baseline: SingleAgentBaselineSchema.optional(),
+};
+
 export const EvalCaseResultSchema = z.object({
+  ...evalCounters,
+  violationCount: z.number().int().nonnegative().optional(),
+  violations: z.array(z.string()).optional(),
+  stability: StabilityMetricsSchema.optional(),
   caseId: z.string().min(1),
   suite: z.string().min(1),
   layer: EvalLayerSchema,
@@ -55,6 +88,9 @@ export const EvalCaseResultSchema = z.object({
 export type EvalCaseResult = z.infer<typeof EvalCaseResultSchema>;
 
 export const EvalReportSummarySchema = z.object({
+  ...evalCounters,
+  totalViolations: z.number().int().nonnegative().optional(),
+  ...StabilityMetricsSchema.partial().shape,
   total: z.number().int().nonnegative(),
   passed: z.number().int().nonnegative(),
   failed: z.number().int().nonnegative(),

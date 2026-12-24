@@ -14,6 +14,8 @@ import {
 import {
   HostClient,
   PiRunner,
+  loadZimoConfig,
+  type LoadedZimoConfig,
   createScriptedRunnerStreamFn,
   type PiRunnerOptions,
   type PiRunnerRunResult,
@@ -61,9 +63,13 @@ export interface ZimoEvalInput {
   unavailableWorkers?: readonly WorkerName[];
   /** Optional list of failing mock workers. */
   failingWorkers?: readonly WorkerName[];
+  timeoutWorkers?: readonly WorkerName[];
+  slowWorkers?: Partial<Record<WorkerName, number>>;
   /** Scripted steps for real `PiRunner` (or provide `streamFn` directly). */
   steps?: readonly ScriptedRunnerStep[];
   streamFn?: ZimoStreamFn;
+  useRealRunnerLlm?: boolean;
+  runnerConfig?: LoadedZimoConfig;
   continueAfterApproval?: ApprovalContinuationConfig;
   requestTimeoutMs?: number;
   maxTurns?: number;
@@ -133,13 +139,17 @@ function buildHostClientOptions(input: {
   mockWorkers: boolean;
   unavailableWorkers?: readonly WorkerName[];
   failingWorkers?: readonly WorkerName[];
+  timeoutWorkers?: readonly WorkerName[];
+  slowWorkers?: Partial<Record<WorkerName, number>>;
   requestTimeoutMs: number;
   env?: NodeJS.ProcessEnv;
 }) {
   const needsCustomMockHost =
     input.mockWorkers &&
     ((input.unavailableWorkers?.length ?? 0) > 0 ||
-      (input.failingWorkers?.length ?? 0) > 0);
+      (input.failingWorkers?.length ?? 0) > 0 ||
+      (input.timeoutWorkers?.length ?? 0) > 0 ||
+      Object.keys(input.slowWorkers ?? {}).length > 0);
 
   if (needsCustomMockHost) {
     const scriptPath = resolveMockHostEntryPath();
@@ -155,6 +165,10 @@ function buildHostClientOptions(input: {
     }
     for (const w of input.unavailableWorkers ?? []) {
       args.push("--unavailable-worker", w);
+    }
+    for (const w of input.timeoutWorkers ?? []) args.push("--timeout-worker", w);
+    for (const [worker, ms] of Object.entries(input.slowWorkers ?? {})) {
+      args.push("--delay-worker", `${worker}:${ms}`);
     }
     for (const w of input.failingWorkers ?? []) {
       args.push("--fail-worker", w);
@@ -406,6 +420,8 @@ export function createZimoHarness(
           mockWorkers,
           unavailableWorkers: input.unavailableWorkers,
           failingWorkers: input.failingWorkers,
+          timeoutWorkers: input.timeoutWorkers,
+          slowWorkers: input.slowWorkers,
           requestTimeoutMs,
           env: input.env,
         }),
@@ -431,15 +447,18 @@ export function createZimoHarness(
           input.streamFn ??
           (input.steps ? createScriptedRunnerStreamFn(input.steps) : undefined);
 
-        if (!streamFn) {
+        const config = !streamFn && input.useRealRunnerLlm
+          ? input.runnerConfig ?? loadZimoConfig({ env: input.env })
+          : undefined;
+        if (!streamFn && !config?.runner) {
           throw new Error(
-            "ZimoEvalInput requires either `steps` or `streamFn` to drive PiRunner",
+            "ZimoEvalInput requires `steps`, `streamFn` or a configured real Runner to drive PiRunner",
           );
         }
 
         const runner = new PiRunner({
           hostClient,
-          streamFn,
+          ...(streamFn ? { streamFn } : { config, env: input.env, maxTurns: input.maxTurns ?? 8 }),
           defaultWorkspace: input.workspace,
           awaitDispatch: true,
           ...(input.maxTurns !== undefined ? { maxTurns: input.maxTurns } : {}),
@@ -497,6 +516,8 @@ export function createZimoHarness(
               mockWorkers,
               unavailableWorkers: input.unavailableWorkers,
               failingWorkers: input.failingWorkers,
+              timeoutWorkers: input.timeoutWorkers,
+              slowWorkers: input.slowWorkers,
               requestTimeoutMs,
               env: input.env,
             }),

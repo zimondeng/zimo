@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -8,6 +9,8 @@ import {
   createUnavailableUsage,
   type EvalCaseResult,
   type EvalMode,
+  type SingleAgentBaseline,
+  type StabilityMetrics,
   type EvalReport,
   type TraceEvent,
   type Usage,
@@ -36,7 +39,25 @@ export interface PerWorkerTraceSummary {
   unavailableReasons: string[];
 }
 
+export interface TracePermissionDecision {
+  timestamp: string;
+  dispatchId: string | null;
+  worker: WorkerName | null;
+  role: string | null;
+  mode: string | null;
+  kind: string | null;
+  title: string | null;
+  allowed: boolean;
+  reason: string;
+  selectedOptionId: string | null;
+  sourceChannel: string | null;
+}
+
 export interface TraceSummary {
+  permissionAllowedCount: number;
+  permissionDeniedCount: number;
+  permissionDecisions: TracePermissionDecision[];
+  humanInterventionCount: number;
   tracePath: string;
   eventCount: number;
   runIds: string[];
@@ -131,6 +152,8 @@ export function readTraceEvents(tracePath: string): TraceEvent[] {
  */
 export function summarizeTraceFile(tracePath: string): TraceSummary {
   const events = readTraceEvents(tracePath);
+  const permissionDecisions: TracePermissionDecision[] = [];
+  let humanInterventionCount = 0;
 
   const runIds: string[] = [];
   const taskIds: string[] = [];
@@ -214,6 +237,23 @@ export function summarizeTraceFile(tracePath: string): TraceSummary {
 
     const tsMs = Date.parse(event.timestamp);
     const payload = event.payload ?? {};
+    if (event.eventType === "approval.decided") humanInterventionCount++;
+    if (event.eventType === "permission.decided") {
+      const field = (key: string) => typeof payload[key] === "string" ? payload[key] : null;
+      permissionDecisions.push({
+        timestamp: event.timestamp,
+        dispatchId: event.dispatchId ?? null,
+        worker: isWorkerName(payload["worker"]) ? payload["worker"] : null,
+        role: field("role"),
+        mode: field("mode"),
+        kind: field("kind"),
+        title: field("title"),
+        allowed: payload["allowed"] === true,
+        reason: field("reason") ?? "unknown",
+        selectedOptionId: field("selectedOptionId"),
+        sourceChannel: field("sourceChannel"),
+      });
+    }
 
     if (event.eventType === "approval.requested") {
       const approvalId =
@@ -402,6 +442,10 @@ export function summarizeTraceFile(tracePath: string): TraceSummary {
   return {
     tracePath,
     eventCount: events.length,
+    permissionDecisions,
+    permissionAllowedCount: permissionDecisions.filter(d => d.allowed).length,
+    permissionDeniedCount: permissionDecisions.filter(d => !d.allowed).length,
+    humanInterventionCount,
     runIds,
     taskIds,
     dispatchIds,
@@ -461,7 +505,23 @@ export function aggregateUsageCoverage(
   });
 }
 
+export function computeStabilityMetrics(passedFlags: readonly boolean[]): StabilityMetrics {
+  const k = passedFlags.length;
+  const c = passedFlags.filter(Boolean).length;
+  const p = k ? c / k : 0;
+  return {
+    sampleCount: k,
+    samplePassedCount: c,
+    passAt1: p,
+    passPowK: k ? Math.pow(p, k) : 0,
+    allSamplesPassed: k > 0 && c === k,
+    formula: "empirical_binomial_p_pow_k",
+  };
+}
+
 export interface BuildEvalReportInput {
+  stability?: StabilityMetrics;
+  baseline?: SingleAgentBaseline;
   reportId: string;
   mode: EvalMode | "mixed";
   cases: readonly EvalCaseResult[];
@@ -480,12 +540,23 @@ export function buildEvalReport(input: BuildEvalReportInput): EvalReport {
     .map((c) => c.usageCoverage)
     .filter((c): c is UsageCoverage => c !== undefined);
 
+  const single = total === 1 ? input.cases[0] : undefined;
+  const sum = (key: "violationCount" | "humanInterventionCount" | "permissionAllowedCount" | "permissionDeniedCount") =>
+    input.cases.some(c => c[key] !== undefined)
+      ? input.cases.reduce((acc, c) => acc + (c[key] ?? 0), 0)
+      : undefined;
   const reportCandidate = {
     schemaVersion: SCHEMA_VERSION,
     reportId: input.reportId,
     generatedAt: input.generatedAt ?? new Date().toISOString(),
     mode: input.mode,
     summary: {
+      ...(input.stability ?? single?.stability),
+      baseline: input.baseline ?? single?.baseline,
+      totalViolations: sum("violationCount"),
+      humanInterventionCount: sum("humanInterventionCount"),
+      permissionAllowedCount: sum("permissionAllowedCount"),
+      permissionDeniedCount: sum("permissionDeniedCount"),
       total,
       passed,
       failed,
@@ -523,6 +594,7 @@ function formatCost(value: number | null | undefined): string {
 
 export interface WriteEvalReportOptions {
   baseName?: string;
+  archiveHistory?: boolean;
   traceSummaries?: readonly TraceSummary[];
   notes?: readonly string[];
 }
@@ -544,6 +616,19 @@ export function formatEvalReportMarkdown(
   lines.push(
     `- **Timing**: total=${validated.summary.totalDurationMs}ms | active=${validated.summary.totalActiveMs}ms | wait=${validated.summary.totalWaitMs}ms`,
   );
+
+  const s = validated.summary;
+  const cost = validated.cases.reduce<number | null>((sum, c) => addNullable(sum, c.usage?.costUsd ?? null), null);
+  const pct = (v?: number) => v === undefined ? "null" : formatPct(v);
+  lines.push("", "## Six-Dimension Scorecard", "",
+    "| Pass rate | Stability | Reported cost / coverage | Active / wait | Violations / denied | Human interventions |",
+    "| --- | --- | --- | --- | --- | --- |",
+    `| ${pct(s.passRate)} | pass@1 ${pct(s.passAt1)}, Pass^k ${pct(s.passPowK)}, k=${s.sampleCount ?? "null"} | ${formatCost(cost)} / ${pct(s.usageCoverage?.costCoverageRate)} | ${s.totalActiveMs}ms / ${s.totalWaitMs}ms | ${s.totalViolations ?? "null"} / ${s.permissionDeniedCount ?? "null"} | ${s.humanInterventionCount ?? "null"} |`);
+  if (s.baseline) {
+    const b = s.baseline;
+    lines.push("", "## Single-Agent Baseline", "",
+      `${b.worker} · ${b.passed ? "PASS" : "FAIL"} · active ${b.activeMs}ms · violations ${b.violationCount} · net gain ${formatNullableNum(b.netGainPassRate)} · speedup ${formatNullableNum(b.speedupRatio, "x")}`);
+  }
 
   if (validated.summary.usageCoverage) {
     const cov = validated.summary.usageCoverage;
@@ -725,6 +810,8 @@ export function formatEvalReportMarkdown(
 }
 
 export interface WrittenEvalReport {
+  archivedJsonPath?: string;
+  archivedMarkdownPath?: string;
   jsonPath: string;
   markdownPath: string;
   report: EvalReport;
@@ -746,11 +833,24 @@ export function writeEvalReport(
   const jsonPath = path.join(resolvedDir, `${baseName}.json`);
   const markdownPath = path.join(resolvedDir, `${baseName}.md`);
 
-  fs.writeFileSync(jsonPath, `${JSON.stringify(validated, null, 2)}\n`, "utf8");
+  const json = `${JSON.stringify(validated, null, 2)}\n`;
+  fs.writeFileSync(jsonPath, json, "utf8");
   const markdown = formatEvalReportMarkdown(validated, options);
   fs.writeFileSync(markdownPath, markdown, "utf8");
 
+  const archive: Pick<WrittenEvalReport, "archivedJsonPath" | "archivedMarkdownPath"> = {};
+  if (options.archiveHistory !== false) {
+    const dir = path.join(resolvedDir, "history");
+    fs.mkdirSync(dir, { recursive: true });
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "") + "Z";
+    const prefix = path.join(dir, `${baseName}-${stamp}-${randomBytes(3).toString("hex")}`);
+    archive.archivedJsonPath = prefix + ".json";
+    archive.archivedMarkdownPath = prefix + ".md";
+    fs.writeFileSync(archive.archivedJsonPath, json, { flag: "wx" });
+    fs.writeFileSync(archive.archivedMarkdownPath, markdown, { flag: "wx" });
+  }
   return {
+    ...archive,
     jsonPath,
     markdownPath,
     report: validated,

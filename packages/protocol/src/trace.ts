@@ -9,6 +9,7 @@ export const TraceEventTypeSchema = z.enum([
   "plan.versioned",
   "approval.requested",
   "approval.decided",
+  "permission.decided",
   "worker.started",
   "worker.progress",
   "worker.finished",
