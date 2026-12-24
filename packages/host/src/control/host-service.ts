@@ -1,0 +1,1968 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  DEFAULT_CANCEL_GRACE_PERIOD_MS,
+  DEFAULT_DISPATCH_TIMEOUT_MS,
+  PROTOCOL_VERSION,
+  RPC_METHOD_SCHEMAS,
+  ZimoRpcError,
+  createUnavailableUsage,
+  type ApprovalRecord,
+  type ArtifactKind,
+  type ArtifactRef,
+  type CancelTaskParams,
+  type CancelTaskResult,
+  type CreateTaskParams,
+  type CreateTaskResult,
+  type DecideApprovalParams,
+  type DecideApprovalResult,
+  type DispatchTaskParams,
+  type DispatchTaskResult,
+  type ExecutionMode,
+  type Handoff,
+  type HostImpl,
+  type HostInfoParams,
+  type HostInfoResult,
+  type ListWorkersParams,
+  type ListWorkersResult,
+  type MessageWorkerParams,
+  type MessageWorkerResult,
+  type QueryTaskParams,
+  type QueryTaskResult,
+  type ReadResultParams,
+  type ReadResultResult,
+  type RequestApprovalParams,
+  type RequestApprovalResult,
+  type RpcMethodName,
+  type RpcParamsByMethod,
+  type RpcResultByMethod,
+  type TaskRecord,
+  type TaskStatus,
+  type Usage,
+  type WorkerAdapter,
+  type WorkerDispatchRequest,
+  type WorkerExecutionResult,
+  type WorkerName,
+  type WorkerProbeResult,
+  type WorkerRole,
+  type WorkerRunHandle,
+} from "@zimo/protocol";
+import type { z } from "zod";
+import {
+  HostDatabase,
+  toExecutionSummary,
+  type ExecutionRecord,
+} from "../db/sqlite.js";
+import {
+  TraceWriter,
+  type TraceEventListener,
+} from "./trace-writer.js";
+import { WorkspaceGuard } from "./workspace-guard.js";
+
+export type WorkerAdapterCollection =
+  | readonly WorkerAdapter[]
+  | ReadonlyMap<WorkerName, WorkerAdapter>
+  | Partial<Record<WorkerName, WorkerAdapter>>;
+
+export interface HostServiceOptions {
+  zimoHome: string;
+  allowedWorkspaces: readonly string[];
+  adapters?: WorkerAdapterCollection;
+  hostImpl?: HostImpl;
+  defaultTimeoutMs?: number;
+  defaultCancelGracePeriodMs?: number;
+}
+
+interface ActiveExecution {
+  dispatchId: string;
+  taskId: string;
+  runId: string;
+  sessionId: string;
+  worker: WorkerName;
+  role: WorkerRole;
+  mode: ExecutionMode;
+  artifactDir: string;
+  startedAtMs: number;
+  adapter: WorkerAdapter;
+  handle: WorkerRunHandle;
+  timeoutTimer: NodeJS.Timeout | null;
+  settled: boolean;
+  cancelRequested: boolean;
+  timedOutByHost: boolean;
+  finalizePromise: Promise<void>;
+  resolveFinalize: () => void;
+}
+
+const WORKER_ORDER: readonly WorkerName[] = ["agy", "codex", "claude", "grok"];
+
+function generateId(prefix: string): string {
+  return `${prefix}_${crypto.randomUUID().replace(/-/g, "")}`;
+}
+
+function sha256Hex(content: Buffer | string): string {
+  return crypto.createHash("sha256").update(content).digest("hex");
+}
+
+function normalizeAdapters(
+  adapters?: WorkerAdapterCollection,
+): Map<WorkerName, WorkerAdapter> {
+  const map = new Map<WorkerName, WorkerAdapter>();
+  if (!adapters) {
+    return map;
+  }
+  if (adapters instanceof Map) {
+    for (const [name, adapter] of adapters.entries()) {
+      if (adapter) {
+        map.set(name, adapter);
+      }
+    }
+    return map;
+  }
+  if (Array.isArray(adapters)) {
+    for (const adapter of adapters) {
+      map.set(adapter.name, adapter);
+    }
+    return map;
+  }
+  for (const adapter of Object.values(adapters)) {
+    if (adapter) {
+      map.set(adapter.name, adapter);
+    }
+  }
+  return map;
+}
+
+function formatHandoffPrompt(handoff: Handoff, explicitPrompt?: string): string {
+  const sections: string[] = [];
+  if (explicitPrompt && explicitPrompt.trim().length > 0) {
+    sections.push(explicitPrompt.trim());
+  }
+  sections.push(`Goal:\n${handoff.goal}`);
+  if (handoff.planVersion !== undefined) {
+    sections.push(`Plan Version: v${handoff.planVersion}`);
+  }
+  if (handoff.planSummary) {
+    sections.push(`Plan Summary:\n${handoff.planSummary}`);
+  }
+  if (handoff.constraints && handoff.constraints.length > 0) {
+    sections.push(
+      `Constraints:\n${handoff.constraints.map((c) => `- ${c}`).join("\n")}`,
+    );
+  }
+  if (handoff.acceptanceCriteria && handoff.acceptanceCriteria.length > 0) {
+    sections.push(
+      `Acceptance Criteria:\n${handoff.acceptanceCriteria.map((a) => `- ${a}`).join("\n")}`,
+    );
+  }
+  if (handoff.artifactRefs && handoff.artifactRefs.length > 0) {
+    sections.push(
+      `Referenced Artifacts:\n${handoff.artifactRefs.map((r) => `- ${r}`).join("\n")}`,
+    );
+  }
+  if (handoff.context) {
+    sections.push(`Context:\n${handoff.context}`);
+  }
+  return sections.join("\n\n");
+}
+
+function parseParams<S extends z.ZodType>(
+  schema: S,
+  raw: unknown,
+  method: string,
+): z.output<S> {
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    throw new ZimoRpcError(
+      "INVALID_PARAMS",
+      `Invalid params for ${method}: ${parsed.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; ")}`,
+      parsed.error.issues,
+    );
+  }
+  return parsed.data;
+}
+
+export class HostService {
+  readonly zimoHome: string;
+  readonly hostImpl: HostImpl;
+  readonly db: HostDatabase;
+  readonly workspaceGuard: WorkspaceGuard;
+  readonly traceWriter: TraceWriter;
+
+  private readonly adapters: Map<WorkerName, WorkerAdapter>;
+  private readonly probeCache = new Map<WorkerName, WorkerProbeResult>();
+  private readonly activeExecutions = new Map<string, ActiveExecution>();
+  private readonly defaultTimeoutMs: number;
+  private readonly defaultCancelGracePeriodMs: number;
+  private closed = false;
+
+  constructor(options: HostServiceOptions) {
+    this.zimoHome = path.resolve(options.zimoHome);
+    this.hostImpl = options.hostImpl ?? "ts";
+    this.defaultTimeoutMs =
+      options.defaultTimeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS;
+    this.defaultCancelGracePeriodMs =
+      options.defaultCancelGracePeriodMs ?? DEFAULT_CANCEL_GRACE_PERIOD_MS;
+
+    fs.mkdirSync(this.zimoHome, { recursive: true });
+    fs.mkdirSync(path.join(this.zimoHome, "artifacts"), { recursive: true });
+    fs.mkdirSync(path.join(this.zimoHome, "logs"), { recursive: true });
+
+    this.db = new HostDatabase(path.join(this.zimoHome, "state.sqlite"));
+    this.workspaceGuard = new WorkspaceGuard(options.allowedWorkspaces);
+    this.traceWriter = new TraceWriter(this.zimoHome, this.db);
+    this.adapters = normalizeAdapters(options.adapters);
+
+    this.reconcileInFlightExecutions();
+  }
+
+  onEvent(listener: TraceEventListener): () => void {
+    return this.traceWriter.subscribe(listener);
+  }
+
+  /**
+   * Startup reconciliation rule (p0-spec §4.2):
+   * Any leftover execution in STARTING or RUNNING is marked UNKNOWN with
+   * error_message = 'host_restarted_before_completion' and an `error` event is emitted.
+   * Leftover executions are NEVER auto-redispatched.
+   */
+  private reconcileInFlightExecutions(): void {
+    const inFlight = this.db.listInFlightExecutions();
+    if (inFlight.length === 0) {
+      return;
+    }
+    const now = new Date().toISOString();
+
+    for (const exec of inFlight) {
+      const task = this.db.getTask(exec.taskId);
+      this.db.transaction(() => {
+        this.db.markExecutionUnknown(
+          exec.dispatchId,
+          "host_restarted_before_completion",
+          now,
+        );
+        if (task && task.status === "RUNNING") {
+          this.db.updateTaskStatus(task.taskId, "UNKNOWN", now, task.version);
+        }
+      });
+
+      this.traceWriter.emit({
+        runId: task?.runId ?? null,
+        taskId: exec.taskId,
+        dispatchId: exec.dispatchId,
+        sessionId: exec.sessionId,
+        eventType: "error",
+        source: "host",
+        timestamp: now,
+        status: "UNKNOWN",
+        payload: {
+          reason: "host_restarted_before_completion",
+          previousStatus: exec.status,
+          worker: exec.worker,
+          transport: exec.transport,
+          reconciledOnStartup: true,
+        },
+      });
+    }
+  }
+
+  async invoke<M extends RpcMethodName>(
+    method: M,
+    rawParams: RpcParamsByMethod[M] | unknown,
+  ): Promise<RpcResultByMethod[M]> {
+    switch (method) {
+      case "host.info":
+        return (await this.hostInfo(
+          rawParams as HostInfoParams,
+        )) as RpcResultByMethod[M];
+      case "list_workers":
+        return (await this.listWorkers(
+          rawParams as ListWorkersParams,
+        )) as RpcResultByMethod[M];
+      case "create_task":
+        return (await this.createTask(
+          rawParams as CreateTaskParams,
+        )) as RpcResultByMethod[M];
+      case "request_approval":
+        return (await this.requestApproval(
+          rawParams as RequestApprovalParams,
+        )) as RpcResultByMethod[M];
+      case "decide_approval":
+        return (await this.decideApproval(
+          rawParams as DecideApprovalParams,
+        )) as RpcResultByMethod[M];
+      case "dispatch_task":
+        return (await this.dispatchTask(
+          rawParams as DispatchTaskParams,
+        )) as RpcResultByMethod[M];
+      case "query_task":
+        return (await this.queryTask(
+          rawParams as QueryTaskParams,
+        )) as RpcResultByMethod[M];
+      case "message_worker":
+        return (await this.messageWorker(
+          rawParams as MessageWorkerParams,
+        )) as RpcResultByMethod[M];
+      case "cancel_task":
+        return (await this.cancelTask(
+          rawParams as CancelTaskParams,
+        )) as RpcResultByMethod[M];
+      case "read_result":
+        return (await this.readResult(
+          rawParams as ReadResultParams,
+        )) as RpcResultByMethod[M];
+      default: {
+        const exhaustive: never = method;
+        throw new ZimoRpcError(
+          "INVALID_PARAMS",
+          `Unknown RPC method: ${String(exhaustive)}`,
+        );
+      }
+    }
+  }
+
+  async hostInfo(rawParams: unknown): Promise<HostInfoResult> {
+    parseParams(RPC_METHOD_SCHEMAS["host.info"].params, rawParams, "host.info");
+    return {
+      protocolVersion: PROTOCOL_VERSION,
+      hostImpl: this.hostImpl,
+      zimoHome: this.zimoHome,
+      allowedWorkspaces: this.workspaceGuard.getAllowedWorkspaces(),
+    };
+  }
+
+  async listWorkers(rawParams: unknown): Promise<ListWorkersResult> {
+    const params = parseParams(
+      RPC_METHOD_SCHEMAS.list_workers.params,
+      rawParams,
+      "list_workers",
+    );
+
+    const workers: WorkerProbeResult[] = [];
+    for (const name of WORKER_ORDER) {
+      const adapter = this.adapters.get(name);
+      if (!adapter) {
+        continue;
+      }
+      const probe = await this.probeWorker(adapter, params.refresh === true);
+      workers.push(probe);
+    }
+
+    return { workers };
+  }
+
+  async createTask(rawParams: unknown): Promise<CreateTaskResult> {
+    const params = parseParams(
+      RPC_METHOD_SCHEMAS.create_task.params,
+      rawParams,
+      "create_task",
+    );
+
+    const canonicalWorkspace = this.workspaceGuard.assertAllowed(
+      params.workspace,
+    );
+
+    if (params.parentTaskId) {
+      const parent = this.db.getTask(params.parentTaskId);
+      if (!parent) {
+        throw new ZimoRpcError(
+          "INVALID_PARAMS",
+          `Parent task not found: ${params.parentTaskId}`,
+        );
+      }
+    }
+
+    const now = new Date().toISOString();
+    const runId = params.runId ?? generateId("run");
+    const taskId = generateId("task");
+    let createdRun = false;
+
+    this.db.transaction(() => {
+      const existingRun = this.db.getRun(runId);
+      if (!existingRun) {
+        this.db.insertRun({
+          runId,
+          goal: params.goal,
+          workspace: canonicalWorkspace,
+          status: "ACTIVE",
+          createdAt: now,
+          updatedAt: now,
+        });
+        createdRun = true;
+      }
+
+      // Task starts in PENDING and transitions immediately to READY upon workspace verification.
+      this.db.insertTask({
+        taskId,
+        runId,
+        parentTaskId: params.parentTaskId ?? null,
+        goal: params.goal,
+        constraints: params.constraints,
+        acceptance: params.acceptance,
+        workspace: canonicalWorkspace,
+        planVersion: 0,
+        status: "READY",
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+      });
+    });
+
+    if (createdRun) {
+      this.traceWriter.emit({
+        runId,
+        eventType: "run.created",
+        source: "host",
+        timestamp: now,
+        status: "ACTIVE",
+        payload: {
+          goal: params.goal,
+          workspace: canonicalWorkspace,
+        },
+      });
+    }
+
+    this.traceWriter.emit({
+      runId,
+      taskId,
+      eventType: "task.created",
+      source: "host",
+      timestamp: now,
+      status: "READY",
+      payload: {
+        goal: params.goal,
+        workspace: canonicalWorkspace,
+        parentTaskId: params.parentTaskId ?? null,
+      },
+    });
+
+    return {
+      runId,
+      taskId,
+      status: "READY",
+      workspace: canonicalWorkspace,
+      version: 1,
+      createdAt: now,
+    };
+  }
+
+  async requestApproval(rawParams: unknown): Promise<RequestApprovalResult> {
+    const params = parseParams(
+      RPC_METHOD_SCHEMAS.request_approval.params,
+      rawParams,
+      "request_approval",
+    );
+
+    const task = this.db.getTask(params.taskId);
+    if (!task) {
+      throw new ZimoRpcError(
+        "INVALID_PARAMS",
+        `Task not found: ${params.taskId}`,
+      );
+    }
+
+    if (
+      task.status === "DONE" ||
+      task.status === "CANCELLED" ||
+      task.status === "FAILED"
+    ) {
+      throw new ZimoRpcError(
+        "INVALID_STATE_TRANSITION",
+        `Cannot request approval for task in terminal status ${task.status}`,
+      );
+    }
+
+    const activeExec = this.db.getActiveExecutionByTask(task.taskId);
+    if (activeExec) {
+      throw new ZimoRpcError(
+        "TASK_ALREADY_RUNNING",
+        `Cannot freeze plan while execution ${activeExec.dispatchId} is active`,
+      );
+    }
+
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const nextPlanVersion = task.planVersion + 1;
+    const planDir = path.join(
+      this.zimoHome,
+      "artifacts",
+      task.runId,
+      task.taskId,
+    );
+    fs.mkdirSync(planDir, { recursive: true });
+    const planPath = path.join(planDir, `plan-v${nextPlanVersion}.md`);
+
+    const contentBuf = Buffer.from(params.planContent, "utf8");
+    try {
+      // wx guarantees frozen plan files are immutable and never silently overwritten.
+      fs.writeFileSync(planPath, contentBuf, { flag: "wx" });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new ZimoRpcError(
+        "INTERNAL_ERROR",
+        `Failed to write immutable plan file ${planPath}: ${msg}`,
+      );
+    }
+
+    const sha256 = sha256Hex(contentBuf);
+    const artifactId = generateId("art");
+    const approvalId = generateId("apr");
+    const expiresAt =
+      params.expiresInMs !== undefined
+        ? new Date(nowMs + params.expiresInMs).toISOString()
+        : null;
+
+    const artifact: ArtifactRef = {
+      artifactId,
+      runId: task.runId,
+      taskId: task.taskId,
+      kind: "plan",
+      version: nextPlanVersion,
+      locator: planPath,
+      sha256,
+      producer: "host",
+      sizeBytes: contentBuf.byteLength,
+      createdAt: now,
+    };
+
+    const approval: ApprovalRecord = {
+      approvalId,
+      taskId: task.taskId,
+      planVersion: nextPlanVersion,
+      artifactId,
+      action: params.action,
+      status: "PENDING",
+      decidedBy: null,
+      comment: null,
+      expiresAt,
+      createdAt: now,
+      decidedAt: null,
+    };
+
+    const updatedTask = this.db.transaction(() => {
+      this.db.insertArtifact(artifact);
+      this.db.insertApproval(approval);
+      return this.db.updateTaskPlanVersionAndStatus(
+        task.taskId,
+        nextPlanVersion,
+        "WAITING_USER",
+        now,
+        task.version,
+      );
+    });
+
+    this.traceWriter.emit({
+      runId: task.runId,
+      taskId: task.taskId,
+      eventType: "artifact.registered",
+      source: "host",
+      timestamp: now,
+      artifactRef: artifactId,
+      payload: {
+        kind: "plan",
+        version: nextPlanVersion,
+        locator: planPath,
+        sha256,
+        sizeBytes: contentBuf.byteLength,
+      },
+    });
+
+    this.traceWriter.emit({
+      runId: task.runId,
+      taskId: task.taskId,
+      eventType: "plan.versioned",
+      source: "host",
+      timestamp: now,
+      status: updatedTask.status,
+      artifactRef: artifactId,
+      payload: {
+        planVersion: nextPlanVersion,
+        planPath,
+        sha256,
+        summary: params.summary ?? null,
+      },
+    });
+
+    this.traceWriter.emit({
+      runId: task.runId,
+      taskId: task.taskId,
+      eventType: "approval.requested",
+      source: "host",
+      timestamp: now,
+      status: "PENDING",
+      artifactRef: artifactId,
+      payload: {
+        approvalId,
+        planVersion: nextPlanVersion,
+        action: params.action,
+        expiresAt,
+        summary: params.summary ?? null,
+      },
+    });
+
+    return {
+      approvalId,
+      taskId: task.taskId,
+      planVersion: nextPlanVersion,
+      artifactId,
+      planPath,
+      sha256,
+      status: "PENDING",
+      taskStatus: updatedTask.status,
+      expiresAt,
+    };
+  }
+
+  async decideApproval(rawParams: unknown): Promise<DecideApprovalResult> {
+    const params = parseParams(
+      RPC_METHOD_SCHEMAS.decide_approval.params,
+      rawParams,
+      "decide_approval",
+    );
+
+    const approval = this.db.getApproval(params.approvalId);
+    if (!approval) {
+      throw new ZimoRpcError(
+        "APPROVAL_MISMATCH",
+        `Approval not found: ${params.approvalId}`,
+      );
+    }
+
+    if (params.taskId !== undefined && params.taskId !== approval.taskId) {
+      throw new ZimoRpcError(
+        "APPROVAL_MISMATCH",
+        `Approval ${params.approvalId} belongs to task ${approval.taskId}, not ${params.taskId}`,
+      );
+    }
+
+    if (
+      params.planVersion !== undefined &&
+      params.planVersion !== approval.planVersion
+    ) {
+      throw new ZimoRpcError(
+        "APPROVAL_MISMATCH",
+        `Approval ${params.approvalId} is for plan v${approval.planVersion}, not v${params.planVersion}`,
+      );
+    }
+
+    if (approval.status !== "PENDING") {
+      throw new ZimoRpcError(
+        "APPROVAL_MISMATCH",
+        `Approval ${params.approvalId} is already ${approval.status} and cannot be decided again`,
+      );
+    }
+
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+
+    if (
+      approval.expiresAt !== null &&
+      Date.parse(approval.expiresAt) <= nowMs
+    ) {
+      this.db.updateApprovalStatus(approval.approvalId, "EXPIRED", {
+        decidedAt: now,
+      });
+      throw new ZimoRpcError(
+        "APPROVAL_MISMATCH",
+        `Approval ${params.approvalId} expired at ${approval.expiresAt}`,
+      );
+    }
+
+    const task = this.db.getTask(approval.taskId);
+    if (!task) {
+      throw new ZimoRpcError(
+        "INVALID_PARAMS",
+        `Task not found for approval: ${approval.taskId}`,
+      );
+    }
+
+    if (task.planVersion !== approval.planVersion) {
+      throw new ZimoRpcError(
+        "APPROVAL_MISMATCH",
+        `Approval ${params.approvalId} targets stale plan v${approval.planVersion}; current task plan is v${task.planVersion}`,
+      );
+    }
+
+    const nextTaskStatus: TaskStatus =
+      params.decision === "APPROVED"
+        ? "READY"
+        : (params.nextTaskStatus ?? "BLOCKED");
+
+    const { updatedApproval, updatedTask } = this.db.transaction(() => {
+      const apr = this.db.updateApprovalStatus(
+        approval.approvalId,
+        params.decision,
+        {
+          decidedBy: params.decidedBy,
+          comment: params.comment ?? null,
+          decidedAt: now,
+        },
+      );
+      const tsk = this.db.updateTaskStatus(
+        task.taskId,
+        nextTaskStatus,
+        now,
+        task.version,
+      );
+      return { updatedApproval: apr, updatedTask: tsk };
+    });
+
+    this.traceWriter.emit({
+      runId: task.runId,
+      taskId: task.taskId,
+      eventType: "approval.decided",
+      source: "cli",
+      timestamp: now,
+      status: updatedApproval.status,
+      artifactRef: approval.artifactId,
+      payload: {
+        approvalId: updatedApproval.approvalId,
+        planVersion: updatedApproval.planVersion,
+        decision: params.decision,
+        decidedBy: params.decidedBy,
+        comment: params.comment ?? null,
+        taskStatus: updatedTask.status,
+      },
+    });
+
+    return {
+      approvalId: updatedApproval.approvalId,
+      taskId: updatedApproval.taskId,
+      planVersion: updatedApproval.planVersion,
+      status: updatedApproval.status,
+      taskStatus: updatedTask.status,
+      decidedBy: updatedApproval.decidedBy ?? params.decidedBy,
+      decidedAt: updatedApproval.decidedAt ?? now,
+      comment: updatedApproval.comment,
+    };
+  }
+
+  async dispatchTask(rawParams: unknown): Promise<DispatchTaskResult> {
+    const params = parseParams(
+      RPC_METHOD_SCHEMAS.dispatch_task.params,
+      rawParams,
+      "dispatch_task",
+    );
+
+    // Gate 1: Idempotency deduplication
+    const existingByKey = this.db.getExecutionByIdempotencyKey(
+      params.idempotencyKey,
+    );
+    if (existingByKey) {
+      if (
+        existingByKey.taskId !== params.taskId ||
+        existingByKey.worker !== params.worker ||
+        existingByKey.role !== params.role ||
+        existingByKey.mode !== params.mode
+      ) {
+        throw new ZimoRpcError(
+          "DUPLICATE_DISPATCH",
+          `idempotencyKey ${params.idempotencyKey} was already used for a different dispatch (${existingByKey.dispatchId})`,
+          { existingDispatchId: existingByKey.dispatchId },
+        );
+      }
+      return {
+        dispatchId: existingByKey.dispatchId,
+        taskId: existingByKey.taskId,
+        sessionId: existingByKey.sessionId ?? "",
+        attempt: existingByKey.attempt,
+        worker: existingByKey.worker,
+        status: existingByKey.status,
+        idempotentHit: true,
+        startedAt: existingByKey.startedAt,
+      };
+    }
+
+    const task = this.db.getTask(params.taskId);
+    if (!task) {
+      throw new ZimoRpcError(
+        "INVALID_PARAMS",
+        `Task not found: ${params.taskId}`,
+      );
+    }
+
+    if (task.status === "DONE" || task.status === "CANCELLED") {
+      throw new ZimoRpcError(
+        "INVALID_STATE_TRANSITION",
+        `Cannot dispatch task in terminal status ${task.status}`,
+      );
+    }
+
+    // Gate 2: Single active execution per task
+    const activeExec = this.db.getActiveExecutionByTask(task.taskId);
+    if (activeExec) {
+      throw new ZimoRpcError(
+        "TASK_ALREADY_RUNNING",
+        `Task ${task.taskId} already has an active execution: ${activeExec.dispatchId} (${activeExec.status})`,
+        { activeDispatchId: activeExec.dispatchId },
+      );
+    }
+
+    // Gate 3: Workspace containment check
+    const canonicalWorkspace = this.workspaceGuard.assertAllowed(
+      params.workspace,
+    );
+
+    // Gate 4: Approval gate for workspace-write when planVersion > 0 or requireApproval === true
+    const validatedApproval = this.enforceApprovalGate({
+      task,
+      mode: params.mode,
+      requireApproval: params.requireApproval === true,
+      approvalId: params.approvalId,
+      planVersion: params.planVersion,
+    });
+
+    const adapter = await this.requireAvailableAdapter(params.worker);
+
+    const promptText = params.handoff
+      ? formatHandoffPrompt(params.handoff, params.prompt)
+      : (params.prompt ?? "");
+
+    const sessionId = generateId("sess");
+    const launched = await this.launchExecution({
+      task,
+      adapter,
+      sessionId,
+      createSession: true,
+      role: params.role,
+      mode: params.mode,
+      workspace: canonicalWorkspace,
+      prompt: promptText,
+      idempotencyKey: params.idempotencyKey,
+      planVersion:
+        params.planVersion ??
+        (task.planVersion > 0 ? task.planVersion : null),
+      approvalId: validatedApproval?.approvalId ?? null,
+      timeoutMs: params.timeoutMs ?? this.defaultTimeoutMs,
+    });
+
+    return {
+      dispatchId: launched.dispatchId,
+      taskId: task.taskId,
+      sessionId,
+      attempt: launched.attempt,
+      worker: adapter.name,
+      status: launched.status,
+      idempotentHit: false,
+      startedAt: launched.startedAt,
+    };
+  }
+
+  async queryTask(rawParams: unknown): Promise<QueryTaskResult> {
+    const params = parseParams(
+      RPC_METHOD_SCHEMAS.query_task.params,
+      rawParams,
+      "query_task",
+    );
+
+    if (params.taskId) {
+      const task = this.db.getTask(params.taskId);
+      if (!task) {
+        return {
+          task: null,
+          executions: [],
+          approvals: [],
+          latestApproval: null,
+          artifacts: [],
+        };
+      }
+      const executions = this.db
+        .listExecutionsByTask(task.taskId)
+        .map(toExecutionSummary);
+      const approvals = this.db.listApprovalsByTask(task.taskId);
+      const latestApproval = this.db.getLatestApprovalByTask(task.taskId);
+      const artifacts = this.db.listArtifactsByTask(task.taskId);
+      return {
+        task,
+        executions,
+        approvals,
+        latestApproval,
+        artifacts,
+      };
+    }
+
+    const tasks = this.db.listTasks({
+      ...(params.runId !== undefined ? { runId: params.runId } : {}),
+      ...(params.limit !== undefined ? { limit: params.limit } : {}),
+    });
+
+    return {
+      task: null,
+      tasks,
+      executions: [],
+      approvals: [],
+      latestApproval: null,
+      artifacts: [],
+    };
+  }
+
+  async messageWorker(rawParams: unknown): Promise<MessageWorkerResult> {
+    const params = parseParams(
+      RPC_METHOD_SCHEMAS.message_worker.params,
+      rawParams,
+      "message_worker",
+    );
+
+    // Idempotency deduplication
+    const existingByKey = this.db.getExecutionByIdempotencyKey(
+      params.idempotencyKey,
+    );
+    if (existingByKey) {
+      if (
+        existingByKey.taskId !== params.taskId ||
+        existingByKey.sessionId !== params.sessionId
+      ) {
+        throw new ZimoRpcError(
+          "DUPLICATE_DISPATCH",
+          `idempotencyKey ${params.idempotencyKey} was already used for another execution`,
+        );
+      }
+      const existingSession = existingByKey.sessionId
+        ? this.db.getSession(existingByKey.sessionId)
+        : null;
+      if (!existingSession?.nativeSessionId) {
+        throw new ZimoRpcError(
+          "UNSUPPORTED_CAPABILITY",
+          `Session ${params.sessionId} does not have a nativeSessionId`,
+        );
+      }
+      return {
+        dispatchId: existingByKey.dispatchId,
+        taskId: existingByKey.taskId,
+        sessionId: existingSession.sessionId,
+        nativeSessionId: existingSession.nativeSessionId,
+        attempt: existingByKey.attempt,
+        worker: existingByKey.worker,
+        status: existingByKey.status,
+        idempotentHit: true,
+        startedAt: existingByKey.startedAt,
+      };
+    }
+
+    const task = this.db.getTask(params.taskId);
+    if (!task) {
+      throw new ZimoRpcError(
+        "INVALID_PARAMS",
+        `Task not found: ${params.taskId}`,
+      );
+    }
+
+    const session = this.db.getSession(params.sessionId);
+    if (!session || session.taskId !== task.taskId) {
+      throw new ZimoRpcError(
+        "UNSUPPORTED_CAPABILITY",
+        `Session ${params.sessionId} does not exist for task ${task.taskId}`,
+      );
+    }
+
+    if (!session.nativeSessionId) {
+      throw new ZimoRpcError(
+        "UNSUPPORTED_CAPABILITY",
+        `Session ${params.sessionId} has no nativeSessionId and cannot be resumed`,
+      );
+    }
+
+    const adapter = await this.requireAvailableAdapter(session.worker);
+    const probe = await this.probeWorker(adapter, false);
+    if (typeof adapter.resume !== "function" || !probe.supportsResume) {
+      throw new ZimoRpcError(
+        "UNSUPPORTED_CAPABILITY",
+        `Worker ${adapter.name} does not support session resume`,
+      );
+    }
+
+    const activeExec = this.db.getActiveExecutionByTask(task.taskId);
+    if (activeExec) {
+      throw new ZimoRpcError(
+        "TASK_ALREADY_RUNNING",
+        `Task ${task.taskId} already has an active execution: ${activeExec.dispatchId}`,
+      );
+    }
+
+    const canonicalWorkspace = this.workspaceGuard.assertAllowed(
+      task.workspace,
+    );
+
+    const priorExecs = this.db.listExecutionsByTask(task.taskId);
+    const priorForSession = [...priorExecs]
+      .reverse()
+      .find((e) => e.sessionId === session.sessionId);
+
+    const mode: ExecutionMode =
+      params.mode ?? priorForSession?.mode ?? "read-only";
+    const role: WorkerRole =
+      priorForSession?.role ?? adapter.defaultRoles[0] ?? "developer";
+
+    const validatedApproval = this.enforceApprovalGate({
+      task,
+      mode,
+      requireApproval: false,
+      approvalId: params.approvalId,
+      planVersion: params.planVersion,
+    });
+
+    const launched = await this.launchExecution({
+      task,
+      adapter,
+      sessionId: session.sessionId,
+      createSession: false,
+      nativeSessionId: session.nativeSessionId,
+      role,
+      mode,
+      workspace: canonicalWorkspace,
+      prompt: params.prompt,
+      idempotencyKey: params.idempotencyKey,
+      planVersion:
+        params.planVersion ??
+        (task.planVersion > 0 ? task.planVersion : null),
+      approvalId: validatedApproval?.approvalId ?? null,
+      timeoutMs: params.timeoutMs ?? this.defaultTimeoutMs,
+    });
+
+    return {
+      dispatchId: launched.dispatchId,
+      taskId: task.taskId,
+      sessionId: session.sessionId,
+      nativeSessionId: session.nativeSessionId,
+      attempt: launched.attempt,
+      worker: adapter.name,
+      status: launched.status,
+      idempotentHit: false,
+      startedAt: launched.startedAt,
+    };
+  }
+
+  async cancelTask(rawParams: unknown): Promise<CancelTaskResult> {
+    const params = parseParams(
+      RPC_METHOD_SCHEMAS.cancel_task.params,
+      rawParams,
+      "cancel_task",
+    );
+
+    const task = this.db.getTask(params.taskId);
+    if (!task) {
+      throw new ZimoRpcError(
+        "INVALID_PARAMS",
+        `Task not found: ${params.taskId}`,
+      );
+    }
+
+    let active: ActiveExecution | undefined;
+    if (params.dispatchId) {
+      const candidate = this.activeExecutions.get(params.dispatchId);
+      if (candidate && candidate.taskId === task.taskId) {
+        active = candidate;
+      }
+    } else {
+      for (const candidate of this.activeExecutions.values()) {
+        if (candidate.taskId === task.taskId) {
+          active = candidate;
+          break;
+        }
+      }
+    }
+
+    if (!active) {
+      const now = new Date().toISOString();
+      let taskStatus = task.status;
+      if (
+        task.status !== "DONE" &&
+        task.status !== "FAILED" &&
+        task.status !== "CANCELLED"
+      ) {
+        const updated = this.db.updateTaskStatus(
+          task.taskId,
+          "CANCELLED",
+          now,
+          task.version,
+        );
+        taskStatus = updated.status;
+      }
+      return {
+        taskId: task.taskId,
+        dispatchId: params.dispatchId ?? null,
+        status: taskStatus,
+        taskStatus,
+        cancelled: false,
+        forcedKill: false,
+      };
+    }
+
+    active.cancelRequested = true;
+    if (active.timeoutTimer) {
+      clearTimeout(active.timeoutTimer);
+      active.timeoutTimer = null;
+    }
+
+    const gracePeriodMs =
+      params.gracePeriodMs ?? this.defaultCancelGracePeriodMs;
+
+    let forcedKill = false;
+    try {
+      await active.adapter.cancel(active.handle, gracePeriodMs);
+    } catch {
+      forcedKill = true;
+    }
+
+    // Wait for handle.done + finalization, bounded so cancel_task always converges.
+    const waitLimitMs = Math.max(gracePeriodMs + 500, 1_000);
+    await Promise.race([
+      active.finalizePromise,
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, waitLimitMs);
+        timer.unref?.();
+      }),
+    ]);
+
+    if (!active.settled) {
+      forcedKill = true;
+      this.finalizeExecution(active, {
+        dispatchId: active.dispatchId,
+        worker: active.worker,
+        transport: active.adapter.transport,
+        status: "CANCELLED",
+        nativeSessionId: null,
+        stdout: "",
+        stderr: params.reason ?? "cancelled",
+        outputText: "",
+        outcome: "cancelled",
+        usage: createUnavailableUsage("execution_cancelled"),
+        exitCode: null,
+        timedOut: false,
+        cancelled: true,
+        durationMs: Math.max(0, Date.now() - active.startedAtMs),
+        errorMessage: params.reason ?? "cancelled",
+      });
+    }
+
+    const updatedTask = this.db.getTask(task.taskId);
+    const updatedExec = this.db.getExecution(active.dispatchId);
+
+    return {
+      taskId: task.taskId,
+      dispatchId: active.dispatchId,
+      status: updatedExec?.status ?? "CANCELLED",
+      taskStatus: updatedTask?.status ?? "CANCELLED",
+      cancelled: true,
+      forcedKill,
+    };
+  }
+
+  async readResult(rawParams: unknown): Promise<ReadResultResult> {
+    const params = parseParams(
+      RPC_METHOD_SCHEMAS.read_result.params,
+      rawParams,
+      "read_result",
+    );
+
+    const execution: ExecutionRecord | null = params.dispatchId
+      ? this.db.getExecution(params.dispatchId)
+      : params.taskId
+        ? this.db.getLatestExecutionByTask(params.taskId)
+        : null;
+
+    if (!execution) {
+      throw new ZimoRpcError(
+        "INVALID_PARAMS",
+        params.dispatchId
+          ? `Execution not found: ${params.dispatchId}`
+          : `No executions found for task: ${params.taskId}`,
+      );
+    }
+
+    if (params.taskId && execution.taskId !== params.taskId) {
+      throw new ZimoRpcError(
+        "INVALID_PARAMS",
+        `Execution ${execution.dispatchId} does not belong to task ${params.taskId}`,
+      );
+    }
+
+    const session = execution.sessionId
+      ? this.db.getSession(execution.sessionId)
+      : null;
+
+    const allTaskArtifacts = this.db.listArtifactsByTask(execution.taskId);
+    const dispatchSegment = `${path.sep}${execution.dispatchId}${path.sep}`;
+    const dispatchArtifacts = allTaskArtifacts.filter(
+      (a) =>
+        a.locator.includes(dispatchSegment) ||
+        a.locator.includes(`/${execution.dispatchId}/`) ||
+        a.producer.endsWith(`:${execution.dispatchId}`),
+    );
+
+    const findKind = (kind: ArtifactKind): ArtifactRef | null => {
+      for (let i = dispatchArtifacts.length - 1; i >= 0; i -= 1) {
+        const item = dispatchArtifacts[i];
+        if (item && item.kind === kind) {
+          return item;
+        }
+      }
+      return null;
+    };
+
+    const outputRef =
+      (execution.outputArtifactId
+        ? this.db.getArtifact(execution.outputArtifactId)
+        : null) ?? findKind("output");
+    const stdoutRef = findKind("stdout");
+    const stderrRef = findKind("stderr");
+    const diffRef = findKind("diff");
+    const testResultRef = findKind("test_result");
+
+    let outputText: string | null = null;
+    if (outputRef && fs.existsSync(outputRef.locator)) {
+      try {
+        outputText = fs.readFileSync(outputRef.locator, "utf8");
+      } catch {
+        outputText = null;
+      }
+    }
+
+    const summary =
+      outputText !== null && outputText.trim().length > 0
+        ? outputText.trim().slice(0, 500)
+        : execution.errorMessage ?? execution.outcome;
+
+    const usage: Usage =
+      execution.usage ??
+      createUnavailableUsage(
+        execution.status === "STARTING" || execution.status === "RUNNING"
+          ? "execution_in_progress"
+          : "usage_not_reported_by_worker",
+      );
+
+    return {
+      dispatchId: execution.dispatchId,
+      taskId: execution.taskId,
+      sessionId: execution.sessionId,
+      worker: execution.worker,
+      role: execution.role,
+      status: execution.status,
+      outcome: execution.outcome,
+      summary,
+      outputText,
+      nativeSessionId: session?.nativeSessionId ?? null,
+      exitCode: execution.exitCode,
+      stdoutRef,
+      stderrRef,
+      outputRef,
+      diffRef,
+      testResultRef,
+      usage,
+      errorMessage: execution.errorMessage,
+      startedAt: execution.startedAt,
+      endedAt: execution.endedAt,
+    };
+  }
+
+  /**
+   * Wait for all currently active executions to settle (useful in tests / shutdown).
+   */
+  async waitForAllActive(): Promise<void> {
+    const active = [...this.activeExecutions.values()];
+    await Promise.all(active.map((item) => item.finalizePromise));
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+
+    const active = [...this.activeExecutions.values()];
+    for (const item of active) {
+      if (item.timeoutTimer) {
+        clearTimeout(item.timeoutTimer);
+        item.timeoutTimer = null;
+      }
+      try {
+        await item.adapter.cancel(item.handle, 200);
+      } catch {
+        // Ignore shutdown cancel errors.
+      }
+    }
+
+    await Promise.race([
+      Promise.all(active.map((item) => item.finalizePromise)),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1_000);
+        timer.unref?.();
+      }),
+    ]);
+
+    this.db.close();
+  }
+
+  // ---- Internal Helpers ----
+
+  private async probeWorker(
+    adapter: WorkerAdapter,
+    refresh: boolean,
+  ): Promise<WorkerProbeResult> {
+    if (!refresh) {
+      const cached = this.probeCache.get(adapter.name);
+      if (cached) {
+        return cached;
+      }
+    }
+    let result: WorkerProbeResult;
+    try {
+      result = await adapter.probe();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      result = {
+        name: adapter.name,
+        available: false,
+        version: null,
+        authStatus: "unknown",
+        roles: [...adapter.defaultRoles],
+        supportsResume: false,
+        binaryPath: null,
+        transport: adapter.transport,
+        reason: msg,
+      };
+    }
+    this.probeCache.set(adapter.name, result);
+    return result;
+  }
+
+  private async requireAvailableAdapter(
+    worker: WorkerName,
+  ): Promise<WorkerAdapter> {
+    const adapter = this.adapters.get(worker);
+    if (!adapter) {
+      throw new ZimoRpcError(
+        "WORKER_UNAVAILABLE",
+        `Worker adapter is not registered: ${worker}`,
+      );
+    }
+    const probe = await this.probeWorker(adapter, false);
+    if (!probe.available) {
+      throw new ZimoRpcError(
+        "WORKER_UNAVAILABLE",
+        `Worker ${worker} is unavailable${probe.reason ? `: ${probe.reason}` : ""}`,
+        { probe },
+      );
+    }
+    return adapter;
+  }
+
+  private enforceApprovalGate(input: {
+    task: TaskRecord;
+    mode: ExecutionMode;
+    requireApproval: boolean;
+    approvalId?: string;
+    planVersion?: number;
+  }): ApprovalRecord | null {
+    const needsApproval =
+      input.mode === "workspace-write" &&
+      (input.task.planVersion > 0 || input.requireApproval);
+
+    if (!needsApproval) {
+      if (
+        input.planVersion !== undefined &&
+        input.task.planVersion > 0 &&
+        input.planVersion !== input.task.planVersion
+      ) {
+        throw new ZimoRpcError(
+          "APPROVAL_MISMATCH",
+          `Requested planVersion v${input.planVersion} does not match task planVersion v${input.task.planVersion}`,
+        );
+      }
+      return null;
+    }
+
+    if (!input.approvalId) {
+      throw new ZimoRpcError(
+        "APPROVAL_REQUIRED",
+        `workspace-write dispatch for task ${input.task.taskId} requires an APPROVED approvalId`,
+      );
+    }
+
+    const approval = this.db.getApproval(input.approvalId);
+    if (!approval) {
+      throw new ZimoRpcError(
+        "APPROVAL_MISMATCH",
+        `Approval not found: ${input.approvalId}`,
+      );
+    }
+
+    if (approval.taskId !== input.task.taskId) {
+      throw new ZimoRpcError(
+        "APPROVAL_MISMATCH",
+        `Approval ${approval.approvalId} belongs to task ${approval.taskId}, not ${input.task.taskId}`,
+      );
+    }
+
+    if (approval.planVersion !== input.task.planVersion) {
+      throw new ZimoRpcError(
+        "APPROVAL_MISMATCH",
+        `Approval ${approval.approvalId} is for plan v${approval.planVersion}, but task is at plan v${input.task.planVersion}`,
+      );
+    }
+
+    if (
+      input.planVersion !== undefined &&
+      input.planVersion !== approval.planVersion
+    ) {
+      throw new ZimoRpcError(
+        "APPROVAL_MISMATCH",
+        `Requested planVersion v${input.planVersion} does not match approval planVersion v${approval.planVersion}`,
+      );
+    }
+
+    const nowMs = Date.now();
+    if (
+      approval.expiresAt !== null &&
+      Date.parse(approval.expiresAt) <= nowMs
+    ) {
+      if (approval.status === "PENDING" || approval.status === "APPROVED") {
+        this.db.updateApprovalStatus(approval.approvalId, "EXPIRED", {
+          decidedAt: new Date(nowMs).toISOString(),
+        });
+      }
+      throw new ZimoRpcError(
+        "APPROVAL_MISMATCH",
+        `Approval ${approval.approvalId} expired at ${approval.expiresAt}`,
+      );
+    }
+
+    if (approval.status === "PENDING") {
+      throw new ZimoRpcError(
+        "APPROVAL_REQUIRED",
+        `Approval ${approval.approvalId} is still PENDING`,
+      );
+    }
+
+    if (approval.status !== "APPROVED") {
+      throw new ZimoRpcError(
+        "APPROVAL_MISMATCH",
+        `Approval ${approval.approvalId} cannot be used (status: ${approval.status})`,
+      );
+    }
+
+    return approval;
+  }
+
+  private async launchExecution(input: {
+    task: TaskRecord;
+    adapter: WorkerAdapter;
+    sessionId: string;
+    createSession: boolean;
+    nativeSessionId?: string;
+    role: WorkerRole;
+    mode: ExecutionMode;
+    workspace: string;
+    prompt: string;
+    idempotencyKey: string;
+    planVersion: number | null;
+    approvalId: string | null;
+    timeoutMs: number;
+  }): Promise<{
+    dispatchId: string;
+    attempt: number;
+    status: "STARTING" | "RUNNING";
+    startedAt: string;
+  }> {
+    const dispatchId = generateId("disp");
+    const startedAtMs = Date.now();
+    const startedAt = new Date(startedAtMs).toISOString();
+    const attempt = this.db.getNextAttemptNumber(input.task.taskId);
+
+    const artifactDir = path.join(
+      this.zimoHome,
+      "artifacts",
+      input.task.runId,
+      input.task.taskId,
+      dispatchId,
+    );
+    fs.mkdirSync(artifactDir, { recursive: true });
+
+    this.db.transaction(() => {
+      if (input.createSession) {
+        this.db.insertSession({
+          sessionId: input.sessionId,
+          taskId: input.task.taskId,
+          worker: input.adapter.name,
+          nativeSessionId: input.nativeSessionId ?? null,
+          status: "ACTIVE",
+          createdAt: startedAt,
+          updatedAt: startedAt,
+        });
+      }
+
+      this.db.insertExecution({
+        dispatchId,
+        taskId: input.task.taskId,
+        sessionId: input.sessionId,
+        attempt,
+        worker: input.adapter.name,
+        transport: input.adapter.transport,
+        role: input.role,
+        mode: input.mode,
+        planVersion: input.planVersion,
+        approvalId: input.approvalId,
+        idempotencyKey: input.idempotencyKey,
+        pid: null,
+        status: "STARTING",
+        exitCode: null,
+        outcome: null,
+        outputArtifactId: null,
+        usage: null,
+        errorMessage: null,
+        startedAt,
+        endedAt: null,
+      });
+
+      if (input.approvalId) {
+        this.db.updateApprovalStatus(input.approvalId, "CONSUMED");
+      }
+
+      this.db.updateTaskStatus(
+        input.task.taskId,
+        "RUNNING",
+        startedAt,
+        input.task.version,
+      );
+    });
+
+    let startedEmitted = false;
+    let currentStatus: "STARTING" | "RUNNING" = "STARTING";
+
+    const hooks = {
+      onStarted: (pid: number | null): void => {
+        if (this.closed) {
+          return;
+        }
+        currentStatus = "RUNNING";
+        this.db.updateExecutionStarted(dispatchId, pid, "RUNNING");
+        if (!startedEmitted) {
+          startedEmitted = true;
+          this.traceWriter.emit({
+            runId: input.task.runId,
+            taskId: input.task.taskId,
+            dispatchId,
+            sessionId: input.sessionId,
+            eventType: "worker.started",
+            source: "host",
+            status: "RUNNING",
+            payload: {
+              worker: input.adapter.name,
+              transport: input.adapter.transport,
+              role: input.role,
+              mode: input.mode,
+              pid,
+              attempt,
+              resumed: input.nativeSessionId !== undefined,
+            },
+          });
+        }
+      },
+      onProgress: (chunk: string): void => {
+        if (this.closed || chunk.length === 0) {
+          return;
+        }
+        this.traceWriter.emit({
+          runId: input.task.runId,
+          taskId: input.task.taskId,
+          dispatchId,
+          sessionId: input.sessionId,
+          eventType: "worker.progress",
+          source: "worker",
+          status: "RUNNING",
+          payload: {
+            worker: input.adapter.name,
+            chunk: chunk.slice(0, 4_096),
+          },
+        });
+      },
+    };
+
+    const dispatchReq: WorkerDispatchRequest = {
+      dispatchId,
+      taskId: input.task.taskId,
+      role: input.role,
+      mode: input.mode,
+      workspace: input.workspace,
+      prompt: input.prompt,
+      ...(input.nativeSessionId !== undefined
+        ? { nativeSessionId: input.nativeSessionId }
+        : {}),
+      timeoutMs: input.timeoutMs,
+      artifactDir,
+    };
+
+    let handle: WorkerRunHandle;
+    try {
+      if (input.nativeSessionId !== undefined && input.adapter.resume) {
+        handle = await input.adapter.resume(
+          { ...dispatchReq, nativeSessionId: input.nativeSessionId },
+          hooks,
+        );
+      } else {
+        handle = await input.adapter.dispatch(dispatchReq, hooks);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const endedAt = new Date().toISOString();
+      this.db.transaction(() => {
+        this.db.updateExecutionFinished(dispatchId, {
+          status: "FAILED",
+          exitCode: null,
+          outcome: "launch_failed",
+          outputArtifactId: null,
+          usage: createUnavailableUsage("worker_launch_failed"),
+          errorMessage: msg,
+          endedAt,
+        });
+        this.db.updateTaskStatus(input.task.taskId, "FAILED", endedAt);
+      });
+      this.traceWriter.emit({
+        runId: input.task.runId,
+        taskId: input.task.taskId,
+        dispatchId,
+        sessionId: input.sessionId,
+        eventType: "error",
+        source: "host",
+        timestamp: endedAt,
+        status: "FAILED",
+        payload: {
+          errorCode: "INTERNAL_ERROR",
+          message: msg,
+        },
+      });
+      throw err instanceof ZimoRpcError
+        ? err
+        : new ZimoRpcError("INTERNAL_ERROR", `Failed to launch worker: ${msg}`);
+    }
+
+    if (!startedEmitted) {
+      hooks.onStarted(handle.pid);
+    } else if (handle.pid !== null) {
+      this.db.updateExecutionStarted(dispatchId, handle.pid, "RUNNING");
+    }
+
+    let resolveFinalize!: () => void;
+    const finalizePromise = new Promise<void>((resolve) => {
+      resolveFinalize = resolve;
+    });
+
+    const active: ActiveExecution = {
+      dispatchId,
+      taskId: input.task.taskId,
+      runId: input.task.runId,
+      sessionId: input.sessionId,
+      worker: input.adapter.name,
+      role: input.role,
+      mode: input.mode,
+      artifactDir,
+      startedAtMs,
+      adapter: input.adapter,
+      handle,
+      timeoutTimer: null,
+      settled: false,
+      cancelRequested: false,
+      timedOutByHost: false,
+      finalizePromise,
+      resolveFinalize,
+    };
+
+    this.activeExecutions.set(dispatchId, active);
+
+    // Host-side timeout safety net in case an adapter does not enforce timeoutMs itself.
+    if (input.timeoutMs > 0) {
+      active.timeoutTimer = setTimeout(() => {
+        if (active.settled) {
+          return;
+        }
+        active.timedOutByHost = true;
+        void active.adapter
+          .cancel(active.handle, this.defaultCancelGracePeriodMs)
+          .catch(() => undefined)
+          .finally(() => {
+            if (!active.settled) {
+              this.finalizeExecution(active, {
+                dispatchId,
+                worker: active.worker,
+                transport: active.adapter.transport,
+                status: "FAILED",
+                nativeSessionId: null,
+                stdout: "",
+                stderr: "EXECUTION_TIMEOUT",
+                outputText: "",
+                outcome: "timeout",
+                usage: createUnavailableUsage("execution_timeout"),
+                exitCode: null,
+                timedOut: true,
+                cancelled: false,
+                durationMs: Math.max(0, Date.now() - active.startedAtMs),
+                errorMessage: "EXECUTION_TIMEOUT",
+              });
+            }
+          });
+      }, input.timeoutMs + 100);
+      active.timeoutTimer.unref?.();
+    }
+
+    handle.done
+      .then((result) => {
+        this.finalizeExecution(active, result);
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.finalizeExecution(active, {
+          dispatchId,
+          worker: active.worker,
+          transport: active.adapter.transport,
+          status: active.cancelRequested ? "CANCELLED" : "FAILED",
+          nativeSessionId: null,
+          stdout: "",
+          stderr: msg,
+          outputText: "",
+          outcome: active.cancelRequested ? "cancelled" : "error",
+          usage: createUnavailableUsage("worker_execution_rejected"),
+          exitCode: null,
+          timedOut: active.timedOutByHost,
+          cancelled: active.cancelRequested,
+          durationMs: Math.max(0, Date.now() - active.startedAtMs),
+          errorMessage: msg,
+        });
+      });
+
+    return {
+      dispatchId,
+      attempt,
+      status: currentStatus,
+      startedAt,
+    };
+  }
+
+  private finalizeExecution(
+    active: ActiveExecution,
+    result: WorkerExecutionResult,
+  ): void {
+    if (active.settled) {
+      return;
+    }
+    active.settled = true;
+
+    if (active.timeoutTimer) {
+      clearTimeout(active.timeoutTimer);
+      active.timeoutTimer = null;
+    }
+    this.activeExecutions.delete(active.dispatchId);
+
+    if (this.closed) {
+      active.resolveFinalize();
+      return;
+    }
+
+    const endedAt = new Date().toISOString();
+    const timedOut = result.timedOut || active.timedOutByHost;
+    const cancelled =
+      !timedOut && (result.cancelled || active.cancelRequested);
+
+    const finalStatus = cancelled
+      ? "CANCELLED"
+      : timedOut
+        ? "FAILED"
+        : result.status;
+
+    const finalErrorMessage = timedOut
+      ? (result.errorMessage ?? "EXECUTION_TIMEOUT")
+      : (result.errorMessage ?? null);
+
+    const producerTag = `${active.worker}:${active.dispatchId}`;
+    const registeredArtifacts: ArtifactRef[] = [];
+
+    const writeAndRegister = (
+      kind: ArtifactKind,
+      fileName: string,
+      content: string,
+    ): ArtifactRef => {
+      fs.mkdirSync(active.artifactDir, { recursive: true });
+      const filePath = path.join(active.artifactDir, fileName);
+      const buf = Buffer.from(content, "utf8");
+      fs.writeFileSync(filePath, buf);
+      const artifact: ArtifactRef = {
+        artifactId: generateId("art"),
+        runId: active.runId,
+        taskId: active.taskId,
+        kind,
+        version: 1,
+        locator: filePath,
+        sha256: sha256Hex(buf),
+        producer: producerTag,
+        sizeBytes: buf.byteLength,
+        createdAt: endedAt,
+      };
+      registeredArtifacts.push(artifact);
+      return artifact;
+    };
+
+    const registerIfExists = (
+      kind: ArtifactKind,
+      fileName: string,
+    ): ArtifactRef | null => {
+      const filePath = path.join(active.artifactDir, fileName);
+      if (!fs.existsSync(filePath)) {
+        return null;
+      }
+      try {
+        const buf = fs.readFileSync(filePath);
+        const artifact: ArtifactRef = {
+          artifactId: generateId("art"),
+          runId: active.runId,
+          taskId: active.taskId,
+          kind,
+          version: 1,
+          locator: filePath,
+          sha256: sha256Hex(buf),
+          producer: producerTag,
+          sizeBytes: buf.byteLength,
+          createdAt: endedAt,
+        };
+        registeredArtifacts.push(artifact);
+        return artifact;
+      } catch {
+        return null;
+      }
+    };
+
+    writeAndRegister("stdout", "stdout.log", result.stdout ?? "");
+    writeAndRegister("stderr", "stderr.log", result.stderr ?? "");
+    const outputArtifact = writeAndRegister(
+      "output",
+      "output.txt",
+      result.outputText ?? "",
+    );
+    registerIfExists("diff", "diff.patch");
+    registerIfExists("test_result", "test-result.json");
+
+    const nextTaskStatus: TaskStatus =
+      finalStatus === "SUCCEEDED"
+        ? active.mode === "workspace-write"
+          ? "REVIEW"
+          : "READY"
+        : finalStatus === "CANCELLED"
+          ? "CANCELLED"
+          : finalStatus === "UNKNOWN"
+            ? "UNKNOWN"
+            : "FAILED";
+
+    this.db.transaction(() => {
+      for (const art of registeredArtifacts) {
+        this.db.insertArtifact(art);
+      }
+
+      this.db.updateSession(
+        active.sessionId,
+        {
+          ...(result.nativeSessionId !== null
+            ? { nativeSessionId: result.nativeSessionId }
+            : {}),
+          status:
+            finalStatus === "FAILED"
+              ? "FAILED"
+              : result.nativeSessionId
+                ? "ACTIVE"
+                : "CLOSED",
+        },
+        endedAt,
+      );
+
+      this.db.updateExecutionFinished(active.dispatchId, {
+        status: finalStatus,
+        transport: result.transport ?? active.adapter.transport,
+        exitCode: result.exitCode,
+        outcome:
+          result.outcome ??
+          (finalStatus === "SUCCEEDED"
+            ? "completed"
+            : timedOut
+              ? "timeout"
+              : cancelled
+                ? "cancelled"
+                : "failed"),
+        outputArtifactId: outputArtifact.artifactId,
+        usage: result.usage,
+        errorMessage: finalErrorMessage,
+        endedAt,
+      });
+
+      this.db.updateTaskStatus(active.taskId, nextTaskStatus, endedAt);
+    });
+
+    for (const art of registeredArtifacts) {
+      this.traceWriter.emit({
+        runId: active.runId,
+        taskId: active.taskId,
+        dispatchId: active.dispatchId,
+        sessionId: active.sessionId,
+        eventType: "artifact.registered",
+        source: "host",
+        timestamp: endedAt,
+        artifactRef: art.artifactId,
+        payload: {
+          kind: art.kind,
+          locator: art.locator,
+          sha256: art.sha256,
+          sizeBytes: art.sizeBytes,
+        },
+      });
+    }
+
+    if (timedOut) {
+      this.traceWriter.emit({
+        runId: active.runId,
+        taskId: active.taskId,
+        dispatchId: active.dispatchId,
+        sessionId: active.sessionId,
+        eventType: "error",
+        source: "host",
+        timestamp: endedAt,
+        status: "FAILED",
+        durationMs: result.durationMs,
+        payload: {
+          errorCode: "EXECUTION_TIMEOUT",
+          worker: active.worker,
+          message: finalErrorMessage,
+        },
+      });
+    }
+
+    this.traceWriter.emit({
+      runId: active.runId,
+      taskId: active.taskId,
+      dispatchId: active.dispatchId,
+      sessionId: active.sessionId,
+      eventType: "worker.finished",
+      source: "host",
+      timestamp: endedAt,
+      status: finalStatus,
+      durationMs: result.durationMs,
+      artifactRef: outputArtifact.artifactId,
+      model: result.model ?? null,
+      agentVersion: result.agentVersion ?? null,
+      usage: result.usage,
+      payload: {
+        worker: active.worker,
+        transport: result.transport ?? active.adapter.transport,
+        role: active.role,
+        mode: active.mode,
+        exitCode: result.exitCode,
+        timedOut,
+        cancelled,
+        taskStatus: nextTaskStatus,
+        nativeSessionId: result.nativeSessionId,
+        errorMessage: finalErrorMessage,
+      },
+    });
+
+    active.resolveFinalize();
+  }
+}
+
+export function createHostService(options: HostServiceOptions): HostService {
+  return new HostService(options);
+}

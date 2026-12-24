@@ -2,3 +2,11 @@ import { SCHEMA_VERSION } from "@zimo/protocol";
 
 export const HOST_PACKAGE_VERSION = "0.1.0";
 export const HOST_SCHEMA_VERSION = SCHEMA_VERSION;
+
+export * from "./db/schema.js";
+export * from "./db/sqlite.js";
+export * from "./control/workspace-guard.js";
+export * from "./control/trace-writer.js";
+export * from "./control/host-service.js";
+export * from "./adapters/mock-adapter.js";
+export * from "./rpc/stdio-server.js";
