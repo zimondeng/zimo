@@ -1,0 +1,22 @@
+{
+  "name": "zimo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b && pnpm -r --if-present run typecheck",
+    "test": "pnpm -r --filter \"./packages/protocol\" --filter \"./packages/host\" --filter \"./packages/runner\" --filter \"./fixtures/sample-ts-repo\" --if-present run test",
+    "evals": "pnpm --filter @zimo/evals run evals",
+    "evals:live": "pnpm --filter @zimo/evals run evals:live"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

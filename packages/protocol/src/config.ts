@@ -1,0 +1,60 @@
+import { z } from "zod";
+import {
+  DEFAULT_CANCEL_GRACE_PERIOD_MS,
+  DEFAULT_DISPATCH_TIMEOUT_MS,
+  SCHEMA_VERSION,
+  SchemaVersionSchema,
+} from "./constants.js";
+import { WorkerNameSchema } from "./enums.js";
+
+export const RunnerLlmConfigSchema = z
+  .object({
+    provider: z.string().min(1),
+    model: z.string().min(1),
+    baseUrl: z.url().optional(),
+    apiKeyEnv: z.string().min(1),
+    maxTurns: z.number().int().positive().optional(),
+  })
+  .strict();
+
+export type RunnerLlmConfig = z.infer<typeof RunnerLlmConfigSchema>;
+
+export const WorkerConfigOverrideSchema = z
+  .object({
+    enabled: z.boolean().default(true),
+    timeoutMs: z.number().int().positive().optional(),
+    preferAcp: z.boolean().default(true),
+    binaryPath: z.string().min(1).optional(),
+    defaultModel: z.string().min(1).optional(),
+  })
+  .strict();
+
+export type WorkerConfigOverride = z.infer<typeof WorkerConfigOverrideSchema>;
+
+export const ZimoDefaultsConfigSchema = z
+  .object({
+    timeoutMs: z.number().int().positive().default(DEFAULT_DISPATCH_TIMEOUT_MS),
+    cancelGracePeriodMs: z
+      .number()
+      .int()
+      .nonnegative()
+      .default(DEFAULT_CANCEL_GRACE_PERIOD_MS),
+    approvalExpiryMs: z.number().int().positive().optional(),
+  })
+  .strict();
+
+export type ZimoDefaultsConfig = z.infer<typeof ZimoDefaultsConfigSchema>;
+
+export const ZimoConfigSchema = z
+  .object({
+    schemaVersion: SchemaVersionSchema.default(SCHEMA_VERSION),
+    allowedWorkspaces: z.array(z.string().min(1)).default([]),
+    runner: RunnerLlmConfigSchema.optional(),
+    workers: z
+      .partialRecord(WorkerNameSchema, WorkerConfigOverrideSchema)
+      .optional(),
+    defaults: ZimoDefaultsConfigSchema.optional(),
+  })
+  .strict();
+
+export type ZimoConfig = z.infer<typeof ZimoConfigSchema>;

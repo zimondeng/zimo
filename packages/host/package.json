@@ -1,0 +1,26 @@
+{
+  "name": "@zimo/host",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.16.1",
+    "@zed-industries/claude-code-acp": "^0.16.2",
+    "@zed-industries/codex-acp": "^0.16.0",
+    "@zimo/protocol": "workspace:*",
+    "zod": "^4.6.7"
+  }
+}

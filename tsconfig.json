@@ -1,0 +1,10 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/protocol" },
+    { "path": "./packages/host" },
+    { "path": "./packages/runner" },
+    { "path": "./packages/evals" },
+    { "path": "./fixtures/sample-ts-repo" }
+  ]
+}
