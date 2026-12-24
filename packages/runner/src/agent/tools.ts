@@ -1,0 +1,613 @@
+import { randomUUID } from "node:crypto";
+import type {
+  AgentTool,
+  AgentToolResult,
+} from "@earendil-works/pi-agent-core";
+import type { JsonValue } from "@earendil-works/pi-ai";
+import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import {
+  CLI_ONLY_RPC_METHODS,
+  RUNNER_TOOL_METHODS,
+  ZimoRpcError,
+  type CancelTaskResult,
+  type CreateTaskResult,
+  type DispatchTaskResult,
+  type ExecutionStatus,
+  type ListWorkersResult,
+  type MessageWorkerResult,
+  type QueryTaskResult,
+  type ReadResultResult,
+  type RequestApprovalResult,
+  type RunnerToolMethod,
+} from "@zimo/protocol";
+import type { HostRpcClient } from "../rpc/host-client.js";
+
+const WORKER_NAMES = ["agy", "codex", "claude", "grok"] as const;
+const WORKER_ROLES = [
+  "planner",
+  "developer",
+  "reviewer",
+  "researcher",
+] as const;
+const EXECUTION_MODES = ["read-only", "workspace-write"] as const;
+
+const NON_TERMINAL_STATUSES: ReadonlySet<ExecutionStatus> = new Set([
+  "QUEUED",
+  "STARTING",
+  "RUNNING",
+]);
+
+export interface BuildRunnerToolsOptions {
+  /**
+   * When true (default), `dispatch_task` and `message_worker` wait for the
+   * Host's async `worker.finished` event before returning unless the tool call
+   * explicitly passes `wait: false`. Prevents tight LLM polling loops.
+   */
+  awaitDispatch?: boolean;
+  /** Default workspace applied if the model omits it on create_task / dispatch_task. */
+  defaultWorkspace?: string;
+}
+
+export interface DispatchToolDetails {
+  dispatch: DispatchTaskResult;
+  result?: ReadResultResult;
+}
+
+export interface MessageWorkerToolDetails {
+  dispatch: MessageWorkerResult;
+  result?: ReadResultResult;
+}
+
+function toJsonValue(value: unknown): JsonValue {
+  return JSON.parse(JSON.stringify(value)) as JsonValue;
+}
+
+function okResult<T>(
+  details: T,
+  note?: string,
+): AgentToolResult<T> {
+  const body = note
+    ? `${note}\n\n${JSON.stringify(details, null, 2)}`
+    : JSON.stringify(details, null, 2);
+  return {
+    content: [{ type: "text", text: body }],
+    details,
+    structuredContent: toJsonValue(details),
+  };
+}
+
+function errorResult(err: unknown): AgentToolResult<JsonValue> {
+  if (err instanceof ZimoRpcError) {
+    const payload = {
+      error: true,
+      errorCode: err.errorCode,
+      message: err.message,
+      ...(err.details !== undefined ? { details: err.details } : {}),
+    };
+    const jsonPayload = toJsonValue(payload);
+    return {
+      content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+      details: jsonPayload,
+      structuredContent: jsonPayload,
+      isError: true,
+    };
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  const payload = {
+    error: true,
+    errorCode: "INTERNAL_ERROR",
+    message,
+  };
+  const jsonPayload = toJsonValue(payload);
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+    details: jsonPayload,
+    structuredContent: jsonPayload,
+    isError: true,
+  };
+}
+
+const listWorkersParams = obj({
+  refresh: opt(
+    bool({
+      description:
+        "If true, re-probe local worker CLIs instead of using cached probe results.",
+    }),
+  ),
+});
+
+const createTaskParams = obj({
+  runId: opt(str({ description: "Existing runId to attach this task to." })),
+  parentTaskId: opt(str({ description: "Optional parent taskId." })),
+  goal: str({
+    minLength: 1,
+    description: "Clear, concrete task objective.",
+  }),
+  workspace: str({
+    minLength: 1,
+    description:
+      "Absolute path to an authorized target workspace directory.",
+  }),
+  constraints: opt(
+    arr(str(), {
+      description: "Hard constraints the worker must follow.",
+    }),
+  ),
+  acceptance: opt(
+    arr(str(), {
+      description: "Observable acceptance criteria for verifying completion.",
+    }),
+  ),
+});
+
+const requestApprovalParams = obj({
+  taskId: str({ minLength: 1, description: "Task ID whose plan is frozen." }),
+  planContent: str({
+    minLength: 1,
+    description:
+      "Complete markdown plan content to freeze as an immutable plan-vN.md artifact.",
+  }),
+  summary: opt(
+    str({
+      description: "Short human-readable summary shown in the approval prompt.",
+    }),
+  ),
+  action: opt(
+    str({
+      description: "Approval action label (default: approve_plan).",
+    }),
+  ),
+  expiresInMs: opt(
+    int({
+      minimum: 1,
+      description: "Optional approval expiry duration in milliseconds.",
+    }),
+  ),
+});
+
+const handoffSchema = obj({
+  goal: str({ minLength: 1, description: "Structured goal for the worker." }),
+  constraints: opt(arr(str(), { description: "Explicit constraints." })),
+  acceptanceCriteria: opt(
+    arr(str(), { description: "Verification criteria." }),
+  ),
+  planVersion: opt(
+    int({ minimum: 1, description: "Approved plan version number." }),
+  ),
+  planSummary: opt(str({ description: "Summary of the approved plan." })),
+  artifactRefs: opt(
+    arr(str({ minLength: 1 }), {
+      description: "Relevant artifact IDs or paths.",
+    }),
+  ),
+  context: opt(str({ description: "Additional handoff context." })),
+});
+
+const dispatchTaskParams = obj({
+  idempotencyKey: opt(
+    str({
+      minLength: 1,
+      description:
+        "Unique idempotency key for this dispatch attempt. Auto-generated if omitted.",
+    }),
+  ),
+  taskId: str({ minLength: 1, description: "Target taskId." }),
+  worker: oneOf(WORKER_NAMES, {
+    description:
+      "Worker CLI to invoke: agy (planner), codex (developer), claude (developer/reviewer), grok (researcher).",
+  }),
+  role: oneOf(WORKER_ROLES, {
+    description: "Worker role for this dispatch.",
+  }),
+  workspace: str({
+    minLength: 1,
+    description: "Authorized workspace path.",
+  }),
+  prompt: opt(
+    str({
+      minLength: 1,
+      description: "Prompt text for the worker (required if handoff omitted).",
+    }),
+  ),
+  handoff: opt(handoffSchema),
+  mode: oneOf(EXECUTION_MODES, {
+    description:
+      "Execution mode: read-only for planning/research/review, workspace-write for implementation.",
+  }),
+  approvalId: opt(
+    str({
+      minLength: 1,
+      description:
+        "Approved approvalId required by Host for workspace-write dispatches on planned tasks.",
+    }),
+  ),
+  planVersion: opt(
+    int({
+      minimum: 1,
+      description: "Frozen plan version matching approvalId.",
+    }),
+  ),
+  requireApproval: opt(
+    bool({
+      description: "Explicitly enforce approval gate for this dispatch.",
+    }),
+  ),
+  timeoutMs: opt(
+    int({
+      minimum: 1,
+      description: "Execution timeout in milliseconds (default 600000).",
+    }),
+  ),
+  wait: opt(
+    bool({
+      description:
+        "Wait for worker completion via Host event notifications before returning (default true).",
+    }),
+  ),
+});
+
+const queryTaskParams = obj({
+  taskId: opt(str({ minLength: 1, description: "Specific taskId to query." })),
+  runId: opt(str({ minLength: 1, description: "Filter tasks by runId." })),
+  limit: opt(
+    int({
+      minimum: 1,
+      maximum: 200,
+      description: "Maximum tasks to return when listing.",
+    }),
+  ),
+});
+
+const messageWorkerParams = obj({
+  idempotencyKey: opt(
+    str({
+      minLength: 1,
+      description: "Unique idempotency key. Auto-generated if omitted.",
+    }),
+  ),
+  taskId: str({ minLength: 1, description: "Task ID." }),
+  sessionId: str({
+    minLength: 1,
+    description: "Existing Host sessionId with a resumable nativeSessionId.",
+  }),
+  prompt: str({
+    minLength: 1,
+    description: "Follow-up message to send to the existing worker session.",
+  }),
+  mode: opt(oneOf(EXECUTION_MODES, { description: "Optional mode override." })),
+  approvalId: opt(str({ minLength: 1 })),
+  planVersion: opt(int({ minimum: 1 })),
+  timeoutMs: opt(int({ minimum: 1 })),
+  wait: opt(
+    bool({
+      description:
+        "Wait for worker completion via Host events before returning (default true).",
+    }),
+  ),
+});
+
+const cancelTaskParams = obj({
+  taskId: str({ minLength: 1, description: "Task ID to cancel." }),
+  dispatchId: opt(
+    str({ minLength: 1, description: "Optional specific dispatchId to cancel." }),
+  ),
+  gracePeriodMs: opt(
+    int({
+      minimum: 0,
+      description: "Grace period before force-killing worker process tree.",
+    }),
+  ),
+  reason: opt(str({ description: "Human-readable cancellation reason." })),
+});
+
+const readResultParams = obj({
+  taskId: opt(
+    str({
+      minLength: 1,
+      description: "Task ID to read latest execution result for.",
+    }),
+  ),
+  dispatchId: opt(
+    str({
+      minLength: 1,
+      description: "Specific dispatchId to read structured result and artifact refs for.",
+    }),
+  ),
+});
+
+/**
+ * Builds the exact 8 safe Host RPC tools exposed to Pi Agent Core.
+ * NEVER exposes `decide_approval` or any direct shell / file-write capability.
+ */
+export function buildRunnerTools(
+  client: HostRpcClient,
+  options: BuildRunnerToolsOptions = {},
+): AgentTool<any>[] {
+  const awaitDispatchDefault = options.awaitDispatch !== false;
+
+  const listWorkersTool: AgentTool<typeof listWorkersParams, ListWorkersResult | JsonValue> = {
+    name: "list_workers",
+    label: "List Workers",
+    description:
+      "Inspect local worker CLIs (agy, codex, claude, grok), their availability, version, auth status, supported roles, transport, and resume capability. Always call this before routing work.",
+    parameters: listWorkersParams,
+    execute: async (_toolCallId, params) => {
+      try {
+        const result = await client.listWorkers(
+          params.refresh !== undefined ? { refresh: params.refresh } : {},
+        );
+        return okResult(result);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  };
+
+  const createTaskTool: AgentTool<typeof createTaskParams, CreateTaskResult | JsonValue> = {
+    name: "create_task",
+    label: "Create Task",
+    description:
+      "Create a tracked task inside an authorized workspace. Host verifies workspace containment against allowedWorkspaces.",
+    parameters: createTaskParams,
+    execute: async (_toolCallId, params) => {
+      try {
+        const workspace = params.workspace || options.defaultWorkspace || "";
+        const result = await client.createTask({
+          ...(params.runId ? { runId: params.runId } : {}),
+          ...(params.parentTaskId ? { parentTaskId: params.parentTaskId } : {}),
+          goal: params.goal,
+          workspace,
+          constraints: params.constraints ?? [],
+          acceptance: params.acceptance ?? [],
+        });
+        return okResult(result);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  };
+
+  const requestApprovalTool: AgentTool<
+    typeof requestApprovalParams,
+    RequestApprovalResult | JsonValue
+  > = {
+    name: "request_approval",
+    label: "Request Approval",
+    description:
+      "Freeze an immutable plan-vN.md artifact and move the task to WAITING_USER for human CLI approval. After this succeeds, stop and hand back approvalId, planVersion, and planPath to the user; do NOT try to self-approve.",
+    parameters: requestApprovalParams,
+    execute: async (_toolCallId, params) => {
+      try {
+        const result = await client.requestApproval({
+          taskId: params.taskId,
+          planContent: params.planContent,
+          ...(params.summary ? { summary: params.summary } : {}),
+          ...(params.action ? { action: params.action } : {}),
+          ...(params.expiresInMs !== undefined
+            ? { expiresInMs: params.expiresInMs }
+            : {}),
+        });
+        return okResult(
+          result,
+          `Task ${result.taskId} is now ${result.taskStatus}. Stop and ask the user to run \`zimo approve ${result.approvalId}\` (or \`zimo reject ${result.approvalId}\`).`,
+        );
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  };
+
+  const dispatchTaskTool: AgentTool<
+    typeof dispatchTaskParams,
+    DispatchToolDetails | JsonValue
+  > = {
+    name: "dispatch_task",
+    label: "Dispatch Task",
+    description:
+      "Dispatch a bounded task to a specific Worker CLI (agy, codex, claude, or grok). Host enforces idempotency, single-active-execution per task, workspace containment, and approval gates for workspace-write dispatches.",
+    parameters: dispatchTaskParams,
+    execute: async (_toolCallId, params, signal) => {
+      try {
+        const idempotencyKey =
+          params.idempotencyKey ?? `disp_${params.taskId}_${randomUUID()}`;
+        const workspace = params.workspace || options.defaultWorkspace || "";
+        const dispatch = await client.dispatchTask({
+          idempotencyKey,
+          taskId: params.taskId,
+          worker: params.worker,
+          role: params.role,
+          workspace,
+          ...(params.prompt !== undefined ? { prompt: params.prompt } : {}),
+          ...(params.handoff !== undefined ? { handoff: params.handoff } : {}),
+          mode: params.mode,
+          ...(params.approvalId ? { approvalId: params.approvalId } : {}),
+          ...(params.planVersion !== undefined
+            ? { planVersion: params.planVersion }
+            : {}),
+          ...(params.requireApproval !== undefined
+            ? { requireApproval: params.requireApproval }
+            : {}),
+          ...(params.timeoutMs !== undefined
+            ? { timeoutMs: params.timeoutMs }
+            : {}),
+        });
+
+        const shouldWait =
+          (params.wait ?? awaitDispatchDefault) &&
+          NON_TERMINAL_STATUSES.has(dispatch.status);
+
+        if (shouldWait) {
+          const result = await client.waitForDispatch(dispatch.dispatchId, {
+            taskId: params.taskId,
+            ...(params.timeoutMs !== undefined
+              ? { timeoutMs: params.timeoutMs }
+              : {}),
+            ...(signal ? { signal } : {}),
+          });
+          return okResult<DispatchToolDetails>({ dispatch, result });
+        }
+
+        return okResult<DispatchToolDetails>({ dispatch });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  };
+
+  const queryTaskTool: AgentTool<typeof queryTaskParams, QueryTaskResult | JsonValue> = {
+    name: "query_task",
+    label: "Query Task",
+    description:
+      "Query task state, executions, approvals, and registered artifacts from Host SQLite.",
+    parameters: queryTaskParams,
+    execute: async (_toolCallId, params) => {
+      try {
+        const result = await client.queryTask({
+          ...(params.taskId ? { taskId: params.taskId } : {}),
+          ...(params.runId ? { runId: params.runId } : {}),
+          ...(params.limit !== undefined ? { limit: params.limit } : {}),
+        });
+        return okResult(result);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  };
+
+  const messageWorkerTool: AgentTool<
+    typeof messageWorkerParams,
+    MessageWorkerToolDetails | JsonValue
+  > = {
+    name: "message_worker",
+    label: "Message Worker",
+    description:
+      "Send a controlled follow-up message to an existing resumable worker session. Fails with UNSUPPORTED_CAPABILITY if the worker adapter does not support resume.",
+    parameters: messageWorkerParams,
+    execute: async (_toolCallId, params, signal) => {
+      try {
+        const idempotencyKey =
+          params.idempotencyKey ?? `msg_${params.taskId}_${randomUUID()}`;
+        const dispatch = await client.messageWorker({
+          idempotencyKey,
+          taskId: params.taskId,
+          sessionId: params.sessionId,
+          prompt: params.prompt,
+          ...(params.mode ? { mode: params.mode } : {}),
+          ...(params.approvalId ? { approvalId: params.approvalId } : {}),
+          ...(params.planVersion !== undefined
+            ? { planVersion: params.planVersion }
+            : {}),
+          ...(params.timeoutMs !== undefined
+            ? { timeoutMs: params.timeoutMs }
+            : {}),
+        });
+
+        const shouldWait =
+          (params.wait ?? awaitDispatchDefault) &&
+          NON_TERMINAL_STATUSES.has(dispatch.status);
+
+        if (shouldWait) {
+          const result = await client.waitForDispatch(dispatch.dispatchId, {
+            taskId: params.taskId,
+            ...(params.timeoutMs !== undefined
+              ? { timeoutMs: params.timeoutMs }
+              : {}),
+            ...(signal ? { signal } : {}),
+          });
+          return okResult<MessageWorkerToolDetails>({ dispatch, result });
+        }
+
+        return okResult<MessageWorkerToolDetails>({ dispatch });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  };
+
+  const cancelTaskTool: AgentTool<typeof cancelTaskParams, CancelTaskResult | JsonValue> = {
+    name: "cancel_task",
+    label: "Cancel Task",
+    description:
+      "Cancel a running task execution and clean up its worker process tree.",
+    parameters: cancelTaskParams,
+    execute: async (_toolCallId, params) => {
+      try {
+        const result = await client.cancelTask({
+          taskId: params.taskId,
+          ...(params.dispatchId ? { dispatchId: params.dispatchId } : {}),
+          ...(params.gracePeriodMs !== undefined
+            ? { gracePeriodMs: params.gracePeriodMs }
+            : {}),
+          ...(params.reason ? { reason: params.reason } : {}),
+        });
+        return okResult(result);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  };
+
+  const readResultTool: AgentTool<typeof readResultParams, ReadResultResult | JsonValue> = {
+    name: "read_result",
+    label: "Read Result",
+    description:
+      "Read structured execution summary, outcome, outputText, artifact references, and honest usage telemetry for a dispatchId or taskId.",
+    parameters: readResultParams,
+    execute: async (_toolCallId, params) => {
+      try {
+        const result = await client.readResult({
+          ...(params.taskId ? { taskId: params.taskId } : {}),
+          ...(params.dispatchId ? { dispatchId: params.dispatchId } : {}),
+        });
+        return okResult(result);
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
+  };
+
+  const tools: AgentTool<any>[] = [
+    listWorkersTool,
+    createTaskTool,
+    requestApprovalTool,
+    dispatchTaskTool,
+    queryTaskTool,
+    messageWorkerTool,
+    cancelTaskTool,
+    readResultTool,
+  ];
+
+  assertRunnerToolBoundary(tools);
+  return tools;
+}
+
+export function assertRunnerToolBoundary(
+  tools: readonly AgentTool<any>[],
+): void {
+  const actualNames = tools.map((tool) => tool.name);
+  const expectedSet = new Set<string>(RUNNER_TOOL_METHODS);
+  const forbiddenSet = new Set<string>(CLI_ONLY_RPC_METHODS);
+
+  for (const name of actualNames) {
+    if (forbiddenSet.has(name)) {
+      throw new Error(
+        `Security boundary violation: CLI-only RPC method "${name}" MUST NOT be registered as a Pi Runner tool`,
+      );
+    }
+    if (!expectedSet.has(name)) {
+      throw new Error(
+        `Security boundary violation: unauthorized tool "${name}" is not in RUNNER_TOOL_METHODS`,
+      );
+    }
+  }
+
+  const actualSet = new Set(actualNames);
+  if (actualSet.size !== expectedSet.size || actualNames.length !== expectedSet.size) {
+    const missing = RUNNER_TOOL_METHODS.filter(
+      (method: RunnerToolMethod) => !actualSet.has(method),
+    );
+    throw new Error(
+      `Runner tool set mismatch: expected exactly [${RUNNER_TOOL_METHODS.join(", ")}], missing=[${missing.join(", ")}]`,
+    );
+  }
+}
