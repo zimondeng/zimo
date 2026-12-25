@@ -3,6 +3,7 @@ import { SCHEMA_VERSION } from "@zimo/protocol";
 export const HOST_PACKAGE_VERSION = "0.1.0";
 export const HOST_SCHEMA_VERSION = SCHEMA_VERSION;
 
+export * from "./memory/index.js";
 export * from "./db/schema.js";
 export * from "./db/sqlite.js";
 export * from "./control/workspace-guard.js";
@@ -16,4 +17,5 @@ export * from "./adapters/codex-adapter.js";
 export * from "./adapters/claude-adapter.js";
 export * from "./adapters/grok-adapter.js";
 export * from "./adapters/registry.js";
+export * from "./telemetry/token-optimizer.js";
 export * from "./rpc/stdio-server.js";

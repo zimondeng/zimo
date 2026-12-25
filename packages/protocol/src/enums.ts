@@ -86,6 +86,7 @@ export type ArtifactKind = z.infer<typeof ArtifactKindSchema>;
 export const UsageSourceSchema = z.enum([
   "worker_cli",
   "pi_ai",
+  "token_optimizer",
   "unavailable",
 ]);
 export type UsageSource = z.infer<typeof UsageSourceSchema>;

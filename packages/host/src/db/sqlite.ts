@@ -47,9 +47,25 @@ export interface ExecutionRecord extends ExecutionSummary {
   hostPid?: number | null;
 }
 
+export interface ExecutionTelemetryRow {
+  dispatchId: string;
+  taskId: string;
+  runId: string;
+  worker: WorkerName;
+  transport: WorkerTransport;
+  role: WorkerRole;
+  status: ExecutionStatus;
+  nativeSessionId: string | null;
+  model: string | null;
+  durationMs: number | null;
+  startedAt: string;
+  endedAt: string | null;
+  usage: Usage | null;
+}
+
 const SQLITE_BUSY_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
-function isSqliteBusyError(err: unknown): boolean {
+export function isSqliteBusyError(err: unknown): boolean {
   if (!err || typeof err !== "object") {
     return false;
   }
@@ -62,7 +78,7 @@ function isSqliteBusyError(err: unknown): boolean {
   );
 }
 
-function withSqliteBusyRetry<T>(fn: () => T, maxAttempts = 6): T {
+export function withSqliteBusyRetry<T>(fn: () => T, maxAttempts = 6): T {
   let attempt = 0;
   while (true) {
     try {
@@ -319,6 +335,10 @@ export class HostDatabase {
       timeout: 15_000,
     });
     initializeHostSchema(this.db);
+  }
+
+  getDbPath(): string {
+    return this.dbPath;
   }
 
   get raw(): DatabaseSync {
@@ -868,6 +888,124 @@ export class HostDatabase {
          WHERE dispatch_id = ? AND status IN ('STARTING', 'RUNNING')`,
       )
       .run(errorMessage, endedAt, dispatchId);
+  }
+
+  updateExecutionUsage(dispatchId: string, usage: Usage): void {
+    withSqliteBusyRetry(() => {
+      this.db
+        .prepare("UPDATE executions SET usage_json = ? WHERE dispatch_id = ?")
+        .run(JSON.stringify(usage), dispatchId);
+    });
+  }
+
+  listExecutionsForUsage(filters: {
+    worker?: WorkerName;
+    runId?: string;
+    taskId?: string;
+    sinceIso?: string;
+    limit?: number;
+  } = {}): ExecutionTelemetryRow[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filters.worker) {
+      clauses.push("e.worker = ?");
+      params.push(filters.worker);
+    }
+    if (filters.runId) {
+      clauses.push("t.run_id = ?");
+      params.push(filters.runId);
+    }
+    if (filters.taskId) {
+      clauses.push("e.task_id = ?");
+      params.push(filters.taskId);
+    }
+    if (filters.sinceIso) {
+      clauses.push("e.started_at >= ?");
+      params.push(filters.sinceIso);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = Math.max(1, Math.min(500, filters.limit ?? 200));
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(
+        `SELECT
+           e.dispatch_id,
+           e.task_id,
+           t.run_id,
+           e.worker,
+           e.transport,
+           e.role,
+           e.status,
+           s.native_session_id,
+           e.usage_json,
+           e.started_at,
+           e.ended_at,
+           (
+             SELECT ev.duration_ms
+             FROM events ev
+             WHERE ev.dispatch_id = e.dispatch_id AND ev.event_type = 'worker.finished'
+             ORDER BY ev.seq DESC
+             LIMIT 1
+           ) AS event_duration_ms,
+           (
+             SELECT ev.payload_json
+             FROM events ev
+             WHERE ev.dispatch_id = e.dispatch_id AND ev.event_type = 'worker.finished'
+             ORDER BY ev.seq DESC
+             LIMIT 1
+           ) AS finished_payload_json
+         FROM executions e
+         JOIN tasks t ON t.task_id = e.task_id
+         LEFT JOIN sessions s ON s.session_id = e.session_id
+         ${whereSql}
+         ORDER BY e.started_at DESC
+         LIMIT ?`,
+      )
+      .all(...params) as RawRow[];
+
+    return rows.map((row) => {
+      const usage = parseUsageJson(asNullableString(row.usage_json));
+      const startedAt = asString(row.started_at, "started_at");
+      const endedAt = asNullableString(row.ended_at);
+      let durationMs = asNullableNumber(row.event_duration_ms);
+      if (durationMs === null && endedAt) {
+        const s = Date.parse(startedAt);
+        const e = Date.parse(endedAt);
+        if (!Number.isNaN(s) && !Number.isNaN(e) && e >= s) {
+          durationMs = e - s;
+        }
+      }
+      let model: string | null = usage?.model ?? null;
+      if (!model) {
+        const payloadRaw = asNullableString(row.finished_payload_json);
+        if (payloadRaw) {
+          try {
+            const parsed = JSON.parse(payloadRaw) as { model?: unknown };
+            if (typeof parsed.model === "string" && parsed.model.trim().length > 0) {
+              model = parsed.model.trim();
+            }
+          } catch {
+            // Ignore malformed event payload.
+          }
+        }
+      }
+      return {
+        dispatchId: asString(row.dispatch_id, "dispatch_id"),
+        taskId: asString(row.task_id, "task_id"),
+        runId: asString(row.run_id, "run_id"),
+        worker: asString(row.worker, "worker") as WorkerName,
+        transport: asString(row.transport, "transport") as WorkerTransport,
+        role: asString(row.role, "role") as WorkerRole,
+        status: asString(row.status, "status") as ExecutionStatus,
+        nativeSessionId: asNullableString(row.native_session_id),
+        model,
+        durationMs,
+        startedAt,
+        endedAt,
+        usage,
+      };
+    });
   }
 
   // ---- Events ----

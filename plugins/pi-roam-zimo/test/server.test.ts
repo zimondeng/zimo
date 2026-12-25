@@ -60,18 +60,55 @@ it("enforces read / operate / approve ticks across Viewer, Participant, and Edit
 	await k.holding(viewer, k.pi, hub, async (ref, ctx) => {
 		assert.equal(ref.createTask, undefined);
 		assert.equal(ref.decideApproval, undefined);
-		const snap = (await ref.getSnapshot!({ refreshWorkers: false }, ctx)) as { workers: unknown[]; error: string | null };
+		const snap = (await ref.getSnapshot!({ refreshWorkers: false }, ctx)) as {
+			workers: unknown[];
+			memoryStats: { l2Total: number };
+			usageSummary: { totals: { executions: number }; byWorker: unknown[] } | null;
+			error: string | null;
+		};
 		assert.equal(snap.error, null);
 		assert.equal(snap.workers.length, 4);
+		assert.equal(snap.memoryStats.l2Total, 0);
+		assert.deepEqual(await ref.getMemoryStats!({}, ctx), snap.memoryStats);
+		assert.equal(ref.backfillMemory, undefined);
+		assert.equal(ref.upsertMemoryNote, undefined);
+		assert.ok(snap.usageSummary);
+		assert.equal(snap.usageSummary.byWorker.length, 4);
+		const usage = (await ref.getUsageSummary!({ limit: 10 }, ctx)) as {
+			totals: { executions: number };
+			byWorker: unknown[];
+		};
+		assert.equal(usage.totals.executions, 0);
+		assert.equal(usage.byWorker.length, 4);
 	});
 
 	// Participant: operate allowed, approve forbidden
-	await k.holding(participant, k.pi, hub, async (ref) => {
+	await k.holding(participant, k.pi, hub, async (ref, ctx) => {
+		const backfill = await ref.backfillMemory!({ dryRun: true }, ctx) as { dryRun: boolean };
+		assert.equal(backfill.dryRun, true);
+		const { note } = await ref.upsertMemoryNote!({
+			slug: "checks", title: "Tests", category: "rule", scopeType: "global", body: "Run vitest",
+			manualSource: { title: "Guide", content: "Use vitest" },
+		}, ctx) as { note: { createdBy: string; sourceEntryIds: string[] } };
+		assert.equal(note.createdBy, "pi-roam:" + participant.person);
+		assert.equal(note.sourceEntryIds.length, 1);
 		assert.ok(ref.createTask);
 		assert.ok(ref.requestApproval);
 		assert.ok(ref.dispatchTask);
 		assert.equal(ref.decideApproval, undefined);
 		assert.equal(ref.updateSettings, undefined);
+	});
+
+	await k.holding(viewer, k.pi, hub, async (ref, ctx) => {
+		const { hits } = await ref.searchMemory!({ query: "vitest", layer: "l1" }, ctx) as {
+			hits: { sourceEntryIds: string[] }[];
+		};
+		const { entries } = await ref.readMemory!({ entryId: hits[0]!.sourceEntryIds[0]! }, ctx) as {
+			entries: { content: string }[];
+		};
+		assert.equal(entries[0]!.content, "Use vitest");
+		const brief = await ref.getMemoryBrief!({}, ctx) as { contentMd: string };
+		assert.match(brief.contentMd, /Run vitest/);
 	});
 
 	// Editor: full lifecycle including human decideApproval

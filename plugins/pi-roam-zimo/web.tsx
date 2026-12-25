@@ -17,7 +17,10 @@ import { messages } from "./messages.ts";
 
 type AnyRecord = Record<string, unknown>;
 
+type MemoryHit = { id: string; layer: string; title: string; snippet: string; sourceEntryIds?: string[] };
+
 type SnapshotData = {
+	memoryStats: { l0ProfileCount: number; l1Total: number; l2Total: number } | null;
 	hostInfo: AnyRecord | null;
 	workers: AnyRecord[];
 	tasks: AnyRecord[];
@@ -25,6 +28,7 @@ type SnapshotData = {
 	approvals: AnyRecord[];
 	artifacts: AnyRecord[];
 	evalReports: { dir: string | null; reports: Array<{ file: string; report: AnyRecord }> };
+	usageSummary?: AnyRecord | null;
 	error: string | null;
 };
 
@@ -54,10 +58,13 @@ function formatTokens(usage: unknown): string {
 	const rec = usage as AnyRecord;
 	const inp = rec.inputTokens === null || rec.inputTokens === undefined ? "null" : String(rec.inputTokens);
 	const out = rec.outputTokens === null || rec.outputTokens === undefined ? "null" : String(rec.outputTokens);
-	const cost = rec.costUsd === null || rec.costUsd === undefined ? "null" : `$${Number(rec.costUsd).toFixed(4)}`;
+	const cacheR = typeof rec.cacheReadTokens === "number" ? ` cacheR=${rec.cacheReadTokens}` : "";
+	const estTag = rec.costEstimated === true ? " (est)" : "";
+	const cost = rec.costUsd === null || rec.costUsd === undefined ? "null" : `$${Number(rec.costUsd).toFixed(4)}${estTag}`;
+	const grade = typeof rec.qualityGrade === "string" ? ` · Q=${rec.qualityGrade}` : "";
 	const src = typeof rec.source === "string" ? rec.source : "unavailable";
 	const reason = typeof rec.reason === "string" && rec.reason ? ` (${rec.reason})` : "";
-	return `${inp} in / ${out} out | cost=${cost} | ${src}${reason}`;
+	return `${inp} in / ${out} out${cacheR} | cost=${cost}${grade} | ${src}${reason}`;
 }
 
 function ZimoHubScreen({ held }: ThingViewProps<typeof ZimoHubKind, ["settings"]>) {
@@ -74,6 +81,12 @@ function ZimoHubScreen({ held }: ThingViewProps<typeof ZimoHubKind, ["settings"]
 	const [openPlans, setOpenPlans] = useState<Record<string, boolean>>({});
 	const [comments, setComments] = useState<Record<string, string>>({});
 	const [traceSummary, setTraceSummary] = useState<AnyRecord | null>(null);
+	const [query, setQuery] = useState("");
+	const [hits, setHits] = useState<MemoryHit[] | null>(null);
+	const [brief, setBrief] = useState("");
+	const stats = snapshot?.memoryStats;
+	const [usageOverride, setUsageOverride] = useState<AnyRecord | null>(null);
+	const [dashboardStatus, setDashboardStatus] = useState<Record<string, AnyRecord>>({});
 
 	const refresh = useCallback(
 		(refreshWorkers = false) => {
@@ -131,6 +144,30 @@ function ZimoHubScreen({ held }: ThingViewProps<typeof ZimoHubKind, ["settings"]
 			setSnapshot(data);
 		});
 	};
+
+	const backfillUsage = () => {
+		if (!read) return;
+		void action.run(async (ctx) => {
+			const res = (await read.getUsageSummary({ backfill: true, limit: 100 }, ctx)) as AnyRecord;
+			setUsageOverride(res);
+		});
+	};
+
+	const launchDashboard = (worker: "agy" | "codex" | "claude" | "grok", grantAntigravityConsent = false) => {
+		if (!operate) return;
+		void action.run(async (ctx) => {
+			const res = (await operate.launchTokenOptimizerDashboard(
+				{ worker, grantAntigravityConsent },
+				ctx,
+			)) as AnyRecord;
+			setDashboardStatus((prev) => ({ ...prev, [worker]: res }));
+		});
+	};
+
+	const usageSummary = (usageOverride ?? snapshot?.usageSummary ?? null) as AnyRecord | null;
+	const usageEngine = (usageSummary?.engine ?? null) as AnyRecord | null;
+	const usageTotals = (usageSummary?.totals ?? null) as AnyRecord | null;
+	const usageByWorker = (Array.isArray(usageSummary?.byWorker) ? usageSummary.byWorker : []) as AnyRecord[];
 
 	const artifactsById = new Map<string, AnyRecord>();
 	for (const art of snapshot?.artifacts ?? []) {
@@ -196,6 +233,148 @@ function ZimoHubScreen({ held }: ThingViewProps<typeof ZimoHubKind, ["settings"]
 						);
 					})}
 					{(snapshot?.workers ?? []).length === 0 ? <Text>No worker data yet. Click Refresh.</Text> : null}
+				</Stack>
+			</Stack>
+
+			<Separator />
+
+			<Stack direction="column" gap="small">
+				<Heading level={3} size={4}>{t("memory")}</Heading>
+				<Text>{stats ? `L0 · ${stats.l0ProfileCount}   L1 · ${stats.l1Total}   L2 · ${stats.l2Total}` : t("memoryUnavailable")}</Text>
+				<Stack direction="row" gap="small" align="center" wrap="wrap">
+					<Input aria-label={t("memorySearch")} value={query} onChange={(e) => setQuery(e.target.value)} />
+					<Button density="compact" pending={action.pending} onClick={() => {
+						if (!read) return;
+						void action.run(async (ctx) => {
+							const result = await read.searchMemory({ query, limit: 5 }, ctx) as { hits: MemoryHit[] };
+							setHits(result.hits);
+						});
+					}}>{t("memorySearch")}</Button>
+					<Button hierarchy="secondary" density="compact" pending={action.pending} onClick={() => {
+						if (!read) return;
+						void action.run(async (ctx) => {
+							const result = await read.getMemoryBrief({ maxChars: 1200 }, ctx) as { contentMd: string };
+							setBrief(result.contentMd);
+						});
+					}}>{t("memoryBrief")}</Button>
+					{operate ? <Button hierarchy="secondary" density="compact" pending={action.pending} onClick={() => {
+						void action.run(async (ctx) => {
+							await operate.backfillMemory({}, ctx);
+							setSnapshot(await operate.getSnapshot({ refreshWorkers: false, taskLimit: 40 }, ctx) as SnapshotData);
+						});
+					}}>{t("memoryBackfill")}</Button> : null}
+				</Stack>
+				{hits?.length === 0 ? <Text>{t("memoryEmpty")}</Text> : null}
+				{hits?.map((hit) => (
+					<Card key={hit.id} padded>
+						<Text>{hit.layer.toUpperCase()} · {hit.title} · {hit.id}</Text>
+						<Text>{hit.snippet}</Text>
+						{hit.sourceEntryIds?.length ? <Text>{t("memorySources")} · {hit.sourceEntryIds.join(", ")}</Text> : null}
+					</Card>
+				))}
+				{brief ? <CodeSnippet>{brief}</CodeSnippet> : null}
+			</Stack>
+
+			<Separator />
+
+			<Stack direction="column" gap="small">
+				<Stack direction="row" gap="auto" align="center" wrap="wrap">
+					<Stack direction="column" gap="xxSmall">
+						<Heading level={3} size={4}>
+							{t("usageMonitor")} (token-optimizer)
+						</Heading>
+						<Text>
+							{usageEngine?.available
+								? `Engine OK · ${String(usageEngine.repoDir ?? "")}`
+								: `Engine unavailable: ${String(usageEngine?.reason ?? "Refresh or check zimo doctor")}`}
+							{usageSummary?.backfilledCount ? ` · backfilled=${String(usageSummary.backfilledCount)}` : ""}
+						</Text>
+					</Stack>
+					{read ? (
+						<Button hierarchy="secondary" density="compact" pending={action.pending} onClick={backfillUsage}>
+							{t("backfillUsage")}
+						</Button>
+					) : null}
+				</Stack>
+				{usageTotals ? (
+					<Card padded>
+						<Stack direction="column" gap="xxSmall">
+							<Text>
+								Runs: {String(usageTotals.executions ?? 0)} (ok={String(usageTotals.succeeded ?? 0)}, fail={String(usageTotals.failed ?? 0)}, cancel={String(usageTotals.cancelled ?? 0)}) · Active: {String(usageTotals.activeMs ?? 0)}ms
+							</Text>
+							<Text>
+								Tokens: in={String(usageTotals.inputTokens ?? "-")} · out={String(usageTotals.outputTokens ?? "-")} · cacheRead={String(usageTotals.cacheReadTokens ?? "-")} · reasoning={String(usageTotals.reasoningTokens ?? "-")} · hit={typeof usageTotals.cacheHitRate === "number" ? `${(usageTotals.cacheHitRate * 100).toFixed(1)}%` : "-"}
+							</Text>
+							<Text>
+								Cost: total={typeof usageTotals.costUsd === "number" ? `$${usageTotals.costUsd.toFixed(4)}` : "-"} (measured={typeof usageTotals.measuredCostUsd === "number" ? `$${usageTotals.measuredCostUsd.toFixed(4)}` : "-"}, est={typeof usageTotals.estimatedCostUsd === "number" ? `$${usageTotals.estimatedCostUsd.toFixed(4)}` : "-"}) · Avg quality={typeof usageTotals.avgQualityScore === "number" ? usageTotals.avgQualityScore.toFixed(1) : "-"}
+							</Text>
+						</Stack>
+					</Card>
+				) : null}
+				<Stack direction="row" gap="small" wrap="wrap">
+					{usageByWorker.map((w) => {
+						const workerName = String(w.worker ?? "unknown") as "agy" | "codex" | "claude" | "grok";
+						const port = Number(w.dashboardPort ?? 0);
+						const models = Array.isArray(w.models) ? w.models.map(String) : [];
+						const dash = dashboardStatus[workerName];
+						const costText =
+							typeof w.costUsd === "number"
+								? `$${w.costUsd.toFixed(4)}${Number(w.withEstimatedCost ?? 0) > 0 && Number(w.withMeasuredCost ?? 0) === 0 ? " (est)" : Number(w.withEstimatedCost ?? 0) > 0 ? " (mix)" : ""}`
+								: "-";
+						return (
+							<Card key={workerName} padded>
+								<Stack direction="column" gap="xxSmall">
+									<Heading level={4} size={5}>
+										{workerName} ({String(w.runtime ?? "")})
+									</Heading>
+									<Text>
+										runs={String(w.executions ?? 0)} · hit={typeof w.cacheHitRate === "number" ? `${(w.cacheHitRate * 100).toFixed(1)}%` : "-"} · cost={costText}
+									</Text>
+									<Text>
+										in={String(w.inputTokens ?? "-")} · out={String(w.outputTokens ?? "-")} · cacheR={String(w.cacheReadTokens ?? "-")}
+									</Text>
+									<Text>
+										quality={typeof w.avgQualityScore === "number" ? w.avgQualityScore.toFixed(1) : "-"}
+										{typeof w.latestGrade === "string" ? ` (${w.latestGrade})` : ""}
+										{models.length > 0 ? ` · ${models.join(", ")}` : ""}
+									</Text>
+									{operate && port > 0 ? (
+										<Stack direction="row" gap="xSmall" wrap="wrap">
+											<Button
+												hierarchy="tertiary"
+												density="compact"
+												pending={action.pending}
+												onClick={() => launchDashboard(workerName, false)}
+											>
+												{t("openDashboard")} (:{port})
+											</Button>
+											{dash?.requiresConsent === true ? (
+												<Button
+													hierarchy="secondary"
+													density="compact"
+													pending={action.pending}
+													onClick={() => launchDashboard(workerName, true)}
+												>
+													{t("grantConsentAndOpen")}
+												</Button>
+											) : null}
+										</Stack>
+									) : null}
+									{dash ? (
+										<Text>
+											{dash.ok && typeof dash.url === "string" ? (
+												<a href={dash.url} target="_blank" rel="noreferrer">
+													{dash.url}
+												</a>
+											) : (
+												String(dash.message ?? "")
+											)}
+										</Text>
+									) : null}
+								</Stack>
+							</Card>
+						);
+					})}
 				</Stack>
 			</Stack>
 

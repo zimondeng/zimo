@@ -97,6 +97,15 @@
     - `packages/runner/src/rpc/host-client.ts`、`direct-orchestrator.ts`、`tools.ts`：导出 `DEFAULT_WAIT_GRACE_BUFFER_MS = 15_000`，`waitForDispatch` 等待窗口恒大于 Host 超时窗口；`HostClient.close` 强杀等待放宽至 `6_000ms`。
   - **待续小项**：语言无关 JSON Golden 向量文件（`packages/protocol/fixtures/`）尚未单独抽离；多采样 `ZIMO_LIVE_SAMPLES=3`、真实路由 `ZIMO_LIVE_ROUTER_EVAL=1` 与 `ZIMO_LIVE_SECURITY_EVAL=1` 仍按需启用。
 
+- [x] **P1-7 `token-optimizer` 只读 ACP 消耗监控全链路接入**
+  - 来源：`alexgreensh/token-optimizer`（外部克隆于 `~/.zimo/tools/token-optimizer`，遵守 `PolyForm Noncommercial 1.0.0`，不拷贝源码入库，不安装任何全局 CLI Hook）
+  - 落点：`docs/token-optimizer-integration.md`、`packages/protocol/src/{enums,usage,config,rpc-methods}.ts`、`packages/host/scripts/token-optimizer-bridge.py`、`packages/host/src/{telemetry/token-optimizer,adapters/process-utils,db/sqlite,control/host-service,bin/zimo-host}.ts`、`packages/runner/src/{rpc/host-client,cli/zimo}.ts`、`plugins/pi-roam-zimo/{contract,messages,own.server,server,web}.ts(x)`
+  - 要点：支持 4 个 ACP Worker（`agy`/`codex`/`claude`/`grok`）完成态自动补全 + `usage_summary` RPC（不入 `RUNNER_TOOL_METHODS`，维持 8 工具边界）+ `zimo usage [--backfill]` / `zimo usage dashboard` + `zimo doctor` 非阻塞就绪检测 + Pi Roam Zimo Hub 监控面板与一键拉起原生看板（`24847`/`24843`/`24842`/`24848`）；修复 Grok `costUsdTicks` / `cachedReadTokens` / `reasoningTokens` 提取与 `usage.json` 回退；严格区分实测与牌价估算成本，未定价模型保留 `null`。
+
+- [x] **P1-8 SQLite 分层记忆与只读召回**
+  - Host 自动记录 L2 原文，L1 笔记保留来源，L0 简报按内容变化刷新。Runner 默认保留 8 个工具，可显式启用 4 个只读召回工具。
+  - CLI、Pi Roam Hub 与离线回归见[记忆系统设计](memory-system-design.md)。
+
 ---
 
 ## P2（中长期演进：Phase 2/3 或 Rust Host 迁移阶段）

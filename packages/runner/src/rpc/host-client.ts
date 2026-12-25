@@ -25,6 +25,22 @@ import {
   type HostInfoResult,
   type ListWorkersParams,
   type ListWorkersResult,
+  type MemorySearchParams,
+  type MemorySearchResult,
+  type MemoryReadParams,
+  type MemoryReadResult,
+  type MemoryGetBriefParams,
+  type MemoryGetBriefResult,
+  type MemoryUpsertNoteParams,
+  type MemoryUpsertNoteResult,
+  type MemoryProfileParams,
+  type MemoryProfileResult,
+  type MemoryQuerySqlParams,
+  type MemoryQuerySqlResult,
+  type MemoryBackfillParams,
+  type MemoryBackfillResult,
+  type MemoryStatsParams,
+  type MemoryStatsResult,
   type MessageWorkerParams,
   type MessageWorkerResult,
   type QueryTaskParams,
@@ -37,6 +53,8 @@ import {
   type RpcParamsByMethod,
   type RpcResultByMethod,
   type TraceEvent,
+  type UsageSummaryParams,
+  type UsageSummaryResult,
 } from "@zimo/protocol";
 
 export type HostEventListener = (event: TraceEvent) => void;
@@ -110,6 +128,17 @@ export interface HostRpcClient {
   readResult(
     params: Omit<ReadResultParams, "schemaVersion">,
   ): Promise<ReadResultResult>;
+  memorySearch(params?: Omit<MemorySearchParams, "schemaVersion">): Promise<MemorySearchResult>;
+  memoryRead(params?: Omit<MemoryReadParams, "schemaVersion">): Promise<MemoryReadResult>;
+  memoryGetBrief(params?: Omit<MemoryGetBriefParams, "schemaVersion">): Promise<MemoryGetBriefResult>;
+  memoryUpsertNote(params: Omit<MemoryUpsertNoteParams, "schemaVersion">): Promise<MemoryUpsertNoteResult>;
+  memoryProfile(params: Omit<MemoryProfileParams, "schemaVersion">): Promise<MemoryProfileResult>;
+  memoryQuerySql(params: Omit<MemoryQuerySqlParams, "schemaVersion">): Promise<MemoryQuerySqlResult>;
+  memoryBackfill(params?: Omit<MemoryBackfillParams, "schemaVersion">): Promise<MemoryBackfillResult>;
+  memoryStats(params?: Omit<MemoryStatsParams, "schemaVersion">): Promise<MemoryStatsResult>;
+  usageSummary(
+    params?: Omit<UsageSummaryParams, "schemaVersion">,
+  ): Promise<UsageSummaryResult>;
   waitForDispatch(
     dispatchId: string,
     options?: WaitForDispatchOptions,
@@ -415,6 +444,44 @@ export class HostClient implements HostRpcClient {
     params: Omit<ReadResultParams, "schemaVersion">,
   ): Promise<ReadResultResult> {
     return this.call("read_result", params);
+  }
+
+  memorySearch(params?: Omit<MemorySearchParams, "schemaVersion">): Promise<MemorySearchResult> {
+    return this.call("memory_search", params ?? { query: "" });
+  }
+
+  memoryRead(params?: Omit<MemoryReadParams, "schemaVersion">): Promise<MemoryReadResult> {
+    return this.call("memory_read", params ?? {});
+  }
+
+  memoryGetBrief(params?: Omit<MemoryGetBriefParams, "schemaVersion">): Promise<MemoryGetBriefResult> {
+    return this.call("memory_get_brief", params ?? {});
+  }
+
+  memoryUpsertNote(params: Omit<MemoryUpsertNoteParams, "schemaVersion">): Promise<MemoryUpsertNoteResult> {
+    return this.call("memory_upsert_note", params);
+  }
+
+  memoryProfile(params: Omit<MemoryProfileParams, "schemaVersion">): Promise<MemoryProfileResult> {
+    return this.call("memory_profile", params);
+  }
+
+  memoryQuerySql(params: Omit<MemoryQuerySqlParams, "schemaVersion">): Promise<MemoryQuerySqlResult> {
+    return this.call("memory_query_sql", params);
+  }
+
+  memoryBackfill(params?: Omit<MemoryBackfillParams, "schemaVersion">): Promise<MemoryBackfillResult> {
+    return this.call("memory_backfill", params ?? {});
+  }
+
+  memoryStats(params?: Omit<MemoryStatsParams, "schemaVersion">): Promise<MemoryStatsResult> {
+    return this.call("memory_stats", params ?? {});
+  }
+
+  async usageSummary(
+    params: Omit<UsageSummaryParams, "schemaVersion"> = {},
+  ): Promise<UsageSummaryResult> {
+    return this.call("usage_summary", params);
   }
 
   /**

@@ -234,6 +234,20 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     );
     expect(created.status).toBe("READY");
 
+    const schemaVersion = SCHEMA_VERSION;
+    expect(await runnerHost.call("memory_stats", { schemaVersion })).toMatchObject({
+      l2Total: 1,
+    });
+    expect(await runnerHost.call("memory_search", {
+      schemaVersion, query: "greeting",
+    })).toMatchObject({ hits: [{ taskId: created.taskId }] });
+    expect(await runnerHost.call("memory_query_sql", {
+      schemaVersion, sql: "SELECT kind FROM memory_entries",
+    })).toMatchObject({ rows: [{ kind: "task.created" }] });
+    expect(await runnerHost.callRaw("memory_query_sql", {
+      schemaVersion, sql: "DELETE FROM memory_entries",
+    })).toMatchObject({ error: { data: { errorCode: "INVALID_PARAMS" } } });
+
     // Freeze plan via request_approval
     const approvalReq = RPC_METHOD_SCHEMAS.request_approval.result.parse(
       await runnerHost.call("request_approval", {

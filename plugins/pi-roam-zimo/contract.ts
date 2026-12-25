@@ -41,6 +41,11 @@ export const ZimoMakeInputSchema = obj({
 	mockWorkers: opt(bool()),
 });
 
+const memoryContext = { workspace: opt(str()), runId: opt(str()), taskId: opt(str()) };
+const memoryFilters = { ...memoryContext, worker: opt(WorkerNameSchema), limit: opt(int({ min: 1, max: 100 })) };
+const memoryScope = union([lit("global"), lit("workspace"), lit("run"), lit("task")]);
+const memoryStatus = union([lit("active"), lit("superseded"), lit("archived")]);
+
 export const ZimoHubKind = zimoPlugin.thing("hub", {
 	version: 1,
 	make: { atLeast: editor },
@@ -91,8 +96,39 @@ export const ZimoHubKind = zimoPlugin.thing("hub", {
 			unknown(),
 		),
 		readEvalReports: method(obj({}), unknown()),
+		getMemoryStats: method(obj({}), unknown()),
+		searchMemory: method(obj({
+			...memoryFilters, query: str(), layer: opt(union([lit("all"), lit("l1"), lit("l2")])),
+			kinds: opt(arr(str())), categories: opt(arr(str())), status: opt(memoryStatus), since: opt(str()),
+		}), unknown()),
+		readMemory: method(obj({
+			...memoryFilters, entryId: opt(str()), entryIds: opt(arr(str())), dispatchId: opt(str()),
+			sessionId: opt(str()), kind: opt(str()), fromSeq: opt(int()), toSeq: opt(int()),
+			order: opt(union([lit("asc"), lit("desc")])), maxChars: opt(int()),
+		}), unknown()),
+		getMemoryBrief: method(obj({
+			...memoryContext, scopeType: opt(memoryScope), scopeId: opt(str()), maxChars: opt(int()),
+			forceRefresh: opt(bool()), includeGlobalRules: opt(bool()),
+		}), unknown()),
+		getUsageSummary: method(
+			obj({
+				worker: opt(WorkerNameSchema),
+				runId: opt(str({ min: 1 })),
+				sinceDays: opt(int({ min: 1, max: 365 })),
+				limit: opt(int({ min: 1, max: 500 })),
+				backfill: opt(bool()),
+			}),
+			unknown(),
+		),
 
-		// Operate tick (participant+, exposed to agents via worker.ts)
+		// Operate tick (participant+, memory methods are Hub-only)
+		backfillMemory: method(obj({ dryRun: opt(bool()), limit: opt(int({ min: 1, max: 50000 })) }), unknown()),
+		upsertMemoryNote: method(obj({
+			noteId: opt(str()), slug: str(), scopeType: memoryScope, scopeId: opt(str()), category: str(),
+			title: str(), body: str(), tags: opt(arr(str())), sourceEntryIds: opt(arr(str())),
+			manualSource: opt(obj({ title: str(), content: str(), ...memoryContext })),
+			runId: opt(str()), taskId: opt(str()), status: opt(memoryStatus), supersededBy: opt(str()),
+		}), unknown()),
 		createTask: method(
 			obj({
 				goal: str({ min: 1 }),
@@ -154,6 +190,13 @@ export const ZimoHubKind = zimoPlugin.thing("hub", {
 			}),
 			unknown(),
 		),
+		launchTokenOptimizerDashboard: method(
+			obj({
+				worker: WorkerNameSchema,
+				grantAntigravityConsent: opt(bool()),
+			}),
+			unknown(),
+		),
 
 		// Approve tick (editor+, human UI only — NEVER registered in worker.ts)
 		decideApproval: method(
@@ -189,6 +232,11 @@ export const ZimoHubKind = zimoPlugin.thing("hub", {
 				"readPlan",
 				"readTrace",
 				"readEvalReports",
+				"getUsageSummary",
+				"getMemoryStats",
+				"searchMemory",
+				"readMemory",
+				"getMemoryBrief",
 			],
 			atLeast: viewer,
 		},
@@ -201,6 +249,9 @@ export const ZimoHubKind = zimoPlugin.thing("hub", {
 				"dispatchTask",
 				"messageWorker",
 				"cancelTask",
+				"launchTokenOptimizerDashboard",
+				"backfillMemory",
+				"upsertMemoryNote",
 			],
 			atLeast: participant,
 		},

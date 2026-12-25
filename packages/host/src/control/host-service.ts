@@ -21,6 +21,7 @@ import {
   type DispatchTaskParams,
   type DispatchTaskResult,
   type ExecutionMode,
+  type EnrichedExecutionUsageItem,
   type Handoff,
   type HostImpl,
   type HostInfoParams,
@@ -29,6 +30,7 @@ import {
   type ListWorkersResult,
   type MessageWorkerParams,
   type MessageWorkerResult,
+  type QualityGrade,
   type QueryTaskParams,
   type QueryTaskResult,
   type ReadResultParams,
@@ -41,6 +43,9 @@ import {
   type TaskRecord,
   type TaskStatus,
   type Usage,
+  type UsageAggregateMetrics,
+  type UsageSummaryParams,
+  type UsageSummaryResult,
   type WorkerAdapter,
   type WorkerDispatchRequest,
   type WorkerExecutionResult,
@@ -48,14 +53,23 @@ import {
   type WorkerProbeResult,
   type WorkerRole,
   type WorkerRunHandle,
+  type WorkerUsageBreakdown,
 } from "@zimo/protocol";
+import { MemoryStore, ReadOnlySqlSandbox, type MemoryEntryInput } from "../memory/index.js";
 import type { z } from "zod";
 import { isProcessAlive } from "../adapters/process-utils.js";
 import {
   HostDatabase,
   toExecutionSummary,
   type ExecutionRecord,
+  type ExecutionTelemetryRow,
 } from "../db/sqlite.js";
+import {
+  TokenOptimizerTelemetry,
+  WORKER_TOKEN_OPTIMIZER_META,
+  mergeEnrichedUsage,
+  type TokenOptimizerOptions,
+} from "../telemetry/token-optimizer.js";
 import {
   TraceWriter,
   type TraceEventListener,
@@ -74,6 +88,7 @@ export interface HostServiceOptions {
   hostImpl?: HostImpl;
   defaultTimeoutMs?: number;
   defaultCancelGracePeriodMs?: number;
+  tokenOptimizer?: TokenOptimizerTelemetry | TokenOptimizerOptions | false;
 }
 
 interface ActiveExecution {
@@ -190,6 +205,8 @@ export class HostService {
   readonly zimoHome: string;
   readonly hostImpl: HostImpl;
   readonly db: HostDatabase;
+  readonly memoryStore: MemoryStore;
+  readonly sqlSandbox: ReadOnlySqlSandbox;
   readonly workspaceGuard: WorkspaceGuard;
   readonly traceWriter: TraceWriter;
 
@@ -197,6 +214,8 @@ export class HostService {
   private readonly probeCache = new Map<WorkerName, WorkerProbeResult>();
   private readonly probeInFlight = new Map<WorkerName, Promise<WorkerProbeResult>>();
   private readonly activeExecutions = new Map<string, ActiveExecution>();
+  private readonly finalizingExecutions = new Set<Promise<void>>();
+  private readonly tokenOptimizer: TokenOptimizerTelemetry | null;
   private readonly defaultTimeoutMs: number;
   private readonly defaultCancelGracePeriodMs: number;
   private closing = false;
@@ -215,9 +234,36 @@ export class HostService {
     fs.mkdirSync(path.join(this.zimoHome, "logs"), { recursive: true });
 
     this.db = new HostDatabase(path.join(this.zimoHome, "state.sqlite"));
+    this.memoryStore = new MemoryStore(this.db, this.zimoHome);
+    this.sqlSandbox = new ReadOnlySqlSandbox({
+      dbPath: this.db.getDbPath(),
+      fallbackReadOnlyDb: this.db.getDbPath() === ":memory:" ? this.db.raw : undefined,
+    });
     this.workspaceGuard = new WorkspaceGuard(options.allowedWorkspaces);
     this.traceWriter = new TraceWriter(this.zimoHome, this.db);
     this.adapters = normalizeAdapters(options.adapters);
+
+    const allMock =
+      this.adapters.size > 0 &&
+      [...this.adapters.values()].every((a) => a.transport === "mock");
+    if (
+      options.tokenOptimizer === false ||
+      (options.tokenOptimizer === undefined && allMock)
+    ) {
+      this.tokenOptimizer = null;
+    } else if (
+      options.tokenOptimizer &&
+      typeof options.tokenOptimizer === "object" &&
+      "inspectSessions" in options.tokenOptimizer &&
+      typeof options.tokenOptimizer.inspectSessions === "function"
+    ) {
+      this.tokenOptimizer = options.tokenOptimizer;
+    } else {
+      this.tokenOptimizer = new TokenOptimizerTelemetry(
+        this.zimoHome,
+        options.tokenOptimizer as TokenOptimizerOptions | undefined,
+      );
+    }
 
     this.reconcileInFlightExecutions();
   }
@@ -281,6 +327,14 @@ export class HostService {
     }
   }
 
+  private recordMemoryEntrySafe(input: MemoryEntryInput): void {
+    try {
+      this.memoryStore.appendEntry(input);
+    } catch {
+      console.warn(`Memory capture failed for ${input.kind}`);
+    }
+  }
+
   async invoke<M extends RpcMethodName>(
     method: M,
     rawParams: RpcParamsByMethod[M] | unknown,
@@ -326,6 +380,41 @@ export class HostService {
         return (await this.readResult(
           rawParams as ReadResultParams,
         )) as RpcResultByMethod[M];
+      case "usage_summary":
+        return (await this.usageSummary(
+          rawParams as UsageSummaryParams,
+        )) as RpcResultByMethod[M];
+      case "memory_search":
+        return this.memoryStore.search(
+          parseParams(RPC_METHOD_SCHEMAS.memory_search.params, rawParams, method),
+        ) as RpcResultByMethod[M];
+      case "memory_read":
+        return this.memoryStore.read(
+          parseParams(RPC_METHOD_SCHEMAS.memory_read.params, rawParams, method),
+        ) as RpcResultByMethod[M];
+      case "memory_get_brief":
+        return this.memoryStore.getBrief(
+          parseParams(RPC_METHOD_SCHEMAS.memory_get_brief.params, rawParams, method),
+        ) as RpcResultByMethod[M];
+      case "memory_upsert_note":
+        return this.memoryStore.upsertNote(
+          parseParams(RPC_METHOD_SCHEMAS.memory_upsert_note.params, rawParams, method),
+        ) as RpcResultByMethod[M];
+      case "memory_profile":
+        return this.memoryStore.profile(
+          parseParams(RPC_METHOD_SCHEMAS.memory_profile.params, rawParams, method),
+        ) as RpcResultByMethod[M];
+      case "memory_query_sql":
+        return this.sqlSandbox.query(
+          parseParams(RPC_METHOD_SCHEMAS.memory_query_sql.params, rawParams, method),
+        ) as RpcResultByMethod[M];
+      case "memory_backfill":
+        return this.memoryStore.backfillFromLegacyTables(
+          parseParams(RPC_METHOD_SCHEMAS.memory_backfill.params, rawParams, method),
+        ) as RpcResultByMethod[M];
+      case "memory_stats":
+        parseParams(RPC_METHOD_SCHEMAS.memory_stats.params, rawParams, method);
+        return this.memoryStore.stats() as RpcResultByMethod[M];
       default: {
         const exhaustive: never = method;
         throw new ZimoRpcError(
@@ -418,6 +507,13 @@ export class HostService {
         createdAt: now,
         updatedAt: now,
       });
+    });
+
+    this.recordMemoryEntrySafe({
+      kind: "task.created", idempotencyKey: `l2:task.created:${taskId}`,
+      sourceRef: taskId, runId, taskId, workspace: canonicalWorkspace,
+      title: params.goal.slice(0, 256), content: params.goal, createdAt: now,
+      metadata: { constraints: params.constraints, acceptance: params.acceptance },
     });
 
     if (createdRun) {
@@ -561,6 +657,13 @@ export class HostService {
         now,
         task.version,
       );
+    });
+
+    this.recordMemoryEntrySafe({
+      kind: "plan.frozen", idempotencyKey: `l2:plan.frozen:${approvalId}`,
+      sourceRef: approvalId, runId: task.runId, taskId: task.taskId, workspace: task.workspace,
+      title: params.summary ?? `Plan v${nextPlanVersion}`, content: params.planContent,
+      artifactLocator: planPath, createdAt: now, metadata: { artifactId, sha256 },
     });
 
     this.traceWriter.emit({
@@ -717,6 +820,13 @@ export class HostService {
         task.version,
       );
       return { updatedApproval: apr, updatedTask: tsk };
+    });
+
+    this.recordMemoryEntrySafe({
+      kind: "approval.decided", idempotencyKey: `l2:approval.decided:${approval.approvalId}`,
+      sourceRef: approval.approvalId, runId: task.runId, taskId: task.taskId, workspace: task.workspace,
+      title: params.decision, content: params.comment ?? params.decision,
+      createdAt: now, metadata: { decidedBy: params.decidedBy },
     });
 
     this.traceWriter.emit({
@@ -1272,7 +1382,10 @@ export class HostService {
    */
   async waitForAllActive(): Promise<void> {
     const active = [...this.activeExecutions.values()];
-    await Promise.all(active.map((item) => item.finalizePromise));
+    await Promise.all([
+      ...active.map((item) => item.finalizePromise),
+      ...this.finalizingExecutions,
+    ]);
   }
 
   async close(): Promise<void> {
@@ -1297,7 +1410,10 @@ export class HostService {
 
     const closeWaitMs = Math.max(this.defaultCancelGracePeriodMs + 1_000, 3_000);
     await Promise.race([
-      Promise.all(active.map((item) => item.finalizePromise)),
+      Promise.all([
+        ...active.map((item) => item.finalizePromise),
+        ...this.finalizingExecutions,
+      ]),
       new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, closeWaitMs);
         timer.unref?.();
@@ -1306,6 +1422,245 @@ export class HostService {
 
     this.closed = true;
     this.db.close();
+  }
+
+  async usageSummary(rawParams: unknown): Promise<UsageSummaryResult> {
+    const params = parseParams(
+      RPC_METHOD_SCHEMAS.usage_summary.params,
+      rawParams,
+      "usage_summary",
+    );
+
+    const sinceIso =
+      params.sinceDays !== undefined
+        ? new Date(Date.now() - params.sinceDays * 86_400_000).toISOString()
+        : undefined;
+
+    const rows = this.db.listExecutionsForUsage({
+      ...(params.worker ? { worker: params.worker } : {}),
+      ...(params.runId ? { runId: params.runId } : {}),
+      ...(params.taskId ? { taskId: params.taskId } : {}),
+      ...(sinceIso ? { sinceIso } : {}),
+      limit: params.limit ?? 200,
+    });
+
+    let backfilledCount = 0;
+    if (params.backfill === true && this.tokenOptimizer?.isEnabled()) {
+      const candidates = rows.filter(
+        (row) =>
+          row.transport === "acp" &&
+          Boolean(row.nativeSessionId) &&
+          row.status !== "STARTING" &&
+          row.status !== "RUNNING" &&
+          (!row.usage ||
+            row.usage.enrichedBy !== "token_optimizer" ||
+            row.usage.cacheReadTokens == null ||
+            row.usage.costUsd == null),
+      );
+      if (candidates.length > 0) {
+        const enrichedMap = await this.tokenOptimizer.inspectSessions(
+          candidates.map((row) => ({
+            dispatchId: row.dispatchId,
+            worker: row.worker,
+            nativeSessionId: row.nativeSessionId!,
+            model: row.model,
+          })),
+        );
+        if (!this.closed) {
+          for (const row of candidates) {
+            const metrics = enrichedMap.get(row.dispatchId);
+            if (!metrics || !metrics.ok) {
+              continue;
+            }
+            const merged = mergeEnrichedUsage(row.usage, metrics, row.model);
+            this.db.updateExecutionUsage(row.dispatchId, merged);
+            row.usage = merged;
+            if (!row.model && merged.model) {
+              row.model = merged.model;
+            }
+            backfilledCount += 1;
+          }
+        }
+      }
+    }
+
+    const aggregate = (items: readonly ExecutionTelemetryRow[]): UsageAggregateMetrics => {
+      let succeeded = 0;
+      let failed = 0;
+      let cancelled = 0;
+      let withTokens = 0;
+      let withCache = 0;
+      let withCost = 0;
+      let withMeasuredCost = 0;
+      let withEstimatedCost = 0;
+      let withQuality = 0;
+      let inputSum = 0;
+      let outputSum = 0;
+      let cacheReadSum = 0;
+      let cacheCreateSum = 0;
+      let reasoningSum = 0;
+      let hasCacheRead = false;
+      let hasCacheCreate = false;
+      let hasReasoning = false;
+      let cacheHitNum = 0;
+      let cacheHitDen = 0;
+      let costSum = 0;
+      let measuredCostSum = 0;
+      let estimatedCostSum = 0;
+      let qualitySum = 0;
+      let activeMs = 0;
+
+      for (const row of items) {
+        if (row.status === "SUCCEEDED") succeeded += 1;
+        else if (row.status === "FAILED") failed += 1;
+        else if (row.status === "CANCELLED") cancelled += 1;
+        if (typeof row.durationMs === "number" && row.durationMs > 0) {
+          activeMs += Math.trunc(row.durationMs);
+        }
+        const u = row.usage;
+        if (!u) continue;
+        if (u.inputTokens !== null || u.outputTokens !== null) {
+          withTokens += 1;
+          inputSum += u.inputTokens ?? 0;
+          outputSum += u.outputTokens ?? 0;
+        }
+        if (
+          u.cacheReadTokens != null ||
+          u.cacheCreationTokens != null ||
+          u.cacheTokens !== null
+        ) {
+          withCache += 1;
+        }
+        if (u.cacheReadTokens != null) {
+          hasCacheRead = true;
+          cacheReadSum += u.cacheReadTokens;
+          if (u.inputTokens !== null) {
+            const isFullInput =
+              row.worker === "grok" ||
+              u.costSource === "grok_cost_usd_ticks" ||
+              u.source === "token_optimizer";
+            const denom = isFullInput
+              ? Math.max(u.inputTokens, u.cacheReadTokens)
+              : u.inputTokens + u.cacheReadTokens;
+            if (denom > 0) {
+              cacheHitNum += u.cacheReadTokens;
+              cacheHitDen += denom;
+            }
+          }
+        }
+        if (u.cacheCreationTokens != null) {
+          hasCacheCreate = true;
+          cacheCreateSum += u.cacheCreationTokens;
+        }
+        if (u.reasoningTokens != null) {
+          hasReasoning = true;
+          reasoningSum += u.reasoningTokens;
+        }
+        if (u.costUsd !== null) {
+          withCost += 1;
+          costSum += u.costUsd;
+          if (u.costEstimated === true) {
+            withEstimatedCost += 1;
+            estimatedCostSum += u.costUsd;
+          } else {
+            withMeasuredCost += 1;
+            measuredCostSum += u.costUsd;
+          }
+        }
+        if (typeof u.qualityScore === "number" && Number.isFinite(u.qualityScore)) {
+          withQuality += 1;
+          qualitySum += u.qualityScore;
+        }
+      }
+
+      return {
+        executions: items.length,
+        succeeded,
+        failed,
+        cancelled,
+        withTokens,
+        withCache,
+        withCost,
+        withMeasuredCost,
+        withEstimatedCost,
+        withQuality,
+        inputTokens: withTokens > 0 ? inputSum : null,
+        outputTokens: withTokens > 0 ? outputSum : null,
+        cacheReadTokens: hasCacheRead ? cacheReadSum : null,
+        cacheCreationTokens: hasCacheCreate ? cacheCreateSum : null,
+        reasoningTokens: hasReasoning ? reasoningSum : null,
+        cacheHitRate:
+          cacheHitDen > 0 ? Math.min(1, cacheHitNum / cacheHitDen) : null,
+        costUsd: withCost > 0 ? Number(costSum.toFixed(8)) : null,
+        measuredCostUsd:
+          withMeasuredCost > 0 ? Number(measuredCostSum.toFixed(8)) : null,
+        estimatedCostUsd:
+          withEstimatedCost > 0 ? Number(estimatedCostSum.toFixed(8)) : null,
+        avgQualityScore:
+          withQuality > 0
+            ? Number((qualitySum / withQuality).toFixed(2))
+            : null,
+        activeMs,
+      };
+    };
+
+    const byWorker: WorkerUsageBreakdown[] = WORKER_ORDER.map((worker) => {
+      const workerRows = rows.filter((r) => r.worker === worker);
+      const models = Array.from(
+        new Set(
+          workerRows
+            .map((r) => r.model ?? r.usage?.model ?? null)
+            .filter((m): m is string => Boolean(m && m.trim().length > 0)),
+        ),
+      );
+      const latestGrade: QualityGrade | null =
+        workerRows.find((r) => r.usage?.qualityGrade != null)?.usage
+          ?.qualityGrade ?? null;
+      const meta = WORKER_TOKEN_OPTIMIZER_META[worker];
+      return {
+        ...aggregate(workerRows),
+        worker,
+        runtime: meta.runtime,
+        dashboardPort: meta.dashboardPort,
+        models,
+        latestGrade,
+      };
+    });
+
+    const recentExecutions: EnrichedExecutionUsageItem[] = rows
+      .slice(0, Math.min(50, rows.length))
+      .map((r) => ({
+        dispatchId: r.dispatchId,
+        taskId: r.taskId,
+        runId: r.runId,
+        worker: r.worker,
+        transport: r.transport,
+        role: r.role,
+        status: r.status,
+        nativeSessionId: r.nativeSessionId,
+        model: r.model,
+        durationMs: r.durationMs,
+        startedAt: r.startedAt,
+        endedAt: r.endedAt,
+        usage: r.usage,
+      }));
+
+    return {
+      generatedAt: new Date().toISOString(),
+      engine: this.tokenOptimizer
+        ? this.tokenOptimizer.getEngineStatus()
+        : {
+            available: false,
+            enabled: false,
+            repoDir: null,
+            pythonPath: null,
+            reason: "disabled",
+          },
+      totals: aggregate(rows),
+      byWorker,
+      recentExecutions,
+      backfilledCount,
+    };
   }
 
   // ---- Internal Helpers ----
@@ -1558,6 +1913,20 @@ export class HostService {
       );
     });
 
+    const kind = input.createSession ? "dispatch.prompt" : "worker.message";
+    this.recordMemoryEntrySafe({
+      kind, idempotencyKey: `l2:${kind}:${dispatchId}`, sourceRef: dispatchId,
+      runId: input.task.runId, taskId: input.task.taskId, workspace: input.workspace,
+      dispatchId, sessionId: input.sessionId, worker: input.adapter.name, role: input.role,
+      title: `${input.adapter.name} ${kind}`, content: input.prompt, createdAt: startedAt,
+    });
+    let context = "";
+    try {
+      context = this.memoryStore.promptContext(input.task.workspace);
+    } catch {
+      // Optional memory must never prevent dispatch.
+    }
+
     let startedEmitted = false;
     let currentStatus: "STARTING" | "RUNNING" = "STARTING";
     let progressBuffer = "";
@@ -1691,7 +2060,7 @@ export class HostService {
       role: input.role,
       mode: input.mode,
       workspace: input.workspace,
-      prompt: input.prompt,
+      prompt: context + input.prompt,
       ...(input.nativeSessionId !== undefined
         ? { nativeSessionId: input.nativeSessionId }
         : {}),
@@ -1884,6 +2253,56 @@ export class HostService {
 
     active.flushProgress();
 
+    const taskPromise = this.completeFinalizeExecution(active, result)
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        process.stderr.write(
+          `[zimo-host] finalizeExecution error (${active.dispatchId}): ${msg}\n`,
+        );
+      })
+      .finally(() => {
+        this.finalizingExecutions.delete(taskPromise);
+        active.resolveFinalize();
+      });
+    this.finalizingExecutions.add(taskPromise);
+  }
+
+  private async completeFinalizeExecution(
+    active: ActiveExecution,
+    result: WorkerExecutionResult,
+  ): Promise<void> {
+    let effectiveUsage: Usage = result.usage;
+    let effectiveModel: string | null = result.model ?? null;
+    const effectiveTransport = result.transport ?? active.adapter.transport;
+
+    if (
+      !this.closing &&
+      !this.closed &&
+      effectiveTransport === "acp" &&
+      result.nativeSessionId &&
+      this.tokenOptimizer?.isEnabled() &&
+      this.tokenOptimizer.enrichOnFinish
+    ) {
+      const enriched = await this.tokenOptimizer.enrichExecution({
+        dispatchId: active.dispatchId,
+        worker: active.worker,
+        nativeSessionId: result.nativeSessionId,
+        baseUsage: result.usage,
+        model: effectiveModel,
+        timeoutMs: 4_000,
+      });
+      if (enriched) {
+        effectiveUsage = enriched;
+        if (!effectiveModel && enriched.model) {
+          effectiveModel = enriched.model;
+        }
+      }
+    }
+
+    if (this.closed) {
+      return;
+    }
+
     const endedAt = new Date().toISOString();
     const timedOut = result.timedOut || active.timedOutByHost;
     const cancelled =
@@ -2012,12 +2431,23 @@ export class HostService {
                 ? "cancelled"
                 : "failed"),
         outputArtifactId: outputArtifact.artifactId,
-        usage: result.usage,
+        usage: effectiveUsage,
         errorMessage: finalErrorMessage,
         endedAt,
       });
 
       this.db.updateTaskStatus(active.taskId, nextTaskStatus, endedAt);
+    });
+
+    this.recordMemoryEntrySafe({
+      kind: "execution.result", idempotencyKey: `l2:execution.result:${active.dispatchId}`,
+      sourceRef: active.dispatchId, runId: active.runId, taskId: active.taskId,
+      workspace: active.workspace, dispatchId: active.dispatchId, sessionId: active.sessionId,
+      worker: active.worker, role: active.role, title: `${active.worker} ${finalStatus}`,
+      content: result.outputText || finalErrorMessage || result.stderr || "",
+      artifactLocator: outputArtifact.locator, createdAt: endedAt,
+      metadata: { status: finalStatus, exitCode: result.exitCode, model: effectiveModel,
+        usage: effectiveUsage, stderr: result.stderr?.slice(0, 8192) },
     });
 
     for (const art of registeredArtifacts) {
@@ -2124,9 +2554,9 @@ export class HostService {
       status: finalStatus,
       durationMs: result.durationMs,
       artifactRef: outputArtifact.artifactId,
-      model: result.model ?? null,
+      model: effectiveModel,
       agentVersion: result.agentVersion ?? null,
-      usage: result.usage,
+      usage: effectiveUsage,
       payload: {
         worker: active.worker,
         transport: result.transport ?? active.adapter.transport,
@@ -2141,8 +2571,6 @@ export class HostService {
         verification,
       },
     });
-
-    active.resolveFinalize();
   }
 }
 

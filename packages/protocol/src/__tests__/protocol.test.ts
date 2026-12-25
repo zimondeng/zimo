@@ -10,6 +10,9 @@ import {
   HostInfoParamsSchema,
   HostInfoResultSchema,
   ListWorkersParamsSchema,
+  MemoryUpsertNoteParamsSchema,
+  MemoryQuerySqlParamsSchema,
+  MemoryReadParamsSchema,
   MessageWorkerParamsSchema,
   QueryTaskParamsSchema,
   RPC_ERROR_NUMERIC_CODES,
@@ -20,9 +23,12 @@ import {
   RpcErrorCodeSchema,
   RpcMethodNameSchema,
   SCHEMA_VERSION,
+  TokenOptimizerConfigSchema,
   TraceEventSchema,
   TraceEventTypeSchema,
   UsageSchema,
+  UsageSummaryParamsSchema,
+  UsageSummaryResultSchema,
   WorkerProbeResultSchema,
   ZimoConfigSchema,
   ZimoRpcError,
@@ -37,14 +43,34 @@ import {
 } from "../index.js";
 
 describe("@zimo/protocol schemas and framing", () => {
-  it("exports schema version 1 and all 10 RPC methods with proper privilege separation", () => {
+  it("exports schema version 1 and all 19 RPC methods with proper privilege separation", () => {
     expect(SCHEMA_VERSION).toBe(1);
-    expect(RpcMethodNameSchema.options).toHaveLength(10);
-    expect(Object.keys(RPC_METHOD_SCHEMAS)).toHaveLength(10);
+    expect(RpcMethodNameSchema.options).toHaveLength(19);
+    expect(Object.keys(RPC_METHOD_SCHEMAS)).toHaveLength(19);
 
-    // decide_approval must NEVER be in RUNNER_TOOL_METHODS
+    // decide_approval and usage_summary must NEVER be in RUNNER_TOOL_METHODS
+    expect(RUNNER_TOOL_METHODS).toHaveLength(8);
     expect(RUNNER_TOOL_METHODS).not.toContain("decide_approval");
+    expect(RUNNER_TOOL_METHODS).not.toContain("usage_summary");
+    expect(RUNNER_TOOL_METHODS.some((m) => m.startsWith("memory_"))).toBe(false);
     expect(CLI_ONLY_RPC_METHODS).toEqual(["decide_approval"]);
+  });
+
+  it("requires note provenance and bounds memory queries and reads", () => {
+    const schemaVersion = SCHEMA_VERSION;
+    const note = { schemaVersion, slug: "test", scopeType: "global",
+      title: "T", body: "B", category: "rule" };
+    expect(MemoryUpsertNoteParamsSchema.safeParse(note).success).toBe(false);
+    expect(MemoryUpsertNoteParamsSchema.parse({ ...note, sourceEntryIds: ["e"] }).status).toBe("active");
+    const sql = { schemaVersion, sql: "SELECT ?" };
+    expect(MemoryQuerySqlParamsSchema.parse(sql).maxRows).toBe(100);
+    for (const params of [[Infinity], [true], Array(33).fill(null)]) {
+      expect(MemoryQuerySqlParamsSchema.safeParse({ ...sql, params }).success).toBe(false);
+    }
+    expect(MemoryReadParamsSchema.parse({ schemaVersion })).toMatchObject({ limit: 20, maxChars: 32768 });
+    for (const invalid of [{ fromSeq: 0 }, { limit: 101 }, { maxChars: 131073 }]) {
+      expect(MemoryReadParamsSchema.safeParse({ schemaVersion, ...invalid }).success).toBe(false);
+    }
   });
 
   it("validates all 11 deterministic RPC error codes and error objects", () => {
@@ -110,6 +136,131 @@ describe("@zimo/protocol schemas and framing", () => {
         inputTokens: -1,
       }),
     ).toThrow();
+
+    const enriched = UsageSchema.parse({
+      inputTokens: 120825,
+      outputTokens: 25760,
+      cacheTokens: 610682,
+      costUsd: 0.42,
+      source: "token_optimizer",
+      reason: null,
+      cacheReadTokens: 610682,
+      cacheCreationTokens: 0,
+      reasoningTokens: 10659,
+      costSource: "antigravity_list_price_estimate",
+      costEstimated: true,
+      model: "gemini-4-neon",
+      contextFillPct: 18.5,
+      contextWindowTokens: 512000,
+      qualityScore: 92,
+      qualityGrade: "S",
+      enrichedBy: "token_optimizer",
+    });
+    expect(enriched.qualityGrade).toBe("S");
+    expect(enriched.costEstimated).toBe(true);
+
+    expect(() =>
+      UsageSchema.parse({
+        ...enriched,
+        qualityGrade: "Z",
+      }),
+    ).toThrow();
+
+    const toCfg = TokenOptimizerConfigSchema.parse({});
+    expect(toCfg.enabled).toBe(true);
+    expect(toCfg.enrichOnFinish).toBe(true);
+    expect(toCfg.timeoutMs).toBe(12_000);
+
+    const summaryParams = UsageSummaryParamsSchema.parse({
+      schemaVersion: 1,
+      worker: "grok",
+      sinceDays: 30,
+      backfill: true,
+    });
+    expect(summaryParams.worker).toBe("grok");
+
+    const summaryResult = UsageSummaryResultSchema.parse({
+      generatedAt: "2026-12-25T00:00:00.000Z",
+      engine: {
+        available: true,
+        enabled: true,
+        repoDir: "C:/Users/Administrator/.zimo/tools/token-optimizer",
+        pythonPath: "python",
+        reason: null,
+      },
+      totals: {
+        executions: 1,
+        succeeded: 1,
+        failed: 0,
+        cancelled: 0,
+        withTokens: 1,
+        withCache: 1,
+        withCost: 1,
+        withMeasuredCost: 1,
+        withEstimatedCost: 0,
+        withQuality: 0,
+        inputTokens: 25519,
+        outputTokens: 10621,
+        cacheReadTokens: 1152,
+        cacheCreationTokens: 0,
+        reasoningTokens: 5359,
+        cacheHitRate: 1152 / 25519,
+        costUsd: 0.03843224,
+        measuredCostUsd: 0.03843224,
+        estimatedCostUsd: null,
+        avgQualityScore: null,
+        activeMs: 121685,
+      },
+      byWorker: [
+        {
+          executions: 1,
+          succeeded: 1,
+          failed: 0,
+          cancelled: 0,
+          withTokens: 1,
+          withCache: 1,
+          withCost: 1,
+          withMeasuredCost: 1,
+          withEstimatedCost: 0,
+          withQuality: 0,
+          inputTokens: 25519,
+          outputTokens: 10621,
+          cacheReadTokens: 1152,
+          cacheCreationTokens: 0,
+          reasoningTokens: 5359,
+          cacheHitRate: 1152 / 25519,
+          costUsd: 0.03843224,
+          measuredCostUsd: 0.03843224,
+          estimatedCostUsd: null,
+          avgQualityScore: null,
+          activeMs: 121685,
+          worker: "grok",
+          runtime: "grok",
+          dashboardPort: 24848,
+          models: ["grok/grok-4.7@500k"],
+          latestGrade: null,
+        },
+      ],
+      recentExecutions: [
+        {
+          dispatchId: "disp_1",
+          taskId: "task_1",
+          runId: "run_1",
+          worker: "grok",
+          transport: "acp",
+          role: "researcher",
+          status: "SUCCEEDED",
+          nativeSessionId: "sid_1",
+          model: "grok/grok-4.7@500k",
+          durationMs: 121685,
+          startedAt: "2026-12-24T23:20:02.000Z",
+          endedAt: "2026-12-24T23:22:04.000Z",
+          usage: enriched,
+        },
+      ],
+      backfilledCount: 1,
+    });
+    expect(summaryResult.byWorker[0]?.dashboardPort).toBe(24848);
   });
 
   it("validates TraceEventSchema and event notifications", () => {

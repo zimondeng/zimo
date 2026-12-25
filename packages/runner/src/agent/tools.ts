@@ -4,7 +4,7 @@ import type {
   AgentToolResult,
 } from "@earendil-works/pi-agent-core";
 import type { JsonValue } from "@earendil-works/pi-ai";
-import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, int, nul, num, obj, oneOf, opt, str, union } from "@earendil-works/pi-schema";
 import {
   CLI_ONLY_RPC_METHODS,
   DEFAULT_DISPATCH_TIMEOUT_MS,
@@ -19,7 +19,12 @@ import {
   type QueryTaskResult,
   type ReadResultResult,
   type RequestApprovalResult,
-  type RunnerToolMethod,
+  RPC_METHOD_SCHEMAS,
+  SCHEMA_VERSION,
+  MemoryNoteCategorySchema,
+  MemoryEntryKindSchema,
+  MemoryNoteStatusSchema,
+  MemoryScopeTypeSchema,
 } from "@zimo/protocol";
 import {
   DEFAULT_WAIT_GRACE_BUFFER_MS,
@@ -42,6 +47,7 @@ const NON_TERMINAL_STATUSES: ReadonlySet<ExecutionStatus> = new Set([
 ]);
 
 export interface BuildRunnerToolsOptions {
+  enableMemoryTools?: boolean;
   /**
    * When true (default), `dispatch_task` and `message_worker` wait for the
    * Host's async `worker.finished` event before returning unless the tool call
@@ -319,8 +325,57 @@ const readResultParams = obj({
   ),
 });
 
+const RECALL_METHODS = [
+  "memory_search", "memory_read", "memory_get_brief", "memory_query_sql",
+] as const;
+
+function recallTools(client: HostRpcClient): AgentTool<any>[] {
+  const context = { workspace: opt(str()), runId: opt(str()), taskId: opt(str()) };
+  const filters = { ...context, worker: opt(oneOf(WORKER_NAMES)), limit: opt(int()) };
+  const scope = { scopeType: opt(oneOf(MemoryScopeTypeSchema.options)), scopeId: opt(str()) };
+
+  function recall<T>(
+    name: typeof RECALL_METHODS[number],
+    description: string,
+    parameters: AgentTool<any>["parameters"],
+    run: (input: unknown) => Promise<T>,
+  ): AgentTool<any> {
+    return {
+      name, label: name, description, parameters,
+      execute: async (_, params) => {
+        try {
+          return okResult(await run({ ...params, schemaVersion: SCHEMA_VERSION }));
+        } catch (err) {
+          return errorResult(err);
+        }
+      },
+    };
+  }
+
+  return [
+    recall("memory_search", "Search L1 notes and L2 logs for decisions and source IDs.", obj({
+      ...filters, query: str(), layer: opt(oneOf(["all", "l1", "l2"])),
+      kinds: opt(arr(oneOf(MemoryEntryKindSchema.options))),
+      categories: opt(arr(oneOf(MemoryNoteCategorySchema.options))),
+      status: opt(oneOf(MemoryNoteStatusSchema.options)), since: opt(str()),
+    }), p => client.memorySearch(RPC_METHOD_SCHEMAS.memory_search.params.parse(p))),
+    recall("memory_read", "Read verbatim L2 entries by ID or sequence range.", obj({
+      ...filters, entryId: opt(str()), entryIds: opt(arr(str())), dispatchId: opt(str()),
+      sessionId: opt(str()), kind: opt(oneOf(MemoryEntryKindSchema.options)),
+      fromSeq: opt(int()), toSeq: opt(int()), order: opt(oneOf(["asc", "desc"])), maxChars: opt(int()),
+    }), p => client.memoryRead(RPC_METHOD_SCHEMAS.memory_read.params.parse(p))),
+    recall("memory_get_brief", "Recall L0 context. Supply scopeId for non-global scopes.", obj({
+      ...context, ...scope, maxChars: opt(int()), includeGlobalRules: opt(bool()),
+    }), p => client.memoryGetBrief(RPC_METHOD_SCHEMAS.memory_get_brief.params.parse(p))),
+    recall("memory_query_sql", "Run one read-only SELECT over memory_entries, memory_notes or memory_profiles.", obj({
+      sql: str(), params: opt(arr(union([str(), num(), nul()]))),
+      maxRows: opt(int()), timeoutMs: opt(int()),
+    }), p => client.memoryQuerySql(RPC_METHOD_SCHEMAS.memory_query_sql.params.parse(p))),
+  ];
+}
+
 /**
- * Builds the exact 8 safe Host RPC tools exposed to Pi Agent Core.
+ * Builds eight orchestration tools plus optional read-only memory recall.
  * NEVER exposes `decide_approval` or any direct shell / file-write capability.
  */
 export function buildRunnerTools(
@@ -581,15 +636,20 @@ export function buildRunnerTools(
     readResultTool,
   ];
 
-  assertRunnerToolBoundary(tools);
+  if (options.enableMemoryTools === true) tools.push(...recallTools(client));
+  assertRunnerToolBoundary(tools, options);
   return tools;
 }
 
 export function assertRunnerToolBoundary(
   tools: readonly AgentTool<any>[],
+  options?: Pick<BuildRunnerToolsOptions, "enableMemoryTools">,
 ): void {
   const actualNames = tools.map((tool) => tool.name);
   const expectedSet = new Set<string>(RUNNER_TOOL_METHODS);
+  if (options?.enableMemoryTools === true) {
+    for (const name of RECALL_METHODS) expectedSet.add(name);
+  }
   const forbiddenSet = new Set<string>(CLI_ONLY_RPC_METHODS);
 
   for (const name of actualNames) {
@@ -600,18 +660,16 @@ export function assertRunnerToolBoundary(
     }
     if (!expectedSet.has(name)) {
       throw new Error(
-        `Security boundary violation: unauthorized tool "${name}" is not in RUNNER_TOOL_METHODS`,
+        `Security boundary violation: unauthorized tool "${name}" is outside the allowed tool set`,
       );
     }
   }
 
   const actualSet = new Set(actualNames);
   if (actualSet.size !== expectedSet.size || actualNames.length !== expectedSet.size) {
-    const missing = RUNNER_TOOL_METHODS.filter(
-      (method: RunnerToolMethod) => !actualSet.has(method),
-    );
+    const missing = [...expectedSet].filter((method) => !actualSet.has(method));
     throw new Error(
-      `Runner tool set mismatch: expected exactly [${RUNNER_TOOL_METHODS.join(", ")}], missing=[${missing.join(", ")}]`,
+      `Runner tool set mismatch: expected exactly [${[...expectedSet].join(", ")}], missing=[${missing.join(", ")}]`,
     );
   }
 }

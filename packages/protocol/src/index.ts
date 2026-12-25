@@ -5,6 +5,7 @@ export * from "./trace.js";
 export * from "./errors.js";
 export * from "./jsonrpc.js";
 export * from "./worker-adapter.js";
+export * from "./memory.js";
 export * from "./rpc-methods.js";
 export * from "./config.js";
 export * from "./evals.js";

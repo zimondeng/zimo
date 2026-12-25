@@ -637,17 +637,40 @@ export function extractUsageFromObject(
   const cacheRead =
     asNonNegativeInt(nested["cache_read_input_tokens"]) ??
     asNonNegativeInt(nested["cached_input_tokens"]) ??
+    asNonNegativeInt(nested["cachedReadTokens"]) ??
     asNonNegativeInt(nested["cacheReadTokens"]) ??
     asNonNegativeInt(nested["cache_tokens"]) ??
     asNonNegativeInt(nested["cacheTokens"]);
   const cacheCreate =
     asNonNegativeInt(nested["cache_creation_input_tokens"]) ??
     asNonNegativeInt(nested["cache_write_input_tokens"]) ??
+    asNonNegativeInt(nested["cacheCreationTokens"]) ??
     asNonNegativeInt(nested["cacheWriteTokens"]);
+
+  const reasoningTokens =
+    asNonNegativeInt(nested["reasoningTokens"]) ??
+    asNonNegativeInt(nested["reasoning_tokens"]) ??
+    asNonNegativeInt(nested["reasoning_output_tokens"]) ??
+    asNonNegativeInt(record["reasoningTokens"]);
 
   const cacheTokens =
     cacheRead !== null || cacheCreate !== null
       ? (cacheRead ?? 0) + (cacheCreate ?? 0)
+      : null;
+
+  const incomplete =
+    nested["usageIsIncomplete"] === true ||
+    nested["costIsPartial"] === true ||
+    record["usageIsIncomplete"] === true ||
+    record["costIsPartial"] === true;
+
+  const rawCostTicks = !incomplete
+    ? (asNonNegativeNumber(nested["costUsdTicks"]) ??
+      asNonNegativeNumber(record["costUsdTicks"]))
+    : null;
+  const costFromTicks =
+    rawCostTicks !== null && rawCostTicks > 0
+      ? rawCostTicks / 10_000_000_000
       : null;
 
   const costUsd =
@@ -656,12 +679,14 @@ export function extractUsageFromObject(
     asNonNegativeNumber(record["costUsd"]) ??
     asNonNegativeNumber(nested["total_cost_usd"]) ??
     asNonNegativeNumber(nested["cost_usd"]) ??
-    asNonNegativeNumber(nested["costUsd"]);
+    asNonNegativeNumber(nested["costUsd"]) ??
+    costFromTicks;
 
   if (
     inputTokens === null &&
     outputTokens === null &&
     cacheTokens === null &&
+    reasoningTokens === null &&
     costUsd === null
   ) {
     return null;
@@ -674,6 +699,12 @@ export function extractUsageFromObject(
     costUsd,
     source,
     reason: null,
+    ...(cacheRead !== null ? { cacheReadTokens: cacheRead } : {}),
+    ...(cacheCreate !== null ? { cacheCreationTokens: cacheCreate } : {}),
+    ...(reasoningTokens !== null ? { reasoningTokens } : {}),
+    ...(costFromTicks !== null
+      ? { costSource: "grok_cost_usd_ticks", costEstimated: false }
+      : {}),
   };
 }
 
@@ -690,6 +721,53 @@ export function mergeUsage(
     costUsd: incoming.costUsd ?? current.costUsd,
     source: incoming.source,
     reason: null,
+    ...(incoming.cacheReadTokens !== undefined ||
+    current.cacheReadTokens !== undefined
+      ? { cacheReadTokens: incoming.cacheReadTokens ?? current.cacheReadTokens }
+      : {}),
+    ...(incoming.cacheCreationTokens !== undefined ||
+    current.cacheCreationTokens !== undefined
+      ? {
+          cacheCreationTokens:
+            incoming.cacheCreationTokens ?? current.cacheCreationTokens,
+        }
+      : {}),
+    ...(incoming.reasoningTokens !== undefined ||
+    current.reasoningTokens !== undefined
+      ? { reasoningTokens: incoming.reasoningTokens ?? current.reasoningTokens }
+      : {}),
+    ...(incoming.costSource !== undefined || current.costSource !== undefined
+      ? { costSource: incoming.costSource ?? current.costSource }
+      : {}),
+    ...(incoming.costEstimated !== undefined ||
+    current.costEstimated !== undefined
+      ? { costEstimated: incoming.costEstimated ?? current.costEstimated }
+      : {}),
+    ...(incoming.model !== undefined || current.model !== undefined
+      ? { model: incoming.model ?? current.model }
+      : {}),
+    ...(incoming.contextFillPct !== undefined ||
+    current.contextFillPct !== undefined
+      ? { contextFillPct: incoming.contextFillPct ?? current.contextFillPct }
+      : {}),
+    ...(incoming.contextWindowTokens !== undefined ||
+    current.contextWindowTokens !== undefined
+      ? {
+          contextWindowTokens:
+            incoming.contextWindowTokens ?? current.contextWindowTokens,
+        }
+      : {}),
+    ...(incoming.qualityScore !== undefined ||
+    current.qualityScore !== undefined
+      ? { qualityScore: incoming.qualityScore ?? current.qualityScore }
+      : {}),
+    ...(incoming.qualityGrade !== undefined ||
+    current.qualityGrade !== undefined
+      ? { qualityGrade: incoming.qualityGrade ?? current.qualityGrade }
+      : {}),
+    ...(incoming.enrichedBy !== undefined || current.enrichedBy !== undefined
+      ? { enrichedBy: incoming.enrichedBy ?? current.enrichedBy }
+      : {}),
   };
 }
 

@@ -45,6 +45,18 @@ export const ZimoDefaultsConfigSchema = z
 
 export type ZimoDefaultsConfig = z.infer<typeof ZimoDefaultsConfigSchema>;
 
+export const TokenOptimizerConfigSchema = z
+  .object({
+    enabled: z.boolean().default(true),
+    repoDir: z.string().min(1).optional(),
+    pythonPath: z.string().min(1).optional(),
+    timeoutMs: z.number().int().positive().default(12_000),
+    enrichOnFinish: z.boolean().default(true),
+  })
+  .strict();
+
+export type TokenOptimizerConfig = z.infer<typeof TokenOptimizerConfigSchema>;
+
 export const ZimoConfigSchema = z
   .object({
     schemaVersion: SchemaVersionSchema.default(SCHEMA_VERSION),
@@ -54,6 +66,7 @@ export const ZimoConfigSchema = z
       .partialRecord(WorkerNameSchema, WorkerConfigOverrideSchema)
       .optional(),
     defaults: ZimoDefaultsConfigSchema.optional(),
+    tokenOptimizer: TokenOptimizerConfigSchema.optional(),
   })
   .strict();
 

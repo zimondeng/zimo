@@ -122,6 +122,106 @@ CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id);
 CREATE INDEX IF NOT EXISTS idx_events_task_id ON events(task_id);
 `;
 
+export const HOST_MEMORY_SQLITE_DDL = `
+CREATE TABLE IF NOT EXISTS memory_entries (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  entry_id TEXT NOT NULL UNIQUE,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  source_ref TEXT, run_id TEXT, task_id TEXT, dispatch_id TEXT, session_id TEXT,
+  worker TEXT, role TEXT, kind TEXT NOT NULL, workspace TEXT,
+  title TEXT NOT NULL, content TEXT NOT NULL,
+  metadata_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS trg_memory_entries_bu_immutable
+BEFORE UPDATE ON memory_entries BEGIN
+  SELECT RAISE(ABORT, 'memory_entries is append-only and immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS memory_notes (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  note_id TEXT NOT NULL UNIQUE,
+  slug TEXT NOT NULL, scope_type TEXT NOT NULL, scope_id TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]', source_entry_ids_json TEXT NOT NULL,
+  run_id TEXT, task_id TEXT, status TEXT NOT NULL DEFAULT 'active',
+  superseded_by TEXT, confidence REAL, created_by TEXT NOT NULL DEFAULT 'cli-user',
+  version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  UNIQUE(scope_type, scope_id, slug)
+);
+
+CREATE TABLE IF NOT EXISTS memory_profiles (
+  scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+  source_entry_ids_json TEXT NOT NULL DEFAULT '[]', expires_at TEXT,
+  updated_by TEXT NOT NULL DEFAULT 'cli-user',
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  PRIMARY KEY(scope, key)
+);
+
+CREATE TABLE IF NOT EXISTS memory_brief_cache (
+  scope_key TEXT PRIMARY KEY, content_md TEXT NOT NULL, stats_json TEXT NOT NULL,
+  source_watermark TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_entries_run_id ON memory_entries(run_id, seq);
+CREATE INDEX IF NOT EXISTS idx_memory_entries_task_id ON memory_entries(task_id, seq);
+CREATE INDEX IF NOT EXISTS idx_memory_entries_session_id ON memory_entries(session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_memory_entries_dispatch_id ON memory_entries(dispatch_id);
+CREATE INDEX IF NOT EXISTS idx_memory_entries_kind ON memory_entries(kind, created_at);
+CREATE INDEX IF NOT EXISTS idx_memory_entries_workspace ON memory_entries(workspace, created_at);
+CREATE INDEX IF NOT EXISTS idx_memory_entries_worker ON memory_entries(worker, created_at);
+CREATE INDEX IF NOT EXISTS idx_memory_entries_source_ref ON memory_entries(source_ref);
+CREATE INDEX IF NOT EXISTS idx_memory_notes_scope_type ON memory_notes(scope_type, scope_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_memory_notes_run_id ON memory_notes(run_id);
+CREATE INDEX IF NOT EXISTS idx_memory_notes_task_id ON memory_notes(task_id);
+CREATE INDEX IF NOT EXISTS idx_memory_notes_status ON memory_notes(status, category);
+CREATE INDEX IF NOT EXISTS idx_memory_profiles_expires_at ON memory_profiles(expires_at);
+`;
+
+function initializeFts(
+  db: DatabaseSync,
+  suffix: "u61" | "tri",
+  tokenizer: string,
+) {
+  db.exec("SAVEPOINT memory_fts");
+  try {
+    for (const table of ["memory_entries", "memory_notes"]) {
+      const name = `${table}_fts_${suffix}`;
+      const columns =
+        table === "memory_notes"
+          ? ["title", "body", "tags_json"]
+          : suffix === "u61"
+            ? ["title", "content", "kind", "workspace"]
+            : ["title", "content"];
+      const fields = columns.map((c, i) =>
+        table === "memory_entries" && i >= 2 ? c + " UNINDEXED" : c,
+      );
+      const exists = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE name=?")
+        .get(name);
+      const insert = `INSERT INTO ${name}(rowid,${columns})
+        VALUES(new.seq,${columns.map((c) => "new." + c)});`;
+      const remove = `INSERT INTO ${name}(${name},rowid,${columns})
+        VALUES('delete',old.seq,${columns.map((c) => "old." + c)});`;
+      db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS ${name} USING fts5(
+          ${fields}, content='${table}', content_rowid='seq', tokenize='${tokenizer}');
+        CREATE TRIGGER IF NOT EXISTS trg_${name}_ai AFTER INSERT ON ${table} BEGIN ${insert} END;
+        CREATE TRIGGER IF NOT EXISTS trg_${name}_ad AFTER DELETE ON ${table} BEGIN ${remove} END;
+      `);
+      if (table === "memory_notes") {
+        db.exec(`CREATE TRIGGER IF NOT EXISTS trg_${name}_au AFTER UPDATE ON ${table}
+          BEGIN ${remove} ${insert} END;`);
+      }
+      if (!exists) db.exec(`INSERT INTO ${name}(${name}) VALUES('rebuild')`);
+    }
+  } catch {
+    // Each tokenizer is optional. Never leave a partially installed trigger set.
+    db.exec("ROLLBACK TO memory_fts");
+  } finally {
+    db.exec("RELEASE memory_fts");
+  }
+}
+
 export function initializeHostSchema(db: DatabaseSync): void {
   db.exec("PRAGMA busy_timeout = 15000;");
   db.exec("PRAGMA foreign_keys = ON;");
@@ -135,11 +235,14 @@ export function initializeHostSchema(db: DatabaseSync): void {
   db.exec("PRAGMA synchronous = NORMAL;");
 
   db.exec(HOST_SQLITE_DDL);
+  db.exec(HOST_MEMORY_SQLITE_DDL);
+  initializeFts(db, "u61", "unicode61 remove_diacritics 2");
+  initializeFts(db, "tri", "trigram case_sensitive 0");
 
   // Forward-compatible migrations for existing state.sqlite files.
-  const columns = db
-    .prepare("PRAGMA table_info(executions)")
-    .all() as Array<{ name?: unknown }>;
+  const columns = db.prepare("PRAGMA table_info(executions)").all() as Array<{
+    name?: unknown;
+  }>;
   const hasTransport = columns.some((col) => col.name === "transport");
   if (!hasTransport) {
     db.exec(

@@ -1,0 +1,82 @@
+# Token Optimizer Read-Only Integration
+
+Zimo integrates [`alexgreensh/token-optimizer`](https://github.com/alexgreensh/token-optimizer) as an **external, read-only telemetry engine** to monitor token usage, cache hits, reasoning tokens, USD cost (distinguishing measured ticks from list-price estimates), context fill, and quality scores/grades (`S`–`F`) across all four ACP workers (`agy`, `codex`, `claude`, `grok`).
+
+## License & Source Boundary
+
+- `alexgreensh/token-optimizer` is licensed under **PolyForm Noncommercial 1.0.0** (personal/noncommercial use).
+- **No source files from `token-optimizer` are vendored or copied into this repository.**
+- Zimo clones it externally into `~/.zimo/tools/token-optimizer` (override with `TOKEN_OPTIMIZER_DIR` or `config.json` `tokenOptimizer.repoDir`) and calls it through Zimo's own thin bridge script ([`packages/host/scripts/token-optimizer-bridge.py`](../packages/host/scripts/token-optimizer-bridge.py)).
+
+## Zero Global CLI Hooks Policy
+
+Zimo intentionally does **not** run `install.sh`, `codex-install`, `antigravity-install`, `grok-install`, or install any Claude Code plugin:
+
+- `~/.claude/`, `~/.codex/hooks.json`, `~/.gemini/config/plugins/token-optimizer/`, and `~/.grok/hooks/token-optimizer.json` are never modified.
+- Bash-compression hooks are not injected, keeping Zimo's ACP `read-only` command allowlist completely unaffected.
+- **Antigravity R20 consent**: Per-session read-only inspection via `antigravity_state.py` / `antigravity_session.py` writes nothing to `~/.gemini/token-optimizer/config.json`. Only when launching the native Antigravity HTML dashboard with explicit user opt-in (`--grant-consent` in CLI or `Grant Consent & Launch` in Pi Roam Hub) does Zimo run `measure.py consent --grant` (still zero global hooks).
+
+## Worker Session Mapping & Native Dashboard Ports
+
+| Zimo Worker | `TOKEN_OPTIMIZER_RUNTIME` | Native Session Store | Rollup Command | Dashboard Port | Cost Source |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `agy` | `antigravity` | `~/.gemini/antigravity-cli/conversations/<sid>.db` | `antigravity-rollup` | `24847` | Antigravity credits or Gemini list-price estimate |
+| `codex` | `codex` | `~/.codex/sessions/...-<sid>.jsonl` | `collect` | `24843` | OpenAI list-price estimate |
+| `claude` | `claude` | `~/.claude/projects/.../<sid>.jsonl` | `collect` | `24842` | Model list-price estimate |
+| `grok` | `grok` | `~/.grok/sessions/.../<sid>/{usage.json,updates.jsonl}` | `grok-rollup` | `24848` | Exact `costUsdTicks` (`1e10` ticks = `$1`) |
+
+> Note on Grok 1.0.116: upstream `grok_state.py` expects legacy `updates.jsonl` shapes; Zimo's bridge reads `usage.json` (and `_x.ai/session/update` `turn_completed` lines) read-only as fallback so exact `costUsdTicks`, `cachedReadTokens`, `reasoningTokens`, and `primaryModelId` are captured accurately.
+
+## Honesty & Token Accounting Invariants
+
+- Unpriced models or `*_no_cost_data` sources are always stored as `costUsd: null`, **never** `$0.00`.
+- Measured costs (e.g., Grok `costUsdTicks` or ACP-reported USD) and list-price estimates (`costEstimated: true`) are aggregated separately as `measuredCostUsd` and `estimatedCostUsd`.
+- Direct ACP usage values are never overwritten with lower-fidelity data; `token-optimizer` enriches missing fields (`cacheReadTokens`, `cacheCreationTokens`, `reasoningTokens`, `costUsd`, `model`, `contextFillPct`, `contextWindowTokens`, `qualityScore`, `qualityGrade`).
+- Under `--mock-workers` or mock-only `HostService` instances, `TokenOptimizerTelemetry` is automatically disabled so unit tests and offline evals remain 100% hermetic.
+
+## Configuration
+
+Optional `tokenOptimizer` block in `~/.zimo/config.json`:
+
+```json
+{
+  "tokenOptimizer": {
+    "enabled": true,
+    "repoDir": "C:/Users/Administrator/.zimo/tools/token-optimizer",
+    "pythonPath": "E:/develop_tools/miniconda3/python.exe",
+    "timeoutMs": 12000,
+    "enrichOnFinish": true
+  }
+}
+```
+
+Environment overrides:
+- `TOKEN_OPTIMIZER_DIR` — path to external `token-optimizer` checkout.
+- `TOKEN_OPTIMIZER_PYTHON` — explicit Python 3 binary (Zimo automatically skips WindowsApps Store stubs).
+
+## Usage
+
+### CLI
+```bash
+# Check readiness (non-blocking)
+zimo doctor
+
+# Inspect ACP consumption across all 4 workers (optionally backfill history)
+zimo usage
+zimo usage --backfill
+zimo usage --worker grok --days 30 --json
+
+# Launch native token-optimizer HTML dashboard for a worker
+zimo usage dashboard --worker codex
+zimo usage dashboard --worker grok --no-open
+zimo usage dashboard --worker agy --grant-consent
+```
+
+### RPC
+- `usage_summary` (read-only Host RPC method; **not** exposed in `RUNNER_TOOL_METHODS`, keeping the Runner LLM tool surface strictly at 8 tools).
+
+### Pi Roam Zimo Hub
+Open Zimo Hub in Pi Roam to view the **ACP Token & Cost Monitor** section:
+- Overall totals (tokens, cache hit %, measured vs estimated USD cost, average quality score).
+- Per-worker cards (`agy`, `codex`, `claude`, `grok`) with models, quality grades, and one-click dashboard launch buttons.
+- **Backfill Historical Sessions** action to enrich historical ACP rows in `state.sqlite`.

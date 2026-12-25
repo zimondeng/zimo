@@ -1,8 +1,9 @@
 // Server-only NDJSON JSON-RPC 2.0 stdio bridge to `zimo-host` + safe local readers.
 // Uses ONLY Node built-ins so the plugin has zero external runtime dependencies and
 // remains 100% compatible when `zimo-host` migrates from TypeScript to Rust.
-import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -628,6 +629,260 @@ export class ZimoHostBridge {
 			}
 		}
 		return { dir, reports };
+	}
+
+	async launchTokenOptimizerDashboard(
+		worker: "agy" | "codex" | "claude" | "grok",
+		options?: { grantAntigravityConsent?: boolean },
+	): Promise<{
+		ok: boolean;
+		worker: string;
+		runtime: string;
+		port: number;
+		url: string;
+		alreadyRunning: boolean;
+		started: boolean;
+		requiresConsent: boolean;
+		message: string;
+	}> {
+		const metaByWorker: Record<
+			"agy" | "codex" | "claude" | "grok",
+			{ runtime: string; port: number; rollup: string }
+		> = {
+			agy: { runtime: "antigravity", port: 24847, rollup: "antigravity-rollup" },
+			codex: { runtime: "codex", port: 24843, rollup: "collect" },
+			claude: { runtime: "claude", port: 24842, rollup: "collect" },
+			grok: { runtime: "grok", port: 24848, rollup: "grok-rollup" },
+		};
+		const meta = metaByWorker[worker];
+		const url = `http://127.0.0.1:${meta.port}/token-optimizer`;
+
+		const isReachable = (): Promise<boolean> =>
+			new Promise((resolve) => {
+				const socket = net.createConnection({ port: meta.port, host: "127.0.0.1" });
+				const finish = (ok: boolean) => {
+					socket.destroy();
+					resolve(ok);
+				};
+				socket.setTimeout(400);
+				socket.once("connect", () => finish(true));
+				socket.once("timeout", () => finish(false));
+				socket.once("error", () => finish(false));
+			});
+
+		if (await isReachable()) {
+			return {
+				ok: true,
+				worker,
+				runtime: meta.runtime,
+				port: meta.port,
+				url,
+				alreadyRunning: true,
+				started: false,
+				requiresConsent: false,
+				message: `Dashboard for ${worker} (${meta.runtime}) is already running at ${url}`,
+			};
+		}
+
+		const zimoHome = resolveEffectiveZimoHome(this.settings, this.env);
+		const repoCandidates = [
+			this.env.TOKEN_OPTIMIZER_DIR?.trim() ? path.resolve(expandHome(this.env.TOKEN_OPTIMIZER_DIR)) : "",
+			path.join(zimoHome, "tools", "token-optimizer"),
+			path.join(os.homedir(), ".claude", "token-optimizer"),
+			path.join(os.homedir(), ".claude", "skills", "token-optimizer"),
+		].filter(Boolean);
+
+		let measurePath: string | null = null;
+		for (const repo of repoCandidates) {
+			for (const rel of [
+				path.join(repo, "skills", "token-optimizer", "scripts", "measure.py"),
+				path.join(repo, "scripts", "measure.py"),
+			]) {
+				if (fs.existsSync(rel)) {
+					measurePath = rel;
+					break;
+				}
+			}
+			if (measurePath) break;
+		}
+		if (!measurePath) {
+			return {
+				ok: false,
+				worker,
+				runtime: meta.runtime,
+				port: meta.port,
+				url,
+				alreadyRunning: false,
+				started: false,
+				requiresConsent: false,
+				message: "token-optimizer repo not found (expected ~/.zimo/tools/token-optimizer or TOKEN_OPTIMIZER_DIR).",
+			};
+		}
+
+		const isUsablePython = (binPath: string): boolean => {
+			if (binPath.replace(/\//g, "\\").toLowerCase().includes("\\windowsapps\\python")) {
+				return false;
+			}
+			try {
+				const out = execFileSync(binPath, ["--version"], {
+					encoding: "utf8",
+					stdio: ["ignore", "pipe", "pipe"],
+					windowsHide: true,
+					timeout: 3_000,
+				});
+				return /Python 3\./i.test(out);
+			} catch {
+				return false;
+			}
+		};
+
+		let pythonPath: string | null = null;
+		const envPython = this.env.TOKEN_OPTIMIZER_PYTHON?.trim();
+		if (envPython && isUsablePython(envPython)) {
+			pythonPath = envPython;
+		}
+		if (!pythonPath) {
+			const locator = process.platform === "win32" ? "where.exe" : "which";
+			for (const name of ["python", "python3"]) {
+				try {
+					const raw = execFileSync(locator, [name], {
+						encoding: "utf8",
+						stdio: ["ignore", "pipe", "ignore"],
+						windowsHide: true,
+						timeout: 3_000,
+					});
+					for (const line of raw.split(/\r?\n/)) {
+						const match = line.trim();
+						if (match && fs.existsSync(match) && isUsablePython(match)) {
+							pythonPath = match;
+							break;
+						}
+					}
+					if (pythonPath) break;
+				} catch {
+					// Continue.
+				}
+			}
+		}
+		if (!pythonPath) {
+			return {
+				ok: false,
+				worker,
+				runtime: meta.runtime,
+				port: meta.port,
+				url,
+				alreadyRunning: false,
+				started: false,
+				requiresConsent: false,
+				message: "Python 3 executable not found (set TOKEN_OPTIMIZER_PYTHON).",
+			};
+		}
+
+		const childEnv: NodeJS.ProcessEnv = {
+			...this.env,
+			TOKEN_OPTIMIZER_RUNTIME: meta.runtime,
+			PYTHONUTF8: "1",
+			PYTHONIOENCODING: "utf-8",
+		};
+
+		if (worker === "agy") {
+			const agyHome = this.env.TOKEN_OPTIMIZER_ANTIGRAVITY_HOME?.trim()
+				? path.resolve(expandHome(this.env.TOKEN_OPTIMIZER_ANTIGRAVITY_HOME))
+				: path.join(os.homedir(), ".gemini");
+			const cfgPath = path.join(agyHome, "token-optimizer", "config.json");
+			let consented = false;
+			if (fs.existsSync(cfgPath)) {
+				try {
+					const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as Record<string, unknown>;
+					consented = Boolean(parsed.antigravity_consent && parsed.enterprise_consent_shown !== false);
+				} catch {
+					consented = false;
+				}
+			}
+			if (!consented) {
+				if (!options?.grantAntigravityConsent) {
+					return {
+						ok: false,
+						worker,
+						runtime: meta.runtime,
+						port: meta.port,
+						url,
+						alreadyRunning: false,
+						started: false,
+						requiresConsent: true,
+						message:
+							"Antigravity dashboard rollup requires R20 consent in ~/.gemini/token-optimizer/config.json. Click Grant Consent & Launch to authorize (no global CLI hooks installed).",
+					};
+				}
+				try {
+					execFileSync(pythonPath, [measurePath, "consent", "--grant"], {
+						env: childEnv,
+						stdio: "ignore",
+						windowsHide: true,
+						timeout: 15_000,
+					});
+				} catch (err) {
+					return {
+						ok: false,
+						worker,
+						runtime: meta.runtime,
+						port: meta.port,
+						url,
+						alreadyRunning: false,
+						started: false,
+						requiresConsent: true,
+						message: `Failed to grant Antigravity consent: ${err instanceof Error ? err.message : String(err)}`,
+					};
+				}
+			}
+		}
+
+		try {
+			execFileSync(pythonPath, [measurePath, meta.rollup, "--quiet"], {
+				env: childEnv,
+				stdio: "ignore",
+				windowsHide: true,
+				timeout: 60_000,
+			});
+		} catch {
+			// Non-fatal rollup failure.
+		}
+
+		const child = spawn(
+			pythonPath,
+			[measurePath, "dashboard", "--serve", "--port", String(meta.port), "--host", "127.0.0.1"],
+			{
+				env: childEnv,
+				detached: true,
+				stdio: "ignore",
+				windowsHide: true,
+			},
+		);
+		child.unref();
+
+		let live = false;
+		const deadline = Date.now() + 5_000;
+		while (Date.now() < deadline) {
+			if (await isReachable()) {
+				live = true;
+				break;
+			}
+			await new Promise((resolve) => setTimeout(resolve, 250));
+		}
+
+		return {
+			ok: live,
+			worker,
+			runtime: meta.runtime,
+			port: meta.port,
+			url,
+			alreadyRunning: false,
+			started: live,
+			requiresConsent: false,
+			message: live
+				? `Started ${worker} (${meta.runtime}) dashboard at ${url}`
+				: `Spawned ${worker} dashboard process, waiting for port ${meta.port} timed out.`,
+		};
 	}
 
 	async close(): Promise<void> {

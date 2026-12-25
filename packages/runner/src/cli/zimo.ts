@@ -1,13 +1,21 @@
+import { execFileSync, spawn } from "node:child_process";
+import { ZodError } from "zod";
 import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
 import {
+  RPC_METHOD_SCHEMAS,
+  SCHEMA_VERSION,
   TraceEventSchema,
   WorkerNameSchema,
   WorkerRoleSchema,
   ZimoRpcError,
+  type TokenOptimizerEngineStatus,
   type TraceEvent,
   type UsageSource,
+  type UsageSummaryResult,
   type WorkerName,
   type WorkerRole,
 } from "@zimo/protocol";
@@ -74,10 +82,14 @@ const VALUE_FLAGS = new Set([
   "dispatch",
   "run",
   "limit",
+  "days",
   "timeout",
   "constraint",
   "acceptance",
   "host-cmd",
+  "layer", "kind", "category", "status", "entry", "session", "from-seq", "to-seq",
+  "order", "max-chars", "scope", "scope-id", "slug", "title", "body", "body-file",
+  "source", "tag", "superseded-by", "key", "value", "expires-at", "param", "max-rows",
 ]);
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
@@ -104,7 +116,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
       const name = token.slice(2);
       if (VALUE_FLAGS.has(name)) {
         const next = argv[i + 1];
-        if (next === undefined) {
+        if (next === undefined || (positionals[0] === "memory" && next.startsWith("--"))) {
           throw new Error(`Missing value for flag --${name}`);
         }
         const list = flags.get(name) ?? [];
@@ -147,6 +159,17 @@ function printHelp(write: (s: string) => void): void {
       '  zimo reject <approvalId> [--task <taskId>] [--plan-version <n>] [--reason "..."] [--json]',
       "  zimo cancel <taskId> [--dispatch <dispatchId>] [--reason \"...\"] [--json]",
       "  zimo trace <runId> [--zimo-home <dir>] [--raw] [--json]",
+      "  zimo memory stats | backfill [--dry-run] [--limit <n>]",
+      "  zimo memory search <query> [--layer all|l1|l2] [--kind <k>] [--category <c>] [--status <s>] [--limit <n>]",
+      "  zimo memory read [--entry <id>] [--dispatch <id>] [--session <id>] [--kind <k>] [--from-seq <n>] [--to-seq <n>] [--order asc|desc] [--limit <n>] [--max-chars <n>]",
+      "  zimo memory brief [--scope global|workspace|run|task] [--scope-id <id>] [--max-chars <n>] [--refresh] [--no-global]",
+      "    search/read/brief accept --workspace, --run and --task. search/read also accept --worker.",
+      "  zimo memory note upsert --slug <slug> --category <cat> --title <t> (--body <b> | --body-file <path>) (--source <id>... | --from-manual) [--scope <scope>] [--scope-id <id>] [--tag <t>...] [--status <s>] [--superseded-by <id>]",
+      "  zimo memory profile list|get|set|delete [--scope <scope>] [--key <k>] [--value <v>] [--source <id>...] [--expires-at <iso>] [--include-expired]",
+      "  zimo memory sql <SELECT> [--param <val>...] [--max-rows <n>] [--timeout <ms>]",
+      "    All memory commands accept --zimo-home <dir> and --json.",
+      "  zimo usage [--worker <agy|codex|claude|grok>] [--run <runId>] [--task <taskId>] [--days <n>] [--limit <n>] [--backfill] [--json]",
+      "  zimo usage dashboard [--worker <agy|codex|claude|grok>] [--no-open] [--grant-consent] [--json]",
       "",
       "Global flags:",
       "  --zimo-home <dir>           Override ZIMO_HOME (default ~/.zimo)",
@@ -476,6 +499,20 @@ export async function runZimoCli(
           writeErr,
         );
 
+      case "memory":
+        return await handleMemory(parsed, makeHostClient, cwd(), writeOut, writeErr);
+      case "usage":
+        return await handleUsage(
+          makeHostClient,
+          loadedConfig,
+          restArgs,
+          parsed,
+          effectiveEnv,
+          jsonOutput,
+          writeOut,
+          writeErr,
+        );
+
       case "run":
         return await handleRun(
           makeHostClient,
@@ -518,6 +555,129 @@ export async function runZimoCli(
     }
     writeErr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
     return 1;
+  }
+}
+
+async function handleMemory(
+  parsed: ParsedArgs,
+  makeClient: (privileged: boolean) => HostRpcClient,
+  cwd: string,
+  out: (s: string) => void,
+  err: (s: string) => void,
+): Promise<number> {
+  const [, command, arg, extra] = parsed.positionals;
+  const flag = (key: string) => getFlag(parsed, key);
+  const has = (key: string) => parsed.booleans.has(key);
+  const number = (key: string) => flag(key) === undefined ? undefined : Number(flag(key));
+  const bad = (message: string) => {
+    err('Argument error: ' + message + '\n');
+    return 2;
+  };
+  const flags: Record<string, string> = {
+    stats: "",
+    backfill: "dry-run limit",
+    search: "workspace run task worker limit layer kind category status",
+    read: "workspace run task worker limit entry dispatch session kind from-seq to-seq order max-chars",
+    brief: "workspace run task scope scope-id max-chars refresh no-global",
+    note: "slug category title body body-file source from-manual scope scope-id tag status superseded-by",
+    profile: "scope key value source expires-at include-expired",
+    sql: "param max-rows timeout",
+  };
+  if (!command || !Object.hasOwn(flags, command)) return bad("Unknown memory command");
+  const needsArg = ["search", "sql", "profile", "note"].includes(command);
+  if (extra !== undefined || needsArg !== (arg !== undefined)) return bad("Invalid memory arguments");
+  const allowed = new Set(["zimo-home", "json", "mock-workers", ...flags[command]!.split(" ")]);
+  for (const key of [...parsed.flags.keys(), ...parsed.booleans]) {
+    const repeatable = key === "tag" || key === "param" || key === "source"
+      || (command === "search" && (key === "kind" || key === "category"));
+    if (!repeatable && getFlagAll(parsed, key).length > 1) return bad("Repeated flag --" + key);
+    if (!allowed.has(key) || VALUE_FLAGS.has(key) !== parsed.flags.has(key)) return bad("Invalid flag --" + key);
+  }
+  const workspace = flag("workspace");
+  const runId = flag("run");
+  const taskId = flag("task");
+  const context = { workspace, runId, taskId };
+  const filters = { ...context, worker: flag("worker"), limit: number("limit") };
+  const sourceEntryIds = parsed.flags.get("source");
+  const schemaVersion = SCHEMA_VERSION;
+  const client = makeClient(false);
+  const schemas = RPC_METHOD_SCHEMAS;
+  try {
+    let result;
+    switch (command) {
+      case "stats":
+        result = await client.memoryStats();
+        break;
+      case "backfill":
+        result = await client.memoryBackfill(schemas.memory_backfill.params.parse({
+          schemaVersion, dryRun: has("dry-run"), limit: number("limit"),
+        }));
+        break;
+      case "search":
+        result = await client.memorySearch(schemas.memory_search.params.parse({
+          schemaVersion, ...filters, query: arg, layer: flag("layer"), kinds: parsed.flags.get("kind"),
+          categories: parsed.flags.get("category"), status: flag("status"),
+        }));
+        break;
+      case "read":
+        result = await client.memoryRead(schemas.memory_read.params.parse({
+          schemaVersion, ...filters, entryId: flag("entry"), dispatchId: flag("dispatch"),
+          sessionId: flag("session"), kind: flag("kind"), fromSeq: number("from-seq"),
+          toSeq: number("to-seq"), order: flag("order"), maxChars: number("max-chars"),
+        }));
+        break;
+      case "brief": {
+        const scopeType = flag("scope") ?? (taskId ? "task" : runId ? "run" : workspace ? "workspace" : "global");
+        const scopeId = flag("scope-id") ?? (scopeType === "task" ? taskId : scopeType === "run" ? runId : scopeType === "workspace" ? workspace : undefined);
+        if (scopeType !== "global" && !scopeId?.trim()) return bad("Missing scope ID");
+        result = await client.memoryGetBrief(schemas.memory_get_brief.params.parse({
+          schemaVersion, ...context, scopeType, scopeId, maxChars: number("max-chars"),
+          forceRefresh: has("refresh"), includeGlobalRules: !has("no-global"),
+        }));
+        break;
+      }
+      case "note": {
+        if (arg !== "upsert") return bad("Expected note upsert");
+        const file = flag("body-file");
+        if ((file !== undefined) === parsed.flags.has("body")) return bad("Choose --body or --body-file");
+        if (!!sourceEntryIds === has("from-manual")) return bad("Choose --source or --from-manual");
+        const scopeType = flag("scope") ?? "global";
+        const scopeId = flag("scope-id");
+        if (scopeType !== "global" && !scopeId?.trim()) return bad("Missing scope ID");
+        if (flag("status") === "superseded" && !flag("superseded-by")) return bad("Missing --superseded-by");
+        const title = flag("title");
+        const body = file === undefined ? flag("body") : fs.readFileSync(path.resolve(cwd, file), "utf8").replace(/^\uFEFF/, "");
+        result = await client.memoryUpsertNote(schemas.memory_upsert_note.params.parse({
+          schemaVersion, slug: flag("slug"), category: flag("category"), title, body, scopeType, scopeId,
+          runId: scopeType === "run" ? scopeId : undefined,
+          taskId: scopeType === "task" ? scopeId : undefined,
+          tags: parsed.flags.get("tag"), status: flag("status"), supersededBy: flag("superseded-by"),
+          sourceEntryIds, manualSource: has("from-manual") ? { title, content: body } : undefined,
+        }));
+        break;
+      }
+      case "profile":
+        if (arg !== "list" && !flag("key")?.trim()) return bad("Missing --key");
+        if (arg === "set" && flag("value") === undefined) return bad("Missing --value");
+        result = await client.memoryProfile(schemas.memory_profile.params.parse({
+          schemaVersion, action: arg, scope: flag("scope"), key: flag("key"), value: flag("value"),
+          sourceEntryIds, expiresAt: flag("expires-at"), includeExpired: has("include-expired"),
+        }));
+        break;
+      case "sql":
+        result = await client.memoryQuerySql(schemas.memory_query_sql.params.parse({
+          schemaVersion, sql: arg, params: parsed.flags.get("param"),
+          maxRows: number("max-rows"), timeoutMs: number("timeout"),
+        }));
+        break;
+    }
+    out((!has("json") && result && "contentMd" in result ? result.contentMd : JSON.stringify(result, null, has("json") ? 0 : 2)) + "\n");
+    return 0;
+  } catch (error) {
+    if (error instanceof ZodError) return bad(error.message);
+    throw error;
+  } finally {
+    await client.close();
   }
 }
 
@@ -618,6 +778,7 @@ async function handleDoctor(
 
   let hostInfo = null;
   let workers = null;
+  let tokenOptimizer: TokenOptimizerEngineStatus | null = null;
   let hostError: string | null = null;
 
   const client = makeHostClient(false);
@@ -625,10 +786,20 @@ async function handleDoctor(
     hostInfo = await client.hostInfo();
     const listRes = await client.listWorkers({ refresh: true });
     workers = listRes.workers;
+    try {
+      const usageRes = await client.usageSummary({ limit: 1 });
+      tokenOptimizer = usageRes.engine;
+    } catch {
+      // Non-fatal: fall back to local detection below.
+    }
   } catch (err) {
     hostError = err instanceof Error ? err.message : String(err);
   } finally {
     await client.close();
+  }
+
+  if (!tokenOptimizer) {
+    tokenOptimizer = detectTokenOptimizerEngineForCli(loadedConfig, env);
   }
 
   const report = {
@@ -639,6 +810,7 @@ async function handleDoctor(
     sqlite: sqliteCheck,
     proxy: proxyCheck,
     config: redacted,
+    tokenOptimizer,
     host: hostInfo
       ? { ok: true, ...hostInfo }
       : { ok: false, error: hostError },
@@ -680,6 +852,14 @@ async function handleDoctor(
   } else {
     lines.push(`  Host:              ERROR (${hostError ?? "failed to connect"})`);
   }
+
+  lines.push(
+    `  Token Optimizer:   ${
+      tokenOptimizer.available
+        ? `OK (repo=${tokenOptimizer.repoDir}, python=${tokenOptimizer.pythonPath})`
+        : `${tokenOptimizer.enabled ? "NOT INSTALLED" : "DISABLED"} (${tokenOptimizer.reason ?? "clone alexgreensh/token-optimizer to ~/.zimo/tools/token-optimizer"})`
+    }`,
+  );
 
   if (workers && workers.length > 0) {
     lines.push("", "Workers:");
@@ -1379,4 +1559,481 @@ async function handleChat(
   }
 
   return 0;
+}
+
+const WORKER_DASHBOARD_META: Record<
+  WorkerName,
+  { runtime: "antigravity" | "codex" | "claude" | "grok"; port: number; rollup: string }
+> = {
+  agy: { runtime: "antigravity", port: 24847, rollup: "antigravity-rollup" },
+  codex: { runtime: "codex", port: 24843, rollup: "collect" },
+  claude: { runtime: "claude", port: 24842, rollup: "collect" },
+  grok: { runtime: "grok", port: 24848, rollup: "grok-rollup" },
+};
+
+function expandHomeCli(inputPath: string): string {
+  const trimmed = inputPath.trim();
+  if (trimmed === "~") return os.homedir();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+function resolveTokenOptimizerMeasurePath(repoDir: string): string | null {
+  for (const candidate of [
+    path.join(repoDir, "skills", "token-optimizer", "scripts", "measure.py"),
+    path.join(repoDir, "scripts", "measure.py"),
+  ]) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function locateTokenOptimizerForCli(
+  loadedConfig: LoadedZimoConfig,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  const candidates: string[] = [];
+  if (loadedConfig.config.tokenOptimizer?.repoDir) {
+    candidates.push(path.resolve(expandHomeCli(loadedConfig.config.tokenOptimizer.repoDir)));
+  }
+  if (env["TOKEN_OPTIMIZER_DIR"]?.trim()) {
+    candidates.push(path.resolve(expandHomeCli(env["TOKEN_OPTIMIZER_DIR"])));
+  }
+  candidates.push(path.join(loadedConfig.zimoHome, "tools", "token-optimizer"));
+  candidates.push(path.join(os.homedir(), ".claude", "token-optimizer"));
+  candidates.push(path.join(os.homedir(), ".claude", "skills", "token-optimizer"));
+
+  for (const candidate of candidates) {
+    if (resolveTokenOptimizerMeasurePath(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function isUsablePythonCli(binPath: string): boolean {
+  if (binPath.replace(/\//g, "\\").toLowerCase().includes("\\windowsapps\\python")) {
+    return false;
+  }
+  try {
+    const out = execFileSync(binPath, ["--version"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      timeout: 3_000,
+    });
+    return /Python 3\./i.test(out);
+  } catch {
+    return false;
+  }
+}
+
+function locatePythonForCli(
+  loadedConfig: LoadedZimoConfig,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  for (const direct of [
+    loadedConfig.config.tokenOptimizer?.pythonPath,
+    env["TOKEN_OPTIMIZER_PYTHON"]?.trim(),
+  ]) {
+    if (direct && isUsablePythonCli(direct)) {
+      return direct;
+    }
+  }
+  const locator = process.platform === "win32" ? "where.exe" : "which";
+  for (const name of ["python", "python3"]) {
+    try {
+      const raw = execFileSync(locator, [name], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+        timeout: 3_000,
+      });
+      for (const line of raw.split(/\r?\n/)) {
+        const match = line.trim();
+        if (match && fs.existsSync(match) && isUsablePythonCli(match)) {
+          return match;
+        }
+      }
+    } catch {
+      // Try next name.
+    }
+  }
+  return null;
+}
+
+function detectTokenOptimizerEngineForCli(
+  loadedConfig: LoadedZimoConfig,
+  env: NodeJS.ProcessEnv,
+): TokenOptimizerEngineStatus {
+  const enabled = loadedConfig.config.tokenOptimizer?.enabled !== false;
+  const repoDir = enabled ? locateTokenOptimizerForCli(loadedConfig, env) : null;
+  const pythonPath = enabled ? locatePythonForCli(loadedConfig, env) : null;
+  if (!enabled) {
+    return { available: false, enabled: false, repoDir: null, pythonPath: null, reason: "disabled" };
+  }
+  if (!repoDir) {
+    return {
+      available: false,
+      enabled: true,
+      repoDir: null,
+      pythonPath,
+      reason: "token-optimizer repo not found (expected ~/.zimo/tools/token-optimizer or TOKEN_OPTIMIZER_DIR)",
+    };
+  }
+  if (!pythonPath) {
+    return {
+      available: false,
+      enabled: true,
+      repoDir,
+      pythonPath: null,
+      reason: "Python 3 executable not found (set TOKEN_OPTIMIZER_PYTHON)",
+    };
+  }
+  return { available: true, enabled: true, repoDir, pythonPath, reason: null };
+}
+
+function hasAntigravityConsentCli(env: NodeJS.ProcessEnv): boolean {
+  const home = env["TOKEN_OPTIMIZER_ANTIGRAVITY_HOME"]?.trim()
+    ? path.resolve(expandHomeCli(env["TOKEN_OPTIMIZER_ANTIGRAVITY_HOME"]))
+    : path.join(os.homedir(), ".gemini");
+  const cfgPath = path.join(home, "token-optimizer", "config.json");
+  if (!fs.existsSync(cfgPath)) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as Record<string, unknown>;
+    return Boolean(parsed["antigravity_consent"] && parsed["enterprise_consent_shown"] !== false);
+  } catch {
+    return false;
+  }
+}
+
+function isPortReachable(port: number, host = "127.0.0.1", timeoutMs = 400): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ port, host });
+    const done = (ok: boolean) => {
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("connect", () => done(true));
+    socket.once("timeout", () => done(false));
+    socket.once("error", () => done(false));
+  });
+}
+
+function openUrlInBrowser(url: string): void {
+  try {
+    if (process.platform === "win32") {
+      const child = spawn("cmd.exe", ["/c", "start", "", url], {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      child.unref();
+    } else if (process.platform === "darwin") {
+      const child = spawn("open", [url], { detached: true, stdio: "ignore" });
+      child.unref();
+    } else {
+      const child = spawn("xdg-open", [url], { detached: true, stdio: "ignore" });
+      child.unref();
+    }
+  } catch {
+    // Non-fatal.
+  }
+}
+
+function formatNumOrDash(value: number | null | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "-";
+  return value.toLocaleString("en-US");
+}
+
+function formatUsdOrDash(value: number | null | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "-";
+  return `$${value.toFixed(4)}`;
+}
+
+function formatPctOrDash(value: number | null | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "-";
+  return `${(value * 100).toFixed(1)}%`;
+}
+
+function formatUsageSummaryTable(res: UsageSummaryResult): string {
+  const lines: string[] = [
+    "Zimo ACP Usage & Cost Summary",
+    `  Generated:         ${res.generatedAt}`,
+    `  Token Optimizer:   ${
+      res.engine.available
+        ? `OK (${res.engine.repoDir})`
+        : `${res.engine.enabled ? "UNAVAILABLE" : "DISABLED"} (${res.engine.reason ?? "n/a"})`
+    }`,
+    `  Backfilled:        ${res.backfilledCount}`,
+    "",
+    `Totals: executions=${res.totals.executions} (ok=${res.totals.succeeded}, fail=${res.totals.failed}, cancel=${res.totals.cancelled}) | activeMs=${res.totals.activeMs}`,
+    `  Tokens:  in=${formatNumOrDash(res.totals.inputTokens)}  out=${formatNumOrDash(res.totals.outputTokens)}  cacheRead=${formatNumOrDash(res.totals.cacheReadTokens)}  reasoning=${formatNumOrDash(res.totals.reasoningTokens)}  cacheHit=${formatPctOrDash(res.totals.cacheHitRate)}`,
+    `  Cost:    total=${formatUsdOrDash(res.totals.costUsd)} (measured=${formatUsdOrDash(res.totals.measuredCostUsd)}, est=${formatUsdOrDash(res.totals.estimatedCostUsd)}) | coverage=${res.totals.withCost}/${res.totals.executions}`,
+    `  Quality: avg=${res.totals.avgQualityScore !== null ? res.totals.avgQualityScore.toFixed(1) : "-"} (${res.totals.withQuality}/${res.totals.executions} scored)`,
+    "",
+    "By ACP Worker:",
+  ];
+
+  for (const w of res.byWorker) {
+    const costLabel =
+      w.costUsd === null
+        ? "-"
+        : `${formatUsdOrDash(w.costUsd)}${w.withEstimatedCost > 0 && w.withMeasuredCost === 0 ? " (est)" : w.withEstimatedCost > 0 ? " (mix)" : ""}`;
+    const qualityLabel =
+      w.avgQualityScore !== null
+        ? `${w.avgQualityScore.toFixed(1)}${w.latestGrade ? ` (${w.latestGrade})` : ""}`
+        : "-";
+    lines.push(
+      `  - ${w.worker.padEnd(7)} runs=${String(w.executions).padEnd(3)} in=${formatNumOrDash(w.inputTokens).padEnd(9)} out=${formatNumOrDash(w.outputTokens).padEnd(7)} cacheR=${formatNumOrDash(w.cacheReadTokens).padEnd(9)} hit=${formatPctOrDash(w.cacheHitRate).padEnd(6)} cost=${costLabel.padEnd(14)} q=${qualityLabel.padEnd(9)} port=:${w.dashboardPort}${w.models.length > 0 ? ` models=[${w.models.join(", ")}]` : ""}`,
+    );
+  }
+
+  if (res.recentExecutions.length > 0) {
+    lines.push("", "Recent Executions (up to 15):");
+    for (const item of res.recentExecutions.slice(0, 15)) {
+      const u = item.usage;
+      const costStr =
+        u?.costUsd != null
+          ? `${formatUsdOrDash(u.costUsd)}${u.costEstimated ? " est" : ""}`
+          : "-";
+      const qStr =
+        u?.qualityScore != null
+          ? `${u.qualityScore.toFixed(1)}${u.qualityGrade ? `/${u.qualityGrade}` : ""}`
+          : "-";
+      lines.push(
+        `  - ${item.dispatchId.slice(0, 14)} ${item.worker.padEnd(6)} ${item.transport.padEnd(10)} ${item.status.padEnd(9)} in=${formatNumOrDash(u?.inputTokens).padEnd(8)} out=${formatNumOrDash(u?.outputTokens).padEnd(6)} cacheR=${formatNumOrDash(u?.cacheReadTokens).padEnd(8)} cost=${costStr.padEnd(12)} q=${qStr.padEnd(7)} ${item.model ?? ""}`.trimEnd(),
+      );
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
+async function handleUsageDashboard(
+  loadedConfig: LoadedZimoConfig,
+  parsed: ParsedArgs,
+  env: NodeJS.ProcessEnv,
+  jsonOutput: boolean,
+  writeOut: (s: string) => void,
+  writeErr: (s: string) => void,
+): Promise<number> {
+  const rawWorker = getFlag(parsed, "worker") ?? "claude";
+  const workerParsed = WorkerNameSchema.safeParse(rawWorker);
+  if (!workerParsed.success) {
+    writeErr(`Invalid --worker "${rawWorker}". Use agy, codex, claude, or grok.\n`);
+    return 2;
+  }
+  const worker = workerParsed.data;
+  const meta = WORKER_DASHBOARD_META[worker];
+  const url = `http://127.0.0.1:${meta.port}/token-optimizer`;
+  const noOpen = parsed.booleans.has("no-open");
+  const grantConsent = parsed.booleans.has("grant-consent");
+
+  if (await isPortReachable(meta.port)) {
+    if (!noOpen) openUrlInBrowser(url);
+    const payload = {
+      ok: true,
+      worker,
+      runtime: meta.runtime,
+      port: meta.port,
+      url,
+      alreadyRunning: true,
+      started: false,
+      requiresConsent: false,
+      message: `Dashboard for ${worker} (${meta.runtime}) is already running at ${url}`,
+    };
+    writeOut(jsonOutput ? `${JSON.stringify(payload, null, 2)}\n` : `${payload.message}\n`);
+    return 0;
+  }
+
+  const engine = detectTokenOptimizerEngineForCli(loadedConfig, env);
+  if (!engine.available || !engine.repoDir || !engine.pythonPath) {
+    const payload = {
+      ok: false,
+      worker,
+      runtime: meta.runtime,
+      port: meta.port,
+      url,
+      alreadyRunning: false,
+      started: false,
+      requiresConsent: false,
+      message: engine.reason ?? "token-optimizer engine unavailable",
+    };
+    if (jsonOutput) writeOut(`${JSON.stringify(payload, null, 2)}\n`);
+    else writeErr(`${payload.message}\n`);
+    return 1;
+  }
+
+  const measurePath = resolveTokenOptimizerMeasurePath(engine.repoDir)!;
+  const childEnv: NodeJS.ProcessEnv = {
+    ...env,
+    TOKEN_OPTIMIZER_RUNTIME: meta.runtime,
+    PYTHONUTF8: "1",
+    PYTHONIOENCODING: "utf-8",
+  };
+
+  if (worker === "agy" && !hasAntigravityConsentCli(env)) {
+    if (!grantConsent) {
+      const payload = {
+        ok: false,
+        worker,
+        runtime: meta.runtime,
+        port: meta.port,
+        url,
+        alreadyRunning: false,
+        started: false,
+        requiresConsent: true,
+        message:
+          "Antigravity native dashboard rollup requires R20 consent in ~/.gemini/token-optimizer/config.json. Re-run with --grant-consent to grant it (no global CLI hooks will be installed).",
+      };
+      if (jsonOutput) writeOut(`${JSON.stringify(payload, null, 2)}\n`);
+      else writeErr(`${payload.message}\n`);
+      return 1;
+    }
+    try {
+      execFileSync(engine.pythonPath, [measurePath, "consent", "--grant"], {
+        env: childEnv,
+        stdio: "ignore",
+        windowsHide: true,
+        timeout: 15_000,
+      });
+    } catch (err) {
+      const msg = `Failed to grant Antigravity consent: ${err instanceof Error ? err.message : String(err)}`;
+      if (jsonOutput) writeOut(`${JSON.stringify({ ok: false, worker, runtime: meta.runtime, port: meta.port, url, message: msg }, null, 2)}\n`);
+      else writeErr(`${msg}\n`);
+      return 1;
+    }
+  }
+
+  // Run non-fatal rollup so dashboard shows fresh local session data.
+  try {
+    execFileSync(engine.pythonPath, [measurePath, meta.rollup, "--quiet"], {
+      env: childEnv,
+      stdio: "ignore",
+      windowsHide: true,
+      timeout: 60_000,
+    });
+  } catch {
+    // Non-fatal: dashboard can still render existing history.
+  }
+
+  const proc = spawn(
+    engine.pythonPath,
+    [measurePath, "dashboard", "--serve", "--port", String(meta.port), "--host", "127.0.0.1"],
+    {
+      env: childEnv,
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    },
+  );
+  proc.unref();
+
+  let live = false;
+  const deadline = Date.now() + 6_000;
+  while (Date.now() < deadline) {
+    if (await isPortReachable(meta.port)) {
+      live = true;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+
+  if (live && !noOpen) {
+    openUrlInBrowser(url);
+  }
+
+  const payload = {
+    ok: live,
+    worker,
+    runtime: meta.runtime,
+    port: meta.port,
+    url,
+    alreadyRunning: false,
+    started: live,
+    requiresConsent: false,
+    message: live
+      ? `Started ${worker} (${meta.runtime}) token-optimizer dashboard at ${url}`
+      : `Spawned ${worker} (${meta.runtime}) dashboard process, but port ${meta.port} did not become reachable within 6s.`,
+  };
+  if (jsonOutput) writeOut(`${JSON.stringify(payload, null, 2)}\n`);
+  else writeOut(`${payload.message}\n`);
+  return live ? 0 : 1;
+}
+
+async function handleUsage(
+  makeHostClient: (privilegedCli: boolean) => HostRpcClient,
+  loadedConfig: LoadedZimoConfig,
+  restArgs: readonly string[],
+  parsed: ParsedArgs,
+  env: NodeJS.ProcessEnv,
+  jsonOutput: boolean,
+  writeOut: (s: string) => void,
+  writeErr: (s: string) => void,
+): Promise<number> {
+  if (restArgs[0] === "dashboard") {
+    return await handleUsageDashboard(
+      loadedConfig,
+      parsed,
+      env,
+      jsonOutput,
+      writeOut,
+      writeErr,
+    );
+  }
+
+  const rawWorker = getFlag(parsed, "worker");
+  let worker: WorkerName | undefined;
+  if (rawWorker) {
+    const wp = WorkerNameSchema.safeParse(rawWorker);
+    if (!wp.success) {
+      writeErr(`Invalid --worker "${rawWorker}". Use agy, codex, claude, or grok.\n`);
+      return 2;
+    }
+    worker = wp.data;
+  }
+
+  const runId = getFlag(parsed, "run");
+  const taskId = getFlag(parsed, "task");
+  const rawDays = getFlag(parsed, "days");
+  const sinceDays = rawDays ? Number.parseInt(rawDays, 10) : undefined;
+  if (rawDays !== undefined && (!Number.isInteger(sinceDays) || sinceDays! < 1 || sinceDays! > 365)) {
+    writeErr(`Invalid --days "${rawDays}". Must be an integer between 1 and 365.\n`);
+    return 2;
+  }
+  const rawLimit = getFlag(parsed, "limit");
+  const limit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
+  if (rawLimit !== undefined && (!Number.isInteger(limit) || limit! < 1 || limit! > 500)) {
+    writeErr(`Invalid --limit "${rawLimit}". Must be an integer between 1 and 500.\n`);
+    return 2;
+  }
+  const backfill = parsed.booleans.has("backfill");
+
+  const client = makeHostClient(false);
+  try {
+    const summary = await client.usageSummary({
+      ...(worker ? { worker } : {}),
+      ...(runId ? { runId } : {}),
+      ...(taskId ? { taskId } : {}),
+      ...(sinceDays !== undefined ? { sinceDays } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(backfill ? { backfill: true } : {}),
+    });
+    if (jsonOutput) {
+      writeOut(`${JSON.stringify(summary, null, 2)}\n`);
+    } else {
+      writeOut(formatUsageSummaryTable(summary));
+    }
+    return 0;
+  } finally {
+    await client.close();
+  }
 }

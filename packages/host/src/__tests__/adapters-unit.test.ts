@@ -513,6 +513,8 @@ describe("NDJSON, usage, and event parsing", () => {
       inputTokens: 17948,
       outputTokens: 9,
       cacheTokens: 3840,
+      cacheReadTokens: 3840,
+      cacheCreationTokens: 0,
       costUsd: null,
       source: "worker_cli",
       reason: null,
@@ -532,6 +534,8 @@ describe("NDJSON, usage, and event parsing", () => {
       inputTokens: 1200,
       outputTokens: 350,
       cacheTokens: 1000,
+      cacheReadTokens: 800,
+      cacheCreationTokens: 200,
       costUsd: 0.0125,
       source: "worker_cli",
       reason: null,
@@ -804,5 +808,61 @@ rl.on("line", async (line) => {
     expect(codexAcp?.resolvedPath).toContain("codex-acp");
     expect(claudeAcp?.resolvedPath).toContain("@agentclientprotocol");
     expect(claudeAcp?.resolvedPath).toContain("claude-agent-acp");
+  });
+
+  it("extracts Grok cachedReadTokens, cacheCreationTokens, reasoningTokens, and costUsdTicks with incomplete scrubbing", async () => {
+    const { extractUsageFromObject, mergeUsage } = await import("../adapters/process-utils.js");
+    const complete = extractUsageFromObject(
+      {
+        usage: {
+          inputTokens: 25519,
+          outputTokens: 10621,
+          cachedReadTokens: 1152,
+          cacheCreationTokens: 64,
+          reasoningTokens: 5359,
+          costUsdTicks: 384322400,
+        },
+      },
+      "worker_cli",
+    );
+    expect(complete).toMatchObject({
+      inputTokens: 25519,
+      outputTokens: 10621,
+      cacheReadTokens: 1152,
+      cacheCreationTokens: 64,
+      cacheTokens: 1216,
+      reasoningTokens: 5359,
+      costSource: "grok_cost_usd_ticks",
+      costEstimated: false,
+    });
+    expect(complete?.costUsd).toBeCloseTo(0.03843224, 8);
+
+    const incomplete = extractUsageFromObject(
+      {
+        usage: {
+          inputTokens: 1000,
+          outputTokens: 200,
+          costUsdTicks: 999999999,
+          usageIsIncomplete: true,
+        },
+      },
+      "worker_cli",
+    );
+    expect(incomplete?.costUsd).toBeNull();
+    expect(incomplete?.costSource).toBeUndefined();
+
+    const merged = mergeUsage(complete, {
+      inputTokens: null,
+      outputTokens: null,
+      cacheTokens: null,
+      costUsd: null,
+      source: "token_optimizer",
+      reason: null,
+      qualityScore: 92,
+      qualityGrade: "S",
+    });
+    expect(merged?.costUsd).toBeCloseTo(0.03843224, 8);
+    expect(merged?.reasoningTokens).toBe(5359);
+    expect(merged?.qualityGrade).toBe("S");
   });
 });

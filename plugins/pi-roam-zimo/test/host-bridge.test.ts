@@ -147,6 +147,19 @@ it("completes host.info -> list_workers -> plan -> WAITING_USER -> unprivileged 
 	assert.equal(trace.usageCoverage.totalExecutions, 2);
 	assert.equal(trace.usageCoverage.withTokens, 0);
 	assert.equal(trace.usageCoverage.totalInputTokens, null);
+
+	// usage_summary RPC works over the stdio bridge and disables token-optimizer under --mock-workers.
+	const summary = (await bridge.call("usage_summary", { limit: 20 })) as {
+		engine: { available: boolean; enabled: boolean };
+		totals: { executions: number; costUsd: number | null };
+		byWorker: Array<{ worker: string; dashboardPort: number }>;
+	};
+	assert.equal(summary.engine.available, false);
+	assert.equal(summary.engine.enabled, false);
+	assert.equal(summary.totals.executions, 2);
+	assert.equal(summary.totals.costUsd, null);
+	assert.equal(summary.byWorker.length, 4);
+	assert.equal(summary.byWorker.find((w) => w.worker === "grok")?.dashboardPort, 24848);
 });
 
 it("reads eval reports from evalReportsDir cleanly", () => {

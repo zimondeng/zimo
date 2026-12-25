@@ -85,11 +85,11 @@ describe("HostService core control plane", () => {
     return { rootDir, zimoHome, workspace, outsideDir, host };
   }
 
-  it("initializes 7-table WAL SQLite schema with executions.transport column", async () => {
+  it("initializes WAL SQLite schema with executions.transport column", async () => {
     const { host, workspace } = setupEnv();
     const tables = host.db.raw
       .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT GLOB 'memory_*_fts_*' ORDER BY name",
       )
       .all() as Array<{ name: string }>;
 
@@ -98,6 +98,10 @@ describe("HostService core control plane", () => {
       "artifacts",
       "events",
       "executions",
+      "memory_brief_cache",
+      "memory_entries",
+      "memory_notes",
+      "memory_profiles",
       "runs",
       "sessions",
       "tasks",

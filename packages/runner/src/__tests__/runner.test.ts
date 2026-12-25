@@ -15,6 +15,7 @@ import {
   PiRunner,
   assertRunnerToolBoundary,
   buildRunnerTools,
+  buildRunnerSystemPrompt,
   checkProxyEnvironment,
   createScriptedRunnerStreamFn,
   getLastToolResultJson,
@@ -27,6 +28,17 @@ import {
   runZimoCli,
   type HostClientOptions,
 } from "../index.js";
+
+const unusedMemoryMethods = {
+  memorySearch: async () => { throw new Error("Unexpected memorySearch"); },
+  memoryRead: async () => { throw new Error("Unexpected memoryRead"); },
+  memoryGetBrief: async () => { throw new Error("Unexpected memoryGetBrief"); },
+  memoryUpsertNote: async () => { throw new Error("Unexpected memoryUpsertNote"); },
+  memoryProfile: async () => { throw new Error("Unexpected memoryProfile"); },
+  memoryQuerySql: async () => { throw new Error("Unexpected memoryQuerySql"); },
+  memoryBackfill: async () => { throw new Error("Unexpected memoryBackfill"); },
+  memoryStats: async () => { throw new Error("Unexpected memoryStats"); },
+};
 
 const tempDirs: string[] = [];
 
@@ -590,6 +602,25 @@ describe("Runner tool security boundary", () => {
     expect(names).not.toContain("decide_approval");
     expect(names).not.toContain("bash");
     expect(names).not.toContain("write_file");
+  });
+
+  it("opts in to exactly four read-only memory tools", () => {
+    const options = { enableMemoryTools: true };
+    const tools = buildRunnerTools(new HostClient(), options);
+    expect(tools.map(tool => tool.name)).toEqual([
+      ...RUNNER_TOOL_METHODS, "memory_search", "memory_read", "memory_get_brief", "memory_query_sql",
+    ]);
+    expect(() => assertRunnerToolBoundary(tools, options)).not.toThrow();
+    expect(() => assertRunnerToolBoundary(tools)).toThrow();
+    expect(() => assertRunnerToolBoundary(tools.slice(1), options)).toThrow();
+    for (const name of ["decide_approval", "memory_upsert_note", "memory_profile", "memory_backfill"]) {
+      expect(() => assertRunnerToolBoundary([{ ...tools[0]!, name }, ...tools.slice(1)], options)).toThrow(name);
+    }
+    const prompt = buildRunnerSystemPrompt({ ...options, memoryBrief: "x".repeat(2000) });
+    expect(prompt).toContain("memory_search");
+    expect(prompt).toContain("## Memory (L0)");
+    expect(prompt.slice(prompt.indexOf("## Memory"))).toHaveLength(1200);
+    expect(buildRunnerSystemPrompt({ memoryBrief: "  " })).not.toContain("Memory (L0)");
   });
 
   it("rejects unauthorized or CLI-only tools via assertRunnerToolBoundary", () => {
@@ -1552,6 +1583,43 @@ describe("zimo CLI (doctor, direct plan-then-code + approve + continue, trace)",
       readResult: async () => {
         throw new Error("unexpected");
       },
+      ...unusedMemoryMethods,
+      usageSummary: async () => ({
+        generatedAt: new Date().toISOString(),
+        engine: {
+          available: false,
+          enabled: false,
+          repoDir: null,
+          pythonPath: null,
+          reason: "disabled",
+        },
+        totals: {
+          executions: 0,
+          succeeded: 0,
+          failed: 0,
+          cancelled: 0,
+          withTokens: 0,
+          withCache: 0,
+          withCost: 0,
+          withMeasuredCost: 0,
+          withEstimatedCost: 0,
+          withQuality: 0,
+          inputTokens: null,
+          outputTokens: null,
+          cacheReadTokens: null,
+          cacheCreationTokens: null,
+          reasoningTokens: null,
+          cacheHitRate: null,
+          costUsd: null,
+          measuredCostUsd: null,
+          estimatedCostUsd: null,
+          avgQualityScore: null,
+          activeMs: 0,
+        },
+        byWorker: [],
+        recentExecutions: [],
+        backfilledCount: 0,
+      }),
       waitForDispatch: async (dispatchId, opts) => {
         const start = Date.now();
         await new Promise((resolve) => setTimeout(resolve, 200));
@@ -1637,4 +1705,176 @@ describe("zimo CLI (doctor, direct plan-then-code + approve + continue, trace)",
     const [a, b] = timeline;
     expect(Math.max(a!.start, b!.start)).toBeLessThan(Math.min(a!.end, b!.end));
   });
+
+  it("supports zimo usage (--backfill, --json, table) and surfaces tokenOptimizer in zimo doctor", async () => {
+    const zimoHome = createTempDir("zimo-usage-cli-");
+    let capturedParams: unknown = null;
+    const makeFakeUsageClient = () => ({
+      ...unusedMemoryMethods,
+      privilegedCli: false,
+      hostInfo: async () => ({
+        protocolVersion: 1 as const,
+        hostImpl: "ts" as const,
+        zimoHome,
+        allowedWorkspaces: [],
+      }),
+      listWorkers: async () => ({ workers: [] }),
+      createTask: async () => { throw new Error("unexpected"); },
+      requestApproval: async () => { throw new Error("unexpected"); },
+      decideApproval: async () => { throw new Error("unexpected"); },
+      dispatchTask: async () => { throw new Error("unexpected"); },
+      queryTask: async () => ({ task: null, executions: [], approvals: [], latestApproval: null, artifacts: [] }),
+      messageWorker: async () => { throw new Error("unexpected"); },
+      cancelTask: async () => { throw new Error("unexpected"); },
+      readResult: async () => { throw new Error("unexpected"); },
+      waitForDispatch: async () => { throw new Error("unexpected"); },
+      onEvent: () => () => {},
+      close: async () => {},
+      usageSummary: async (params?: unknown) => {
+        capturedParams = params;
+        return {
+          generatedAt: "2026-12-25T00:00:00.000Z",
+          engine: {
+            available: true,
+            enabled: true,
+            repoDir: "C:/Users/Administrator/.zimo/tools/token-optimizer",
+            pythonPath: "python",
+            reason: null,
+          },
+          totals: {
+            executions: 1,
+            succeeded: 1,
+            failed: 0,
+            cancelled: 0,
+            withTokens: 1,
+            withCache: 1,
+            withCost: 1,
+            withMeasuredCost: 1,
+            withEstimatedCost: 0,
+            withQuality: 1,
+            inputTokens: 25519,
+            outputTokens: 10621,
+            cacheReadTokens: 1152,
+            cacheCreationTokens: 0,
+            reasoningTokens: 5359,
+            cacheHitRate: 1152 / 25519,
+            costUsd: 0.03843224,
+            measuredCostUsd: 0.03843224,
+            estimatedCostUsd: null,
+            avgQualityScore: 92,
+            activeMs: 121685,
+          },
+          byWorker: [
+            {
+              executions: 1,
+              succeeded: 1,
+              failed: 0,
+              cancelled: 0,
+              withTokens: 1,
+              withCache: 1,
+              withCost: 1,
+              withMeasuredCost: 1,
+              withEstimatedCost: 0,
+              withQuality: 1,
+              inputTokens: 25519,
+              outputTokens: 10621,
+              cacheReadTokens: 1152,
+              cacheCreationTokens: 0,
+              reasoningTokens: 5359,
+              cacheHitRate: 1152 / 25519,
+              costUsd: 0.03843224,
+              measuredCostUsd: 0.03843224,
+              estimatedCostUsd: null,
+              avgQualityScore: 92,
+              activeMs: 121685,
+              worker: "grok" as const,
+              runtime: "grok" as const,
+              dashboardPort: 24848,
+              models: ["grok/grok-4.7@500k"],
+              latestGrade: "S" as const,
+            },
+          ],
+          recentExecutions: [],
+          backfilledCount: 1,
+        };
+      },
+    });
+
+    const invoke = async (args: string[]) => {
+      let out = "";
+      let err = "";
+      const code = await runZimoCli(args, {
+        env: { ZIMO_HOME: zimoHome },
+        stdout: { write: (s) => { out += String(s); return true; } },
+        stderr: { write: (s) => { err += String(s); return true; } },
+        createHostClient: makeFakeUsageClient,
+      });
+      return { code, out, err };
+    };
+
+    const jsonRes = await invoke(["usage", "--worker", "grok", "--days", "30", "--backfill", "--json"]);
+    expect(jsonRes.code).toBe(0);
+    expect(capturedParams).toEqual({ worker: "grok", sinceDays: 30, backfill: true });
+    const parsed = JSON.parse(jsonRes.out) as { backfilledCount: number; totals: { measuredCostUsd: number } };
+    expect(parsed.backfilledCount).toBe(1);
+    expect(parsed.totals.measuredCostUsd).toBeCloseTo(0.03843224, 8);
+
+    const textRes = await invoke(["usage"]);
+    expect(textRes.code).toBe(0);
+    expect(textRes.out).toContain("Zimo ACP Usage & Cost Summary");
+    expect(textRes.out).toContain("grok");
+    expect(textRes.out).toContain("$0.0384");
+
+    const docRes = await invoke(["doctor", "--json"]);
+    expect(docRes.code).toBe(0);
+    const doc = JSON.parse(docRes.out) as { tokenOptimizer: { available: boolean } };
+    expect(doc.tokenOptimizer.available).toBe(true);
+  });
+});
+
+describe("zimo memory CLI", () => {
+  it("persists notes and profiles across real mock-worker Host processes", async () => {
+    const home = createTempDir("zimo-memory-cli-");
+    const cli = async (args: string[], expected = 0) => {
+      let output = "";
+      let error = "";
+      const code = await runZimoCli(["memory", ...args, "--zimo-home", home, "--mock-workers", "--json"], {
+        stdout: { write: chunk => { output += String(chunk); return true; } },
+        stderr: { write: chunk => { error += String(chunk); return true; } },
+      });
+      expect(code, error || output).toBe(expected);
+      return output && JSON.parse(output);
+    };
+    expect(await cli(["stats"])).toMatchObject({ l2Total: 0 });
+    expect(await cli(["backfill", "--dry-run", "--limit", "1"])).toMatchObject({ dryRun: true });
+    expect(await cli(["backfill"])).toMatchObject({ dryRun: false, inserted: 0 });
+    const file = path.join(home, "note.md");
+    fs.writeFileSync(file, "\uFEFFRun vitest");
+    const noteArgs = ["note", "upsert", "--slug", "checks", "--category", "rule", "--title", "Checks"];
+    const { note } = await cli([...noteArgs, "--body-file", file, "--from-manual", "--tag", "a", "--tag", "b"]);
+    expect(note).toMatchObject({ body: "Run vitest", tags: ["a", "b"] });
+    const id = note.sourceEntryIds[0];
+    expect(await cli(["profile", "set", "--key", "style", "--value", "concise", "--source", id])).toMatchObject({
+      profile: { value: "concise" },
+    });
+    expect((await cli(["profile", "list"])).profiles).toHaveLength(1);
+    const brief = await cli(["brief"]);
+    expect(brief.contentMd).toContain("concise");
+    expect(brief.contentMd).toContain("Run vitest");
+    expect((await cli(["search", "vitest", "--layer", "l1"])).hits[0].sourceEntryIds).toEqual([id]);
+    expect((await cli(["read", "--entry", id])).entries[0].content).toBe("Run vitest");
+    expect(await cli(["sql", "SELECT content FROM memory_entries WHERE entry_id = ?", "--param", id]))
+      .toMatchObject({ rows: [{ content: "Run vitest" }] });
+    expect(await cli(["sql", "DELETE FROM memory_entries"], 1)).toMatchObject({ errorCode: "INVALID_PARAMS" });
+    await cli(["read", "--limit", "0"], 2);
+    await cli([...noteArgs, "--body", "text"], 2);
+    await cli([...noteArgs, "--body", "text", "--from-manual", "--source", id], 2);
+    await cli(["profile", "delete"], 2);
+    await cli(["profile", "delete", "--key"], 2);
+    expect((await cli(["profile", "get", "--key", "style"])).profile.value).toBe("concise");
+    expect((await cli(["profile", "delete", "--key", "style"])).deleted).toBe(true);
+    await cli([...noteArgs, "--body", "Use scoped vitest", "--scope", "task", "--scope-id", "t1", "--source", id]);
+    expect((await cli(["brief", "--task", "t1", "--no-global"])).contentMd).toContain("Use scoped vitest");
+    expect((await cli(["search", "vitest", "--task", "t1", "--layer", "l1"])).hits).toHaveLength(1);
+  }, 30_000);
 });

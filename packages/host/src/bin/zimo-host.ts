@@ -155,6 +155,7 @@ async function main(): Promise<void> {
     zimoHome: args.zimoHome,
     allowedWorkspaces: mergedAllowedWorkspaces,
     adapters,
+    tokenOptimizer: args.mockWorkers ? false : config?.tokenOptimizer,
     ...(config?.defaults?.timeoutMs !== undefined
       ? { defaultTimeoutMs: config.defaults.timeoutMs }
       : {}),

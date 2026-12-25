@@ -134,6 +134,18 @@ export default defineFacet((host) => {
 				}
 
 				const evalReports = b.readEvalReports();
+				let memoryStats: unknown;
+				try {
+					memoryStats = await b.call("memory_stats", {});
+				} catch {
+					memoryStats = null;
+				}
+				let usageSummary: unknown = null;
+				try {
+					usageSummary = await b.call("usage_summary", { limit: 100 });
+				} catch {
+					usageSummary = null;
+				}
 				return asJson({
 					hostInfo,
 					workers,
@@ -142,6 +154,8 @@ export default defineFacet((host) => {
 					approvals,
 					artifacts,
 					evalReports,
+					memoryStats,
+					usageSummary,
 					error,
 				});
 			};
@@ -175,8 +189,27 @@ export default defineFacet((host) => {
 				readPlan: async ({ locator }) => asJson(bridge().readPlanFile(locator)),
 				readTrace: async ({ runId }) => asJson(bridge().readTraceSummary(runId)),
 				readEvalReports: async () => asJson(bridge().readEvalReports()),
+				getMemoryStats: async () => asJson(await bridge().call("memory_stats", {})),
+				searchMemory: async (params) => asJson(await bridge().call("memory_search", params)),
+				readMemory: async (params) => asJson(await bridge().call("memory_read", params)),
+				getMemoryBrief: async (params) => asJson(await bridge().call("memory_get_brief", params)),
+				getUsageSummary: async ({ worker, runId, sinceDays, limit, backfill }) =>
+					asJson(
+						await bridge().call("usage_summary", {
+							...(worker ? { worker } : {}),
+							...(runId ? { runId } : {}),
+							...(sinceDays !== undefined ? { sinceDays } : {}),
+							...(limit !== undefined ? { limit } : {}),
+							...(backfill !== undefined ? { backfill } : {}),
+						}),
+					),
 
 				// Operate tick
+				backfillMemory: async (params) => asJson(await bridge().call("memory_backfill", params)),
+				upsertMemoryNote: async (params) => asJson(await bridge().call("memory_upsert_note", {
+					...params,
+					createdBy: "pi-roam:" + (caller.kind === "person" ? caller.person : caller.kind === "agent" ? caller.session : caller.kind),
+				})),
 				createTask: async ({ goal, workspace, runId, parentTaskId, constraints, acceptance }) =>
 					asJson(
 						await bridge().call("create_task", {
@@ -267,6 +300,12 @@ export default defineFacet((host) => {
 							...(dispatchId ? { dispatchId } : {}),
 							...(gracePeriodMs !== undefined ? { gracePeriodMs } : {}),
 							...(reason ? { reason } : {}),
+						}),
+					),
+				launchTokenOptimizerDashboard: async ({ worker, grantAntigravityConsent }) =>
+					asJson(
+						await bridge().launchTokenOptimizerDashboard(worker, {
+							grantAntigravityConsent,
 						}),
 					),
 

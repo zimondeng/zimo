@@ -1,3 +1,4 @@
+import * as memory from "./memory.js";
 import { z } from "zod";
 import {
   DEFAULT_CANCEL_GRACE_PERIOD_MS,
@@ -13,8 +14,9 @@ import {
   TaskStatusSchema,
   WorkerNameSchema,
   WorkerRoleSchema,
+  WorkerTransportSchema,
 } from "./enums.js";
-import { UsageSchema } from "./usage.js";
+import { QualityGradeSchema, UsageSchema } from "./usage.js";
 import { WorkerProbeResultSchema } from "./worker-adapter.js";
 
 export const ArtifactRefSchema = z.object({
@@ -341,6 +343,100 @@ export const ReadResultResultSchema = z.object({
 });
 export type ReadResultResult = z.infer<typeof ReadResultResultSchema>;
 
+// 11. usage_summary (read-only telemetry & token-optimizer rollup)
+export const TokenOptimizerRuntimeSchema = z.enum([
+  "antigravity",
+  "codex",
+  "claude",
+  "grok",
+]);
+export type TokenOptimizerRuntime = z.infer<typeof TokenOptimizerRuntimeSchema>;
+
+export const UsageSummaryParamsSchema = z.object({
+  schemaVersion: SchemaVersionSchema,
+  worker: WorkerNameSchema.optional(),
+  runId: z.string().min(1).optional(),
+  taskId: z.string().min(1).optional(),
+  sinceDays: z.number().int().min(1).max(365).optional(),
+  limit: z.number().int().min(1).max(500).optional(),
+  backfill: z.boolean().optional(),
+});
+export type UsageSummaryParams = z.infer<typeof UsageSummaryParamsSchema>;
+
+export const UsageAggregateMetricsSchema = z.object({
+  executions: z.number().int().nonnegative(),
+  succeeded: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  cancelled: z.number().int().nonnegative(),
+  withTokens: z.number().int().nonnegative(),
+  withCache: z.number().int().nonnegative(),
+  withCost: z.number().int().nonnegative(),
+  withMeasuredCost: z.number().int().nonnegative(),
+  withEstimatedCost: z.number().int().nonnegative(),
+  withQuality: z.number().int().nonnegative(),
+  inputTokens: z.number().int().nonnegative().nullable(),
+  outputTokens: z.number().int().nonnegative().nullable(),
+  cacheReadTokens: z.number().int().nonnegative().nullable(),
+  cacheCreationTokens: z.number().int().nonnegative().nullable(),
+  reasoningTokens: z.number().int().nonnegative().nullable(),
+  cacheHitRate: z.number().min(0).max(1).nullable(),
+  costUsd: z.number().nonnegative().nullable(),
+  measuredCostUsd: z.number().nonnegative().nullable(),
+  estimatedCostUsd: z.number().nonnegative().nullable(),
+  avgQualityScore: z.number().min(0).max(100).nullable(),
+  activeMs: z.number().int().nonnegative(),
+});
+export type UsageAggregateMetrics = z.infer<typeof UsageAggregateMetricsSchema>;
+
+export const WorkerUsageBreakdownSchema = UsageAggregateMetricsSchema.extend({
+  worker: WorkerNameSchema,
+  runtime: TokenOptimizerRuntimeSchema,
+  dashboardPort: z.number().int().positive(),
+  models: z.array(z.string()),
+  latestGrade: QualityGradeSchema.nullable(),
+});
+export type WorkerUsageBreakdown = z.infer<typeof WorkerUsageBreakdownSchema>;
+
+export const EnrichedExecutionUsageItemSchema = z.object({
+  dispatchId: z.string().min(1),
+  taskId: z.string().min(1),
+  runId: z.string().min(1),
+  worker: WorkerNameSchema,
+  transport: WorkerTransportSchema,
+  role: WorkerRoleSchema,
+  status: ExecutionStatusSchema,
+  nativeSessionId: z.string().min(1).nullable(),
+  model: z.string().min(1).nullable(),
+  durationMs: z.number().int().nonnegative().nullable(),
+  startedAt: z.iso.datetime({ offset: true }),
+  endedAt: z.iso.datetime({ offset: true }).nullable(),
+  usage: UsageSchema.nullable(),
+});
+export type EnrichedExecutionUsageItem = z.infer<
+  typeof EnrichedExecutionUsageItemSchema
+>;
+
+export const TokenOptimizerEngineStatusSchema = z.object({
+  available: z.boolean(),
+  enabled: z.boolean(),
+  repoDir: z.string().min(1).nullable(),
+  pythonPath: z.string().min(1).nullable(),
+  reason: z.string().nullable(),
+});
+export type TokenOptimizerEngineStatus = z.infer<
+  typeof TokenOptimizerEngineStatusSchema
+>;
+
+export const UsageSummaryResultSchema = z.object({
+  generatedAt: z.iso.datetime({ offset: true }),
+  engine: TokenOptimizerEngineStatusSchema,
+  totals: UsageAggregateMetricsSchema,
+  byWorker: z.array(WorkerUsageBreakdownSchema),
+  recentExecutions: z.array(EnrichedExecutionUsageItemSchema),
+  backfilledCount: z.number().int().nonnegative(),
+});
+export type UsageSummaryResult = z.infer<typeof UsageSummaryResultSchema>;
+
 export const RpcMethodNameSchema = z.enum([
   "host.info",
   "list_workers",
@@ -352,6 +448,15 @@ export const RpcMethodNameSchema = z.enum([
   "message_worker",
   "cancel_task",
   "read_result",
+  "usage_summary",
+  "memory_search",
+  "memory_read",
+  "memory_get_brief",
+  "memory_upsert_note",
+  "memory_profile",
+  "memory_query_sql",
+  "memory_backfill",
+  "memory_stats",
 ]);
 export type RpcMethodName = z.infer<typeof RpcMethodNameSchema>;
 
@@ -395,6 +500,42 @@ export const RPC_METHOD_SCHEMAS = {
   read_result: {
     params: ReadResultParamsSchema,
     result: ReadResultResultSchema,
+  },
+  usage_summary: {
+    params: UsageSummaryParamsSchema,
+    result: UsageSummaryResultSchema,
+  },
+  memory_search: {
+    params: memory.MemorySearchParamsSchema,
+    result: memory.MemorySearchResultSchema,
+  },
+  memory_read: {
+    params: memory.MemoryReadParamsSchema,
+    result: memory.MemoryReadResultSchema,
+  },
+  memory_get_brief: {
+    params: memory.MemoryGetBriefParamsSchema,
+    result: memory.MemoryGetBriefResultSchema,
+  },
+  memory_upsert_note: {
+    params: memory.MemoryUpsertNoteParamsSchema,
+    result: memory.MemoryUpsertNoteResultSchema,
+  },
+  memory_profile: {
+    params: memory.MemoryProfileParamsSchema,
+    result: memory.MemoryProfileResultSchema,
+  },
+  memory_query_sql: {
+    params: memory.MemoryQuerySqlParamsSchema,
+    result: memory.MemoryQuerySqlResultSchema,
+  },
+  memory_backfill: {
+    params: memory.MemoryBackfillParamsSchema,
+    result: memory.MemoryBackfillResultSchema,
+  },
+  memory_stats: {
+    params: memory.MemoryStatsParamsSchema,
+    result: memory.MemoryStatsResultSchema,
   },
 } as const;
 
