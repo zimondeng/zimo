@@ -189,11 +189,13 @@ function mapRunRow(row: RawRow): RunRecord {
 }
 
 function mapTaskRow(row: RawRow): TaskRecord {
+  const originalPrompt = asNullableString(row.original_prompt);
   return {
     taskId: asString(row.task_id, "task_id"),
     runId: asString(row.run_id, "run_id"),
     parentTaskId: asNullableString(row.parent_task_id),
     goal: asString(row.goal, "goal"),
+    ...(originalPrompt !== null ? { originalPrompt } : { originalPrompt: null }),
     constraints: parseStringArray(
       asString(row.constraints_json, "constraints_json"),
     ),
@@ -436,15 +438,16 @@ export class HostDatabase {
     this.db
       .prepare(
         `INSERT INTO tasks (
-           task_id, run_id, parent_task_id, goal, constraints_json, acceptance_json,
+           task_id, run_id, parent_task_id, goal, original_prompt, constraints_json, acceptance_json,
            workspace, plan_version, status, version, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         task.taskId,
         task.runId,
         task.parentTaskId,
         task.goal,
+        task.originalPrompt ?? null,
         JSON.stringify(task.constraints),
         JSON.stringify(task.acceptance),
         task.workspace,

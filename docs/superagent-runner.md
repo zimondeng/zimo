@@ -1,0 +1,49 @@
+# Open-Source Pi 1-on-1 Superagent Runner
+
+Zimo separates the **control plane** from the **interactive 1-on-1 coordinator**:
+
+| Layer | Package | Responsibility |
+| --- | --- | --- |
+| **Pure Host Control Plane** | `@zimo/protocol` + `@zimo/host` | Local stdio NDJSON JSON-RPC, SQLite state machine, approval gates, workspace containment, strict 1-layer delegation (`parentTaskId` depth <= 1 + verbatim `originalPrompt`), read-only `token-optimizer` telemetry, SQLite L2/L1/L0 memory + FTS5 + 4-layer SQL sandbox. |
+| **1-on-1 Superagent Runner** | `@zimo/runner` (`@earendil-works/pi-agent-core` + `@earendil-works/pi-ai`, MIT) | Single persistent 1-on-1 conversation pulling human attention back from 4 CLIs (`agy`, `codex`, `claude`, `grok`), backed by `<zimoHome>/runner.sqlite`, 0.6E soft compaction, L0/L1/L2 attention gating, default read-only memory recall (12 tools total, zero `decide_approval`/write access), and CC Switch LLM import. |
+
+## Architecture (DSH Superagent + MiniMax Bunny)
+
+1. **Single Persistent 1-on-1 Thread** (`packages/runner/src/superagent/session-store.ts`):
+   - Stored in `~/.zimo/runner.sqlite` (`conversations`, `conversation_turns`, `outbox_events`).
+   - Reopening `zimo chat` (or `zimo superagent`) resumes the workspace's default 1-on-1 thread automatically. Use `/new` to start fresh or `/resume <id>` to switch.
+2. **Strict 1-Layer Delegation & Verbatim Intent** (`packages/host/src/control/host-service.ts`):
+   - `create_task` rejects `parentTaskId` depth > 1 with `INVALID_STATE_TRANSITION`.
+   - `tasks.original_prompt` persists the immutable original request and `formatHandoffPrompt` prepends it verbatim whenever it differs from the handoff summary.
+3. **3-Tier Attention Gate & Outbox** (`packages/runner/src/superagent/attention-gate.ts`):
+   - `L0` (silent): `worker.progress` chunks & activity updates update counters only; zero transcript spam.
+   - `L1` (ambient): `worker.started` and tool lifecycle updates emit compact `[L1]` status lines.
+   - `L2` (interrupt, `<= 450` chars pyramid summary): `approval.requested`, terminal `worker.finished`, and Host errors are persisted in `outbox_events` (deduped) and delivered cleanly between turns without stealing keyboard input.
+4. **0.6E Soft Compaction + Prefix-Cache-Friendly 4-Block Prompt** (`packages/runner/src/superagent/compaction.ts` & `superagent-runner.ts`):
+   - Fixed prompt prefix: (1) stable Superagent rules -> (2) read-only memory guidance -> (3) pinned L0 memory brief -> (4) compaction checkpoint.
+   - At `>= 60%` (`0.6E`) of `contextWindow` (hard guard at `0.95E`), older turns compact into a structured checkpoint preserving user goals, IDs/paths, and recent turns verbatim, while raw turns remain in SQLite searchable via `memory_search` / `memory_read`.
+5. **Security Boundary**:
+   - `SuperagentRunner` uses a non-privileged `HostClient(false)` with **12 tools** (8 orchestration + 4 read-only memory recall).
+   - Human approval (`/approve` / `/reject` in chat or `zimo approve` / `zimo reject`) always runs via a separate one-shot privileged CLI `HostClient(true)`.
+
+## Configuring a Real LLM via CC Switch
+
+Zimo reads `~/.cc-switch/cc-switch.db` **read-only**, displays redacted summaries only, writes non-secret provider metadata (`provider`, `model`, `api`, `baseUrl`, `contextWindow`, `apiKeyEnv`) to `~/.zimo/config.json`, and writes `ZIMO_LLM_API_KEY` exclusively to `~/.zimo/.env` (never to `config.json`, stdout, or git).
+
+```powershell
+# List available providers (keys redacted)
+zimo init --list-ccswitch
+
+# Import a provider (supports pi, claude, codex; wire APIs: openai-responses, anthropic-messages, openai-completions)
+zimo init --from-ccswitch --ccswitch-app pi --ccswitch-provider Z1m0n --model gpt-5.6-luna --workspace e:\work_space\zimo --overwrite
+
+# Verify config, Host, token-optimizer, and workers
+zimo doctor
+
+# Start the persistent 1-on-1 Superagent
+zimo chat --workspace e:\work_space\zimo
+```
+
+## Interactive Slash Commands
+
+`/help`, `/workers`, `/tasks [runId]`, `/status [taskId]`, `/inbox`, `/usage`, `/memory <query>`, `/context`, `/compact`, `/new [title]`, `/sessions`, `/resume <conversationId>`, `/approve <approvalId> [msg]`, `/reject <approvalId> [msg]`, `/cancel <taskId>`, `/quit`.

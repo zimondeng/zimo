@@ -4,9 +4,11 @@ export const RUNNER_PACKAGE_VERSION = "0.1.0";
 export const RUNNER_SCHEMA_VERSION = SCHEMA_VERSION;
 
 export * from "./config/config.js";
+export * from "./config/cc-switch.js";
 export * from "./rpc/host-client.js";
 export * from "./agent/tools.js";
 export * from "./agent/provider.js";
 export * from "./agent/pi-runner.js";
+export * from "./superagent/index.js";
 export * from "./cli/direct-orchestrator.js";
 export * from "./cli/zimo.js";

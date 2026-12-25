@@ -1132,4 +1132,81 @@ describe("HostService core control plane", () => {
       }
     }
   });
+
+  it("enforces strict 1-layer delegation and preserves verbatim originalPrompt in handoffs (P1-1)", async () => {
+    const zimoHome = makeTempDir("zimo-home-p1-1-");
+    const workspace = makeTempDir("zimo-ws-p1-1-");
+    const seenPrompts: string[] = [];
+    const adapters = createMockWorkerAdapters().map((adapter) => {
+      if (adapter.name !== "codex") {
+        return adapter;
+      }
+      return {
+        name: adapter.name,
+        defaultRoles: adapter.defaultRoles,
+        transport: adapter.transport,
+        probe: () => adapter.probe(),
+        dispatch: async (req: Parameters<typeof adapter.dispatch>[0], hooks: Parameters<typeof adapter.dispatch>[1]) => {
+          seenPrompts.push(req.prompt);
+          return adapter.dispatch(req, hooks);
+        },
+        ...(adapter.resume
+          ? { resume: adapter.resume.bind(adapter) }
+          : {}),
+        cancel: (handle: Parameters<typeof adapter.cancel>[0], gracePeriodMs?: number) =>
+          adapter.cancel(handle, gracePeriodMs),
+      };
+    });
+    const host = createHostService({
+      zimoHome,
+      allowedWorkspaces: [workspace],
+      adapters,
+    });
+    activeServices.push(host);
+
+    const verbatim = "Please keep exact error code ERR_EXACT_42 and touch only math.ts";
+    const root = await host.createTask({
+      schemaVersion: 1,
+      goal: "Root task",
+      originalPrompt: verbatim,
+      workspace,
+    });
+    const child = await host.createTask({
+      schemaVersion: 1,
+      runId: root.runId,
+      parentTaskId: root.taskId,
+      goal: "Implement math fix",
+      workspace,
+    });
+    expect(host.db.getTask(child.taskId)?.originalPrompt).toBe(verbatim);
+
+    await expectRpcError(
+      host.createTask({
+        schemaVersion: 1,
+        runId: root.runId,
+        parentTaskId: child.taskId,
+        goal: "Illegal depth-2 child",
+        workspace,
+      }),
+      "INVALID_STATE_TRANSITION",
+    );
+
+    const disp = await host.dispatchTask({
+      schemaVersion: 1,
+      idempotencyKey: "p1-1-handoff-1",
+      taskId: child.taskId,
+      worker: "codex",
+      role: "developer",
+      workspace,
+      mode: "read-only",
+      handoff: {
+        goal: "Condensed goal summary",
+      },
+    });
+    await host.waitForAllActive();
+    expect(disp.status).toBe("RUNNING");
+    expect(seenPrompts[0]).toContain("Original User Request (verbatim):");
+    expect(seenPrompts[0]).toContain(verbatim);
+    expect(seenPrompts[0]).toContain("Condensed goal summary");
+  });
 });

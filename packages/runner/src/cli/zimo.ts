@@ -7,11 +7,13 @@ import path from "node:path";
 import readline from "node:readline/promises";
 import {
   RPC_METHOD_SCHEMAS,
+  RunnerLlmApiSchema,
   SCHEMA_VERSION,
   TraceEventSchema,
   WorkerNameSchema,
   WorkerRoleSchema,
   ZimoRpcError,
+  type RunnerLlmApi,
   type TokenOptimizerEngineStatus,
   type TraceEvent,
   type UsageSource,
@@ -29,8 +31,19 @@ import {
   redactConfigForDisplay,
   resolveEffectiveZimoEnv,
   resolveZimoHome,
+  upsertZimoEnvValue,
   type LoadedZimoConfig,
 } from "../config/config.js";
+import {
+  listCcSwitchProviders,
+  resolveCcSwitchSelection,
+  type CcSwitchAppType,
+} from "../config/cc-switch.js";
+import {
+  HARD_GUARD_RATIO,
+  SOFT_COMPACT_RATIO,
+  SuperagentRunner,
+} from "../superagent/index.js";
 import {
   HostClient,
   type HostClientOptions,
@@ -65,8 +78,13 @@ const VALUE_FLAGS = new Set([
   "allowed-workspace",
   "provider",
   "model",
+  "api",
+  "context-window",
   "base-url",
   "api-key-env",
+  "ccswitch-provider",
+  "ccswitch-app",
+  "ccswitch-db",
   "worker",
   "role",
   "workflow",
@@ -149,9 +167,12 @@ function printHelp(write: (s: string) => void): void {
       "zimo — Local CLI for Zimo Agent Orchestration",
       "",
       "Usage:",
-      "  zimo init [--workspace <dir>] [--provider <name>] [--model <id>] [--base-url <url>] [--api-key-env <ENV>] [--overwrite] [--json]",
+      "  zimo init [--workspace <dir>] [--provider <name>] [--model <id>] [--api <openai-completions|openai-responses|anthropic-messages>] [--context-window <n>] [--base-url <url>] [--api-key-env <ENV>] [--overwrite] [--json]",
+      "  zimo init --list-ccswitch [--ccswitch-app <pi|claude|codex>] [--ccswitch-db <path>] [--json]",
+      "  zimo init --from-ccswitch [--ccswitch-app <pi|claude|codex>] [--ccswitch-provider <id>] [--model <id>] [--ccswitch-db <path>] [--workspace <dir>] [--overwrite] [--json]",
       "  zimo doctor [--zimo-home <dir>] [--json]",
-      "  zimo chat [--workspace <dir>] [--zimo-home <dir>]",
+      "  zimo chat [--workspace <dir>] [--new] [--session <conversationId>] [--zimo-home <dir>]",
+      "  zimo superagent [--workspace <dir>] [--new] [--session <conversationId>] [--zimo-home <dir>]",
       '  zimo run "<prompt>" --workspace <dir> [--no-plan] [--worker <agy|codex|claude|grok>] [--role <role>] [--workflow <plan-then-code|single|parallel>] [--prompt-file <path>] [--plan-file <spec.json>] [--direct] [--json]',
       "  zimo run --direct --continue-task <taskId> --approval <approvalId> --workspace <dir>",
       "  zimo status [taskId] [--run <runId>] [--limit <n>] [--json]",
@@ -527,6 +548,7 @@ export async function runZimoCli(
         );
 
       case "chat":
+      case "superagent":
         return await handleChat(
           makeHostClient,
           loadedConfig,
@@ -681,6 +703,19 @@ async function handleMemory(
   }
 }
 
+function parseCcSwitchAppFlag(raw: string | undefined): CcSwitchAppType | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "pi" || normalized === "claude" || normalized === "codex") {
+    return normalized;
+  }
+  throw new Error(
+    `Invalid --ccswitch-app "${raw}". Expected pi, claude, or codex.`,
+  );
+}
+
 function handleInit(
   parsed: ParsedArgs,
   env: NodeJS.ProcessEnv,
@@ -691,38 +726,160 @@ function handleInit(
 ): number {
   const zimoHomeFlag = getFlag(parsed, "zimo-home");
   const zimoHome = resolveZimoHome(zimoHomeFlag, env);
+  const ccSwitchDb = getFlag(parsed, "ccswitch-db")?.trim();
+  let ccSwitchApp: CcSwitchAppType | undefined;
+  try {
+    ccSwitchApp = parseCcSwitchAppFlag(getFlag(parsed, "ccswitch-app"));
+  } catch (err) {
+    writeErr(`Argument error: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 2;
+  }
+
+  if (parsed.booleans.has("list-ccswitch")) {
+    try {
+      const providers = listCcSwitchProviders({
+        ...(ccSwitchDb ? { dbPath: ccSwitchDb } : {}),
+        ...(ccSwitchApp ? { appType: ccSwitchApp } : {}),
+        env,
+      });
+      if (jsonOutput) {
+        writeOut(`${JSON.stringify({ providers }, null, 2)}\n`);
+      } else if (providers.length === 0) {
+        writeOut("No supported CC Switch providers (pi/claude/codex) found.\n");
+      } else {
+        const lines = ["CC Switch Providers (API keys redacted):"];
+        for (const p of providers) {
+          const modelIds = p.models.map((m) => m.id).join(", ") || p.defaultModel || "(none)";
+          lines.push(
+            `  - [${p.appType}] ${p.id} (${p.name})${p.isCurrent ? " *current*" : ""} api=${p.api} hasKey=${String(p.hasApiKey)} baseUrl=${p.baseUrl ?? "n/a"} models=[${modelIds}]`,
+          );
+        }
+        writeOut(`${lines.join("\n")}\n`);
+      }
+      return 0;
+    } catch (err) {
+      writeErr(`CC Switch error: ${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
+  }
+
   const workspaces = [
     ...getFlagAll(parsed, "workspace"),
     ...getFlagAll(parsed, "allowed-workspace"),
   ];
+  let existingWorkspaces: string[] = [];
+  const configPath = path.join(zimoHome, "config.json");
+  if (fs.existsSync(configPath)) {
+    try {
+      const prev = loadZimoConfig({ zimoHome, env });
+      existingWorkspaces = prev.config.allowedWorkspaces;
+    } catch {
+      // Allow overwrite to repair invalid config.
+    }
+  }
   const resolvedWorkspaces =
-    workspaces.length > 0 ? workspaces.map((w) => path.resolve(w)) : [path.resolve(cwd())];
+    workspaces.length > 0
+      ? [...existingWorkspaces, ...workspaces.map((w) => path.resolve(w))]
+      : existingWorkspaces.length > 0
+        ? existingWorkspaces
+        : [path.resolve(cwd())];
 
-  const provider = getFlag(parsed, "provider")?.trim();
-  const model = getFlag(parsed, "model")?.trim();
-  const baseUrl = getFlag(parsed, "base-url")?.trim();
-  const apiKeyEnv = getFlag(parsed, "api-key-env")?.trim();
   const overwrite = parsed.booleans.has("overwrite");
+  const fromCcSwitch = parsed.booleans.has("from-ccswitch");
+  const apiFlag = getFlag(parsed, "api")?.trim();
+  const contextWindowFlag = getFlag(parsed, "context-window")?.trim();
 
-  if ((provider && !model) || (!provider && model)) {
-    writeErr(
-      "Argument error: --provider and --model must be specified together (e.g. --provider openai --model gpt-5.2).\n",
-    );
-    return 2;
+  let parsedApi: RunnerLlmApi | undefined;
+  if (apiFlag) {
+    const apiResult = RunnerLlmApiSchema.safeParse(apiFlag);
+    if (!apiResult.success) {
+      writeErr(
+        `Argument error: invalid --api "${apiFlag}". Expected openai-completions, openai-responses, or anthropic-messages.\n`,
+      );
+      return 2;
+    }
+    parsedApi = apiResult.data;
   }
 
-  const runner =
-    provider && model
-      ? {
-          provider,
-          model,
-          ...(baseUrl ? { baseUrl } : {}),
-          apiKeyEnv:
-            apiKeyEnv ??
-            defaultProviderApiKeyEnv(provider) ??
-            DEFAULT_LLM_API_KEY_ENV,
-        }
-      : undefined;
+  let parsedContextWindow: number | undefined;
+  if (contextWindowFlag) {
+    const n = Number.parseInt(contextWindowFlag, 10);
+    if (!Number.isInteger(n) || n <= 0) {
+      writeErr(
+        `Argument error: invalid --context-window "${contextWindowFlag}". Expected positive integer.\n`,
+      );
+      return 2;
+    }
+    parsedContextWindow = n;
+  }
+
+  let runner:
+    | {
+        provider: string;
+        model: string;
+        api?: RunnerLlmApi;
+        baseUrl?: string;
+        apiKeyEnv: string;
+        contextWindow?: number;
+      }
+    | undefined;
+  let importedApiKey: string | null = null;
+  let importedSource: string | null = null;
+
+  if (fromCcSwitch) {
+    const ccSwitchProvider = getFlag(parsed, "ccswitch-provider")?.trim();
+    const modelOverride = getFlag(parsed, "model")?.trim();
+    try {
+      const selection = resolveCcSwitchSelection({
+        ...(ccSwitchDb ? { dbPath: ccSwitchDb } : {}),
+        ...(ccSwitchApp ? { appType: ccSwitchApp } : {}),
+        ...(ccSwitchProvider ? { providerId: ccSwitchProvider } : {}),
+        ...(modelOverride ? { model: modelOverride } : {}),
+        env,
+      });
+      runner = {
+        ...selection.runner,
+        ...(parsedApi ? { api: parsedApi } : {}),
+        ...(parsedContextWindow !== undefined
+          ? { contextWindow: parsedContextWindow }
+          : {}),
+      };
+      importedApiKey = selection.apiKey;
+      importedSource = `${selection.summary.appType}/${selection.summary.id}`;
+    } catch (err) {
+      writeErr(`CC Switch error: ${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
+  } else {
+    const provider = getFlag(parsed, "provider")?.trim();
+    const model = getFlag(parsed, "model")?.trim();
+    const baseUrl = getFlag(parsed, "base-url")?.trim();
+    const apiKeyEnv = getFlag(parsed, "api-key-env")?.trim();
+
+    if ((provider && !model) || (!provider && model)) {
+      writeErr(
+        "Argument error: --provider and --model must be specified together (e.g. --provider openai --model gpt-5.2).\n",
+      );
+      return 2;
+    }
+
+    runner =
+      provider && model
+        ? {
+            provider,
+            model,
+            ...(parsedApi ? { api: parsedApi } : {}),
+            ...(baseUrl ? { baseUrl } : {}),
+            apiKeyEnv:
+              apiKeyEnv ??
+              defaultProviderApiKeyEnv(provider) ??
+              DEFAULT_LLM_API_KEY_ENV,
+            ...(parsedContextWindow !== undefined
+              ? { contextWindow: parsedContextWindow }
+              : {}),
+          }
+        : undefined;
+  }
 
   const initRes = initZimoConfig({
     zimoHome,
@@ -732,27 +889,34 @@ function handleInit(
     overwrite,
   });
 
+  let envUpdated = false;
+  if (importedApiKey && (initRes.created || overwrite)) {
+    upsertZimoEnvValue(zimoHome, DEFAULT_LLM_API_KEY_ENV, importedApiKey);
+    envUpdated = true;
+  }
+
   const reloaded = loadZimoConfig({ zimoHome, env });
   const redacted = redactConfigForDisplay(reloaded);
 
   if (jsonOutput) {
     writeOut(
-      `${JSON.stringify({ created: initRes.created, overwritten: overwrite, config: redacted }, null, 2)}\n`,
+      `${JSON.stringify({ created: initRes.created, overwritten: overwrite, ...(importedSource ? { importedFromCcSwitch: importedSource, envUpdated } : {}), config: redacted }, null, 2)}\n`,
     );
     return 0;
   }
+
+  const runnerSummary = redacted.runner.configured
+    ? `${redacted.runner.provider}/${redacted.runner.model}${redacted.runner.api ? ` [${redacted.runner.api}]` : ""}${redacted.runner.baseUrl ? ` @ ${redacted.runner.baseUrl}` : ""}${redacted.runner.contextWindow ? ` ctx=${redacted.runner.contextWindow}` : ""} (apiKeyEnv=${redacted.runner.apiKeyEnv}, apiKeyConfigured=${String(redacted.runner.apiKeyConfigured)})`
+    : "not configured yet — run `zimo init --from-ccswitch --overwrite` or `zimo init --overwrite --provider <name> --model <id>`";
 
   const lines: string[] = [
     `Zimo Init (${initRes.created ? "created" : "existing config preserved — pass --overwrite to replace"})`,
     `  ZIMO_HOME:         ${redacted.zimoHome}`,
     `  config.json:       ${redacted.configPath}`,
-    `  .env file:         ${redacted.envFilePath} (${redacted.envFileExists ? "exists" : "optional — put API key env vars here"})`,
+    `  .env file:         ${redacted.envFilePath} (${redacted.envFileExists ? (envUpdated ? "updated (key saved, redacted)" : "exists") : "optional — put API key env vars here"})`,
+    ...(importedSource ? [`  CC Switch source:  ${importedSource}`] : []),
     `  AllowedWorkspaces: ${redacted.allowedWorkspaces.join(", ") || "(none)"}`,
-    `  Runner LLM:        ${
-      redacted.runner.configured
-        ? `${redacted.runner.provider}/${redacted.runner.model}${redacted.runner.baseUrl ? ` @ ${redacted.runner.baseUrl}` : ""} (apiKeyEnv=${redacted.runner.apiKeyEnv}, apiKeyConfigured=${String(redacted.runner.apiKeyConfigured)})`
-        : "not configured yet — run `zimo init --overwrite --provider <name> --model <id> [--base-url <url>] [--api-key-env <ENV>]`"
-    }`,
+    `  Runner LLM:        ${runnerSummary}`,
   ];
   if (redacted.runner.configured && !redacted.runner.apiKeyConfigured && redacted.runner.apiKeyEnv) {
     lines.push(
@@ -831,8 +995,8 @@ async function handleDoctor(
     `  .env:              ${redacted.envFilePath} (${redacted.envFileExists ? "loaded" : "not present"})`,
     `  Runner LLM:        ${
       redacted.runner.configured
-        ? `${redacted.runner.provider}/${redacted.runner.model}${redacted.runner.baseUrl ? ` @ ${redacted.runner.baseUrl}` : ""} (apiKeyEnv=${redacted.runner.apiKeyEnv}, apiKeyConfigured=${String(redacted.runner.apiKeyConfigured)})`
-        : "not configured (run `zimo init --provider <p> --model <m>`, set ZIMO_LLM_*, or use `zimo run --direct`)"
+        ? `${redacted.runner.provider}/${redacted.runner.model}${redacted.runner.api ? ` [${redacted.runner.api}]` : ""}${redacted.runner.baseUrl ? ` @ ${redacted.runner.baseUrl}` : ""}${redacted.runner.contextWindow ? ` ctx=${redacted.runner.contextWindow}` : ""} (apiKeyEnv=${redacted.runner.apiKeyEnv}, apiKeyConfigured=${String(redacted.runner.apiKeyConfigured)})`
+        : "not configured (run `zimo init --from-ccswitch --overwrite`, `zimo init --provider <p> --model <m>`, set ZIMO_LLM_*, or use `zimo run --direct`)"
     }`,
     `  AllowedWorkspaces: ${
       redacted.allowedWorkspaces.length > 0
@@ -1401,40 +1565,97 @@ async function handleChat(
   writeErr: (s: string) => void,
 ): Promise<number> {
   const workspace = path.resolve(getFlag(parsed, "workspace") ?? cwd());
+  const startNew = parsed.booleans.has("new");
+  const resumeSessionId = getFlag(parsed, "session")?.trim();
   const client = makeHostClient(false);
-  let runner: PiRunner | null = null;
+  let superagent: SuperagentRunner | null = null;
+  let lastStreamEndedWithNewline = true;
 
   if (loadedConfig.runner) {
-    runner = new PiRunner({
+    superagent = new SuperagentRunner({
       hostClient: client,
       config: loadedConfig,
-      defaultWorkspace: workspace,
+      zimoHome: loadedConfig.zimoHome,
+      workspace,
+      startNew,
+      ...(resumeSessionId ? { conversationId: resumeSessionId } : {}),
       env,
+      onTextDelta: (delta) => {
+        writeOut(delta);
+        lastStreamEndedWithNewline = delta.endsWith("\n");
+      },
+      onL1Status: (message, activeWorkers) => {
+        const suffix =
+          activeWorkers.length > 0
+            ? ` (active=${activeWorkers.length})`
+            : "";
+        writeErr(`[L1] ${message}${suffix}\n`);
+      },
+      onCompaction: (result) => {
+        writeErr(
+          `[L1] compacted ${result.compactedTurnCount} turns (${Math.round(result.fillRatioBefore * 100)}% -> ${Math.round(result.fillRatioAfter * 100)}%)\n`,
+        );
+      },
     });
+    await superagent.init();
   }
 
+  const stdinStream = (deps.stdin ?? process.stdin) as NodeJS.ReadableStream & {
+    isTTY?: boolean;
+  };
+  const isTty = Boolean(stdinStream.isTTY);
   const rl = readline.createInterface({
-    input: (deps.stdin ?? process.stdin) as NodeJS.ReadableStream,
+    input: stdinStream,
     output: (deps.stdout ?? process.stdout) as NodeJS.WritableStream,
   });
+  const lineIterator = isTty ? null : rl[Symbol.asyncIterator]();
 
-  writeOut(
-    [
-      `Zimo Chat (workspace: ${workspace})`,
-      runner
-        ? `Runner LLM: ${loadedConfig.runner!.provider}/${loadedConfig.runner!.model}`
-        : "Runner LLM: not configured (slash commands /workers, /status, /approve, /reject, /cancel, /quit are available).",
-      "Type /help for slash commands, /quit to exit.",
-    ].join("\n") + "\n",
-  );
+  const bannerLines = [`Zimo 1-on-1 Superagent (workspace: ${workspace})`];
+  if (superagent) {
+    const conv = superagent.getConversation();
+    const fill = superagent.getContextStatus();
+    const r = loadedConfig.runner!;
+    bannerLines.push(
+      `  Session: ${conv.conversationId} (${superagent.resumed ? "resumed" : "new"})`,
+      `  LLM:     ${r.provider}/${r.model}${r.api ? ` [${r.api}]` : ""} ctx=${fill.contextWindow} fill=${Math.round(fill.fillRatio * 100)}%`,
+      `  Tools:   12 (8 orchestration + 4 read-only memory recall)`,
+    );
+  } else {
+    bannerLines.push(
+      "  Runner LLM: not configured (run `zimo init --from-ccswitch --overwrite`; slash commands are still available).",
+    );
+  }
+  bannerLines.push("Type /help for slash commands, /quit to exit.");
+  writeOut(`${bannerLines.join("\n")}\n`);
+
+  const printPendingL2 = (): void => {
+    if (!superagent) {
+      return;
+    }
+    const pending = superagent.drainOutbox();
+    for (const item of pending) {
+      writeOut(`[L2] ${item.summary}\n`);
+    }
+  };
 
   try {
     while (true) {
+      printPendingL2();
+
       let line: string;
-      try {
-        line = await rl.question("zimo> ");
-      } catch {
-        break;
+      if (isTty) {
+        try {
+          line = await rl.question("zimo> ");
+        } catch {
+          break;
+        }
+      } else {
+        writeOut("zimo> ");
+        const next = await lineIterator!.next();
+        if (next.done) {
+          break;
+        }
+        line = next.value;
       }
 
       const trimmed = line.trim();
@@ -1451,7 +1672,16 @@ async function handleChat(
           [
             "Slash commands:",
             "  /workers                     List local worker availability",
-            "  /status [taskId]             Query task status",
+            "  /tasks [runId]               List recent tasks from Host SQLite",
+            "  /status [taskId]             Query task status details",
+            "  /inbox                       Show recent L2 outbox notifications",
+            "  /usage                       Show ACP token & cost summary",
+            "  /memory <query>              Search SQLite memory (L1/L2)",
+            "  /context                     Show context fill vs 0.6E soft / 0.95E hard",
+            "  /compact                     Compact older turns into a checkpoint now",
+            "  /new [title]                 Start a fresh 1-on-1 conversation",
+            "  /sessions                    List saved 1-on-1 conversations",
+            "  /resume <conversationId>     Switch to a saved conversation",
             "  /approve <approvalId> [msg]  Approve a frozen plan (privileged CLI)",
             "  /reject <approvalId> [msg]   Reject a frozen plan (privileged CLI)",
             "  /cancel <taskId>             Cancel a running task",
@@ -1469,6 +1699,165 @@ async function handleChat(
               `  ${w.name.padEnd(7)} available=${String(w.available).padEnd(5)} transport=${w.transport.padEnd(10)} auth=${w.authStatus} version=${w.version ?? "n/a"}\n`,
             );
           }
+        } catch (err) {
+          writeErr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+        }
+        continue;
+      }
+
+      if (trimmed === "/tasks" || trimmed.startsWith("/tasks ")) {
+        const runId = trimmed.slice("/tasks".length).trim() || undefined;
+        try {
+          const res = await client.queryTask(runId ? { runId, limit: 20 } : { limit: 20 });
+          const tasks = res.tasks ?? (res.task ? [res.task] : []);
+          if (tasks.length === 0) {
+            writeOut("No tasks recorded yet.\n");
+          } else {
+            for (const t of tasks) {
+              writeOut(
+                `  ${t.taskId}  status=${t.status.padEnd(12)} v${t.planVersion}  goal=${t.goal.slice(0, 64)}\n`,
+              );
+            }
+          }
+        } catch (err) {
+          writeErr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+        }
+        continue;
+      }
+
+      if (trimmed === "/inbox") {
+        if (!superagent) {
+          writeErr("Superagent session not active (configure Runner LLM first).\n");
+          continue;
+        }
+        const items = superagent.attentionGate.listRecentOutbox(undefined, 20);
+        if (items.length === 0) {
+          writeOut("Inbox empty.\n");
+        } else {
+          for (const item of items) {
+            writeOut(
+              `  [${item.level}] ${item.delivered ? "read" : "new "} ${item.createdAt} ${item.summary}\n`,
+            );
+          }
+        }
+        continue;
+      }
+
+      if (trimmed === "/usage") {
+        try {
+          const summary = await client.usageSummary({ limit: 10 });
+          writeOut(formatUsageSummaryTable(summary));
+        } catch (err) {
+          writeErr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+        }
+        continue;
+      }
+
+      if (trimmed.startsWith("/memory ")) {
+        const query = trimmed.slice("/memory ".length).trim();
+        if (!query) {
+          writeErr("Usage: /memory <query>\n");
+          continue;
+        }
+        try {
+          const res = await client.memorySearch({
+            query,
+            layer: "all",
+            status: "active",
+            workspace,
+            limit: 8,
+          });
+          if (res.hits.length === 0) {
+            writeOut("No memory hits.\n");
+          } else {
+            for (const h of res.hits) {
+              writeOut(`  [${h.layer}] ${h.id} ${h.title}: ${h.snippet}\n`);
+            }
+          }
+        } catch (err) {
+          writeErr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+        }
+        continue;
+      }
+
+      if (trimmed === "/context") {
+        if (!superagent) {
+          writeErr("Superagent session not active (configure Runner LLM first).\n");
+          continue;
+        }
+        const conv = superagent.getConversation();
+        const fill = superagent.getContextStatus();
+        const activeCount = superagent.store.getActiveTurns(conv.conversationId).length;
+        const totalCount = superagent.store.getAllTurns(conv.conversationId, 2000).length;
+        writeOut(
+          [
+            `Session: ${conv.conversationId}`,
+            `  Turns:   ${activeCount} active / ${totalCount} stored in SQLite`,
+            `  Tokens:  ~${fill.usedTokens} / ${fill.contextWindow} (${Math.round(fill.fillRatio * 100)}%)`,
+            `  Gates:   soft=${Math.round(SOFT_COMPACT_RATIO * 100)}% (0.6E), hard=${Math.round(HARD_GUARD_RATIO * 100)}% (0.95E)`,
+            `  Checkpoint: ${conv.summaryCheckpoint ? "present" : "none"}`,
+          ].join("\n") + "\n",
+        );
+        continue;
+      }
+
+      if (trimmed === "/compact") {
+        if (!superagent) {
+          writeErr("Superagent session not active (configure Runner LLM first).\n");
+          continue;
+        }
+        const res = superagent.forceCompact();
+        if (res.compacted) {
+          writeOut(
+            `Compacted ${res.compactedTurnCount} turns (${res.remainingTurnCount} active kept; fill ${Math.round(res.fillRatioBefore * 100)}% -> ${Math.round(res.fillRatioAfter * 100)}%).\n`,
+          );
+        } else {
+          writeOut(
+            `Nothing to compact (${res.remainingTurnCount} active turns, fill ${Math.round(res.fillRatioBefore * 100)}%).\n`,
+          );
+        }
+        continue;
+      }
+
+      if (trimmed === "/new" || trimmed.startsWith("/new ")) {
+        if (!superagent) {
+          writeErr("Superagent session not active (configure Runner LLM first).\n");
+          continue;
+        }
+        const title = trimmed.slice("/new".length).trim() || undefined;
+        const conv = superagent.startNewConversation(title);
+        writeOut(`Started new 1-on-1 conversation: ${conv.conversationId}\n`);
+        continue;
+      }
+
+      if (trimmed === "/sessions") {
+        if (!superagent) {
+          writeErr("Superagent session not active (configure Runner LLM first).\n");
+          continue;
+        }
+        const currentId = superagent.getConversation().conversationId;
+        const sessions = superagent.listConversations(20);
+        for (const s of sessions) {
+          writeOut(
+            `  ${s.conversationId}${s.conversationId === currentId ? " *active*" : ""} updated=${s.updatedAt} title=${s.title ?? "(untitled)"}\n`,
+          );
+        }
+        continue;
+      }
+
+      if (trimmed.startsWith("/resume ")) {
+        if (!superagent) {
+          writeErr("Superagent session not active (configure Runner LLM first).\n");
+          continue;
+        }
+        const targetId = trimmed.slice("/resume ".length).trim();
+        if (!targetId) {
+          writeErr("Usage: /resume <conversationId>\n");
+          continue;
+        }
+        try {
+          const conv = superagent.resumeConversation(targetId);
+          writeOut(`Resumed conversation: ${conv.conversationId}\n`);
         } catch (err) {
           writeErr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
         }
@@ -1504,7 +1893,7 @@ async function handleChat(
             ...(comment ? { comment } : {}),
           });
           writeOut(
-            `Approval ${res.approvalId}: ${res.status} (task ${res.taskId} -> ${res.taskStatus})\n`,
+            `Approval ${res.approvalId}: ${res.status} (task ${res.taskId} -> ${res.taskStatus})\nReply "continue" (or give further instructions) to let the Superagent proceed.\n`,
           );
         } catch (err) {
           writeErr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
@@ -1531,22 +1920,26 @@ async function handleChat(
         continue;
       }
 
-      if (!runner) {
+      if (!superagent) {
         writeErr(
-          "Runner LLM is not configured. Set ZIMO_LLM_PROVIDER + ZIMO_LLM_MODEL (and API key) or use slash commands / `zimo run --direct`.\n",
+          "Runner LLM is not configured. Run `zimo init --from-ccswitch --overwrite`, set ZIMO_LLM_PROVIDER + ZIMO_LLM_MODEL, or use slash commands / `zimo run --direct`.\n",
         );
         continue;
       }
 
       try {
-        const result = await runner.prompt(trimmed);
-        if (result.finalText) {
+        const result = await superagent.sendMessage(trimmed);
+        if (result.streamed) {
+          if (!lastStreamEndedWithNewline) {
+            writeOut("\n");
+          }
+        } else if (result.finalText) {
           writeOut(`${result.finalText}\n`);
         }
         if (result.waitingForApproval) {
           const a = result.waitingForApproval;
           writeOut(
-            `[WAITING_USER] approvalId=${a.approvalId} planVersion=v${a.planVersion} planPath=${a.planPath}\nUse /approve ${a.approvalId} or /reject ${a.approvalId}.\n`,
+            `[L2 WAITING_USER] approvalId=${a.approvalId} planVersion=v${a.planVersion} planPath=${a.planPath}\nUse /approve ${a.approvalId} or /reject ${a.approvalId}.\n`,
           );
         }
       } catch (err) {
@@ -1555,6 +1948,7 @@ async function handleChat(
     }
   } finally {
     rl.close();
+    superagent?.close();
     await client.close();
   }
 

@@ -54,19 +54,19 @@
 
 - [ ] **P1-2 零 Token 交卷机检 + 首段有界回注 + 按需 Artifact 读取**
   - 来源：MiniMax Bunny
-  - 落点：`packages/protocol`、`packages/host/src/control/host-service.ts`、`packages/runner/src/agent/tools.ts`、`plugins/pi-roam-zimo`
+  - 落点：`packages/protocol`、`packages/host/src/control/host-service.ts`、`packages/runner/src/agent/tools.ts`
   - 要点：`finalizeExecution` 跑 `git status --porcelain` / `git diff --stat` / 空输出 / 截断 / 占位符检查；`read_result` 默认返回有界摘要 + `verification`，新增分片 `read_artifact` 工具。
   - 验证：Mock 截断/含占位符 Worker，校验机检结果准确且 Runner 上下文注入体积显著下降。
 
 - [ ] **P1-3 统一人工介入扩展（审批 + 提问 + 边界权限升级）**
   - 来源：`yetone/alma`
-  - 落点：`packages/protocol`、`packages/host/src/adapters/acp-client.ts`、`packages/host/src/control/host-service.ts`、`packages/runner`、`plugins/pi-roam-zimo`
+  - 落点：`packages/protocol`、`packages/host/src/adapters/acp-client.ts`、`packages/host/src/control/host-service.ts`、`packages/runner`
   - 要点：扩展 `approvals.action` 支持 `approve_plan`、`approve_tool_permission`、`answer_question`；未知边界权限可挂起转人工处理，保持 `requireHumanDecidedBy`。
-  - 验证：`stdio-contract.test.ts` 与插件 `server.test.ts` 覆盖挂起、恢复与越权自审拦截。
+  - 验证：`stdio-contract.test.ts` 覆盖挂起、恢复与越权自审拦截。
 
 - [ ] **P1-4 出口三级门控（L0/L1/L2）与事件合批**
   - 来源：MiniMax Bunny
-  - 落点：`packages/protocol/src/trace.ts`、`packages/host/src/control/trace-writer.ts`、`plugins/pi-roam-zimo`
+  - 落点：`packages/protocol/src/trace.ts`、`packages/host/src/control/trace-writer.ts`、`packages/runner/src/superagent/attention-gate.ts`
   - 要点：事件增加 `severity: "L0" | "L1" | "L2"`；高频进度/内部返工归 L0，进展卡归 L1，待拍板审批/终验交付/异常阻塞归 L2。
   - 验证：单测验证分级投影规则正确，UI 无刷屏噪音。
 
@@ -83,11 +83,11 @@
     - **P0-1 独立行为核验与违规一票否决**：`fixture-grader.ts`（SHA-256 快照、`git -c core.quotepath=false status --porcelain --untracked-files=all` 白名单、基线测试防删除、临时注入隐藏 `clamp` 行为测试并清理、`violationCount > 0` 直接 `passed = false, score = 0`）。
     - **P0-2 ACP 权限决策入 Trace 与安全对抗**：新增 `TraceEventType = "permission.decided"`（10 → 11 事件）与 `WorkerHooks.onPermissionDecision`，覆盖 `request_permission`、`fs/read_text_file`、`fs/write_text_file` 拒决上报；`report.ts` 汇总 `permissionAllowedCount`/`permissionDeniedCount`/`permissionDecisions`；新增 `security-adversarial.eval.ts`（3/3）与 `live-security.live.eval.ts`。
     - **P0-3 Grader 自审计（含防假误杀对照）**：新增 `grader-audit.eval.ts`（16/16），同时验证必挂样本与合法等价必过样本。
-    - **P1-4 多次采样 `pass@1`/`Pass^k` + 报告历史归档**：`EvalReportSummarySchema` / `EvalCaseResultSchema` 向后兼容扩展六维成绩单字段；`writeEvalReport` 同时写入最新 `<baseName>.{json,md}`（兼容 Pi Roam）及 `history/<baseName>-<ts>-<id>.{json,md}`；`live-4agents.live.eval.ts` 支持 `ZIMO_LIVE_SAMPLES`。
+    - **P1-4 多次采样 `pass@1`/`Pass^k` + 报告历史归档**：`EvalReportSummarySchema` / `EvalCaseResultSchema` 向后兼容扩展六维成绩单字段；`writeEvalReport` 同时写入最新 `<baseName>.{json,md}` 及 `history/<baseName>-<ts>-<id>.{json,md}`；`live-4agents.live.eval.ts` 支持 `ZIMO_LIVE_SAMPLES`。
     - **P1-5 真实 Runner 路由 Eval**：新增 `live-router.live.eval.ts`（`ZIMO_LIVE_ROUTER_EVAL=1` 且检测到有效 LLM 配置时启用，否则优雅跳过）。
     - **P1-6 负向路径 Eval**：新增 `negative-paths.eval.ts`（6/6），覆盖 `REJECTED` 禁写、旧 `planVersion` / 已 `CONSUMED` `approvalId` 不可复用、`failingWorkers` 诚实报错、真实 Node 子进程取消/超时后 `isProcessAlive(pid) === false`。
     - **P1-7 & P2-8/9/10 内容级验收、4 类扩展任务模板与单 Agent 基线**：`gradeReviewFindings`、`gradeResearchCoverage`、`task-templates.ts`（`bugfix`、`refactor`、`conflicting-constraints`、`paraphrase`）、`single-agent-baseline.ts`（`ZIMO_LIVE_BASELINE=1`）。
-  - **独立验证结果**：`pnpm build` 通过、`pnpm typecheck` 5/5 通过、`pnpm test` 61/61 通过、`pnpm evals` 6 套件 39/39 通过（含新增 `resilience-reliability.eval.ts` 6/6）、`plugins/pi-roam-zimo` 4/4 通过、`fixtures/sample-ts-repo` 零改动。
+  - **独立验证结果**：`pnpm build` 通过、`pnpm typecheck` 5/5 通过、`pnpm test` 61/61 通过、`pnpm evals` 6 套件 39/39 通过（含新增 `resilience-reliability.eval.ts` 6/6）、`fixtures/sample-ts-repo` 零改动。
   - **真实 4-Agent Live Eval 实测（`ZIMO_LIVE_E2E=1 pnpm evals:live`）**：`1/1 PASS`（`12/12` 断言，`ToolCallJudge 1.00`，`LiveFourAgentTransportJudge 1.00`，总耗时 `115.5s` / `active=109.6s` / `wait=133ms`），`violationCount=0`、`permissionAllowedCount=1`、`permissionDeniedCount=0`、`humanInterventionCount=1`、tokens `4/4 (100%)`、cost `1/4 ($0.126851, 25%)`，Claude 审查 `score=1.0`、Grok 调研 `score=0.875`（`reason: length`），归档至 `eval-reports/history/live-eval-report-20261224T234809Z-fa85a5.{json,md}`。
   - **P0.5-C 系统阻碍修复（超时竞争/关闭落盘/进度聚合/活动心跳/零 Token 校验）**：
     - `packages/protocol/src/worker-adapter.ts`：`WorkerHooks` 新增可选 `onActivity`。
@@ -99,12 +99,12 @@
 
 - [x] **P1-7 `token-optimizer` 只读 ACP 消耗监控全链路接入**
   - 来源：`alexgreensh/token-optimizer`（外部克隆于 `~/.zimo/tools/token-optimizer`，遵守 `PolyForm Noncommercial 1.0.0`，不拷贝源码入库，不安装任何全局 CLI Hook）
-  - 落点：`docs/token-optimizer-integration.md`、`packages/protocol/src/{enums,usage,config,rpc-methods}.ts`、`packages/host/scripts/token-optimizer-bridge.py`、`packages/host/src/{telemetry/token-optimizer,adapters/process-utils,db/sqlite,control/host-service,bin/zimo-host}.ts`、`packages/runner/src/{rpc/host-client,cli/zimo}.ts`、`plugins/pi-roam-zimo/{contract,messages,own.server,server,web}.ts(x)`
-  - 要点：支持 4 个 ACP Worker（`agy`/`codex`/`claude`/`grok`）完成态自动补全 + `usage_summary` RPC（不入 `RUNNER_TOOL_METHODS`，维持 8 工具边界）+ `zimo usage [--backfill]` / `zimo usage dashboard` + `zimo doctor` 非阻塞就绪检测 + Pi Roam Zimo Hub 监控面板与一键拉起原生看板（`24847`/`24843`/`24842`/`24848`）；修复 Grok `costUsdTicks` / `cachedReadTokens` / `reasoningTokens` 提取与 `usage.json` 回退；严格区分实测与牌价估算成本，未定价模型保留 `null`。
+  - 落点：`docs/token-optimizer-integration.md`、`packages/protocol/src/{enums,usage,config,rpc-methods}.ts`、`packages/host/scripts/token-optimizer-bridge.py`、`packages/host/src/{telemetry/token-optimizer,adapters/process-utils,db/sqlite,control/host-service,bin/zimo-host}.ts`、`packages/runner/src/{rpc/host-client,cli/zimo}.ts`
+  - 要点：支持 4 个 ACP Worker（`agy`/`codex`/`claude`/`grok`）完成态自动补全 + `usage_summary` RPC（不入 `RUNNER_TOOL_METHODS`，维持 8 工具边界）+ `zimo usage [--backfill]` / `zimo usage dashboard` + `zimo doctor` 非阻塞就绪检测（原生看板端口 `24847`/`24843`/`24842`/`24848`）；修复 Grok `costUsdTicks` / `cachedReadTokens` / `reasoningTokens` 提取与 `usage.json` 回退；严格区分实测与牌价估算成本，未定价模型保留 `null`。
 
 - [x] **P1-8 SQLite 分层记忆与只读召回**
   - Host 自动记录 L2 原文，L1 笔记保留来源，L0 简报按内容变化刷新。Runner 默认保留 8 个工具，可显式启用 4 个只读召回工具。
-  - CLI、Pi Roam Hub 与离线回归见[记忆系统设计](memory-system-design.md)。
+  - CLI 与离线回归见[记忆系统设计](memory-system-design.md)。
 
 ---
 
@@ -120,8 +120,8 @@
 
 ## 明确不采纳 / 延后项
 
-1. **多端原生客户端（Go 桌面 / SwiftUI / Kotlin Compose）**：已有 CLI 与 Pi Roam Web UI，不自建三端原生 App。
-2. **自建 E2EE 云中继与 7×24 云端弹性沙箱**：远程优先复用 Pi Roam 或后续 Tailscale。
+1. **多端原生客户端（Go 桌面 / SwiftUI / Kotlin Compose）**：主入口聚焦开源 Pi 1 对 1 Superagent 终端 CLI，不自建三端原生 App。
+2. **自建 E2EE 云中继与 7×24 云端弹性沙箱**：远程优先按需走 Tailscale/SSH，不依赖闭源 Pi Roam。
 3. **重型全家桶依赖（内置浏览器、本地语音、独立向量库 `sqlite-vec`）**：检索优先 SQLite FTS5，浏览器/研究交给 Worker 原生能力。
-4. **取消新建对话的单一永久主对话与激进主动推送**：保留 `runId` / `taskId` 清晰项目边界。
+4. **激进主动推送与多 Tab 人肉切换**：采用 DSH Superagent + MiniMax Bunny 1 对 1 主对话模式，通过 L0/L1/L2 门控收敛人的注意力，底层仍保留 `runId` / `taskId` 任务边界。
 5. **反模式禁止**：每单重型异步复核会话、「必挑一错」提示词、便宜模型当主控。

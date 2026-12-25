@@ -4,8 +4,10 @@ import path from "node:path";
 import {
   DEFAULT_CANCEL_GRACE_PERIOD_MS,
   DEFAULT_DISPATCH_TIMEOUT_MS,
+  RunnerLlmApiSchema,
   SCHEMA_VERSION,
   ZimoConfigSchema,
+  type RunnerLlmApi,
   type RunnerLlmConfig,
   type ZimoConfig,
 } from "@zimo/protocol";
@@ -15,8 +17,10 @@ export const DEFAULT_LLM_API_KEY_ENV = "ZIMO_LLM_API_KEY";
 export interface ResolvedRunnerLlmConfig {
   provider: string;
   model: string;
+  api?: RunnerLlmApi;
   baseUrl?: string;
   apiKeyEnv: string;
+  contextWindow?: number;
   maxTurns?: number;
   apiKeyConfigured: boolean;
   source: "env" | "config";
@@ -45,8 +49,10 @@ export interface RedactedConfigSummary {
     configured: boolean;
     provider: string | null;
     model: string | null;
+    api: RunnerLlmApi | null;
     baseUrl: string | null;
     apiKeyEnv: string | null;
+    contextWindow: number | null;
     apiKeyConfigured: boolean;
     source: "env" | "config" | "none";
   };
@@ -169,6 +175,58 @@ export function loadZimoEnvFile(zimoHome: string): {
   };
 }
 
+/**
+ * Safely updates or appends a single key in `<zimoHome>/.env` while preserving
+ * existing comments and unrelated entries. Never prints or returns the value.
+ */
+export function upsertZimoEnvValue(
+  zimoHome: string,
+  key: string,
+  value: string,
+): string {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+    throw new Error(`Invalid .env key: ${key}`);
+  }
+  if (/[\r\n]/.test(value)) {
+    throw new Error(`.env value for ${key} must not contain newlines`);
+  }
+  fs.mkdirSync(zimoHome, { recursive: true });
+  const envFilePath = path.join(zimoHome, ".env");
+  const escaped = value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const assignment = `${key}="${escaped}"`;
+
+  if (!fs.existsSync(envFilePath)) {
+    fs.writeFileSync(envFilePath, `${assignment}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    return envFilePath;
+  }
+
+  const raw = fs.readFileSync(envFilePath, "utf8");
+  const lines = raw.split(/\r?\n/);
+  const keyPattern = new RegExp(`^\\s*(?:export\\s+)?${key}\\s*=`);
+  let updated = false;
+  const nextLines = lines.map((line) => {
+    if (keyPattern.test(line)) {
+      updated = true;
+      return assignment;
+    }
+    return line;
+  });
+
+  if (!updated) {
+    while (nextLines.length > 0 && nextLines[nextLines.length - 1] === "") {
+      nextLines.pop();
+    }
+    nextLines.push(assignment);
+  }
+
+  const content = `${nextLines.join("\n").replace(/\n*$/, "")}\n`;
+  fs.writeFileSync(envFilePath, content, { encoding: "utf8", mode: 0o600 });
+  return envFilePath;
+}
+
 export function resolveEffectiveZimoEnv(
   zimoHome: string,
   rawEnv: NodeJS.ProcessEnv = process.env,
@@ -287,8 +345,10 @@ export function redactConfigForDisplay(
           configured: true,
           provider: loaded.runner.provider,
           model: loaded.runner.model,
+          api: loaded.runner.api ?? null,
           baseUrl: loaded.runner.baseUrl ?? null,
           apiKeyEnv: loaded.runner.apiKeyEnv,
+          contextWindow: loaded.runner.contextWindow ?? null,
           apiKeyConfigured: loaded.runner.apiKeyConfigured,
           source: loaded.runner.source,
         }
@@ -296,8 +356,10 @@ export function redactConfigForDisplay(
           configured: false,
           provider: null,
           model: null,
+          api: null,
           baseUrl: null,
           apiKeyEnv: null,
+          contextWindow: null,
           apiKeyConfigured: false,
           source: "none",
         },
@@ -310,11 +372,18 @@ function resolveRunnerLlmConfig(
 ): ResolvedRunnerLlmConfig | null {
   const envProvider = env["ZIMO_LLM_PROVIDER"]?.trim();
   const envModel = env["ZIMO_LLM_MODEL"]?.trim();
+  const envApiRaw = env["ZIMO_LLM_API"]?.trim();
   const envBaseUrl = env["ZIMO_LLM_BASE_URL"]?.trim();
+  const envContextWindowRaw = env["ZIMO_LLM_CONTEXT_WINDOW"]?.trim();
   const envDirectKey = env[DEFAULT_LLM_API_KEY_ENV]?.trim();
 
   const hasAnyEnvOverride = Boolean(
-    envProvider || envModel || envBaseUrl || envDirectKey,
+    envProvider ||
+      envModel ||
+      envApiRaw ||
+      envBaseUrl ||
+      envContextWindowRaw ||
+      envDirectKey,
   );
 
   const provider = envProvider || fileRunner?.provider;
@@ -322,6 +391,22 @@ function resolveRunnerLlmConfig(
 
   if (!provider || !model) {
     return null;
+  }
+
+  let api: RunnerLlmApi | undefined = fileRunner?.api;
+  if (envApiRaw) {
+    api = RunnerLlmApiSchema.parse(envApiRaw);
+  }
+
+  let contextWindow: number | undefined = fileRunner?.contextWindow;
+  if (envContextWindowRaw) {
+    const parsedWindow = Number.parseInt(envContextWindowRaw, 10);
+    if (!Number.isInteger(parsedWindow) || parsedWindow <= 0) {
+      throw new Error(
+        `Invalid ZIMO_LLM_CONTEXT_WINDOW: expected positive integer, got "${envContextWindowRaw}"`,
+      );
+    }
+    contextWindow = parsedWindow;
   }
 
   const baseUrl = envBaseUrl || fileRunner?.baseUrl;
@@ -342,8 +427,10 @@ function resolveRunnerLlmConfig(
   return {
     provider,
     model,
+    ...(api ? { api } : {}),
     ...(baseUrl ? { baseUrl } : {}),
     apiKeyEnv,
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
     ...(fileRunner?.maxTurns !== undefined
       ? { maxTurns: fileRunner.maxTurns }
       : {}),

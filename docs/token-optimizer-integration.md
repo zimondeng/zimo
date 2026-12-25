@@ -14,7 +14,7 @@ Zimo intentionally does **not** run `install.sh`, `codex-install`, `antigravity-
 
 - `~/.claude/`, `~/.codex/hooks.json`, `~/.gemini/config/plugins/token-optimizer/`, and `~/.grok/hooks/token-optimizer.json` are never modified.
 - Bash-compression hooks are not injected, keeping Zimo's ACP `read-only` command allowlist completely unaffected.
-- **Antigravity R20 consent**: Per-session read-only inspection via `antigravity_state.py` / `antigravity_session.py` writes nothing to `~/.gemini/token-optimizer/config.json`. Only when launching the native Antigravity HTML dashboard with explicit user opt-in (`--grant-consent` in CLI or `Grant Consent & Launch` in Pi Roam Hub) does Zimo run `measure.py consent --grant` (still zero global hooks).
+- **Antigravity R20 consent**: Per-session read-only inspection via `antigravity_state.py` / `antigravity_session.py` writes nothing to `~/.gemini/token-optimizer/config.json`. Only when launching the native Antigravity HTML dashboard with explicit user opt-in (`--grant-consent` in CLI) does Zimo run `measure.py consent --grant` (still zero global hooks).
 
 ## Worker Session Mapping & Native Dashboard Ports
 
@@ -74,9 +74,3 @@ zimo usage dashboard --worker agy --grant-consent
 
 ### RPC
 - `usage_summary` (read-only Host RPC method; **not** exposed in `RUNNER_TOOL_METHODS`, keeping the Runner LLM tool surface strictly at 8 tools).
-
-### Pi Roam Zimo Hub
-Open Zimo Hub in Pi Roam to view the **ACP Token & Cost Monitor** section:
-- Overall totals (tokens, cache hit %, measured vs estimated USD cost, average quality score).
-- Per-worker cards (`agy`, `codex`, `claude`, `grok`) with models, quality grades, and one-click dashboard launch buttons.
-- **Backfill Historical Sessions** action to enrich historical ACP rows in `state.sqlite`.

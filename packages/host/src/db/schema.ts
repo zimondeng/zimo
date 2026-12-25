@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   run_id            TEXT NOT NULL REFERENCES runs(run_id),
   parent_task_id    TEXT REFERENCES tasks(task_id),
   goal              TEXT NOT NULL,
+  original_prompt   TEXT,
   constraints_json  TEXT NOT NULL DEFAULT '[]',
   acceptance_json   TEXT NOT NULL DEFAULT '[]',
   workspace         TEXT NOT NULL,
@@ -252,5 +253,12 @@ export function initializeHostSchema(db: DatabaseSync): void {
   const hasHostPid = columns.some((col) => col.name === "host_pid");
   if (!hasHostPid) {
     db.exec("ALTER TABLE executions ADD COLUMN host_pid INTEGER");
+  }
+  const taskColumns = db.prepare("PRAGMA table_info(tasks)").all() as Array<{
+    name?: unknown;
+  }>;
+  const hasOriginalPrompt = taskColumns.some((col) => col.name === "original_prompt");
+  if (!hasOriginalPrompt) {
+    db.exec("ALTER TABLE tasks ADD COLUMN original_prompt TEXT");
   }
 }

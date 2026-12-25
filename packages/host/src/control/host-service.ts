@@ -152,7 +152,11 @@ function normalizeAdapters(
   return map;
 }
 
-function formatHandoffPrompt(handoff: Handoff, explicitPrompt?: string): string {
+function formatHandoffPrompt(
+  handoff: Handoff,
+  explicitPrompt?: string,
+  originalPrompt?: string | null,
+): string {
   const sections: string[] = [];
   if (explicitPrompt && explicitPrompt.trim().length > 0) {
     sections.push(explicitPrompt.trim());
@@ -182,7 +186,16 @@ function formatHandoffPrompt(handoff: Handoff, explicitPrompt?: string): string 
   if (handoff.context) {
     sections.push(`Context:\n${handoff.context}`);
   }
-  return sections.join("\n\n");
+  const assembled = sections.join("\n\n");
+  const verbatim = originalPrompt?.trim();
+  if (
+    verbatim &&
+    verbatim !== handoff.goal.trim() &&
+    !assembled.includes(verbatim)
+  ) {
+    return `Original User Request (verbatim):\n${verbatim}\n\n${assembled}`;
+  }
+  return assembled;
 }
 
 function parseParams<S extends z.ZodType>(
@@ -463,6 +476,7 @@ export class HostService {
       params.workspace,
     );
 
+    let parentTask: TaskRecord | null = null;
     if (params.parentTaskId) {
       const parent = this.db.getTask(params.parentTaskId);
       if (!parent) {
@@ -471,7 +485,18 @@ export class HostService {
           `Parent task not found: ${params.parentTaskId}`,
         );
       }
+      if (parent.parentTaskId !== null) {
+        throw new ZimoRpcError(
+          "INVALID_STATE_TRANSITION",
+          "Delegation depth > 1 is not permitted (strict 1-layer Router -> Worker delegation)",
+          { parentTaskId: parent.taskId, rootTaskId: parent.parentTaskId },
+        );
+      }
+      parentTask = parent;
     }
+
+    const originalPrompt =
+      params.originalPrompt ?? parentTask?.originalPrompt ?? params.goal;
 
     const now = new Date().toISOString();
     const runId = params.runId ?? generateId("run");
@@ -498,6 +523,7 @@ export class HostService {
         runId,
         parentTaskId: params.parentTaskId ?? null,
         goal: params.goal,
+        originalPrompt,
         constraints: params.constraints,
         acceptance: params.acceptance,
         workspace: canonicalWorkspace,
@@ -937,7 +963,7 @@ export class HostService {
     const adapter = await this.requireAvailableAdapter(params.worker);
 
     const promptText = params.handoff
-      ? formatHandoffPrompt(params.handoff, params.prompt)
+      ? formatHandoffPrompt(params.handoff, params.prompt, task.originalPrompt)
       : (params.prompt ?? "");
 
     const sessionId = generateId("sess");

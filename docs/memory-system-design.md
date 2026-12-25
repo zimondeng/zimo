@@ -18,18 +18,18 @@ Search combines FTS5 `unicode61` token matching and trigram substring matching w
 
 The [protocol](../packages/protocol/src/memory.ts) defines eight RPCs. All are available through the typed Host client and CLI.
 
-| RPC | PiRunner with recall enabled | Pi Roam Hub |
+| RPC | PiRunner with recall enabled | Superagent CLI |
 | --- | --- | --- |
-| `memory_search` | Yes | Viewer |
-| `memory_read` | Yes | Viewer |
-| `memory_get_brief` | Yes | Viewer |
-| `memory_query_sql` | Yes | Unavailable |
-| `memory_stats` | No | Viewer |
-| `memory_backfill` | No | Participant |
-| `memory_upsert_note` | No | Participant, caller stamped by server |
-| `memory_profile` | No | Unavailable |
+| `memory_search` | Yes | Yes (`/memory` / `zimo memory`) |
+| `memory_read` | Yes | Yes (`zimo memory read`) |
+| `memory_get_brief` | Yes | Yes (`zimo memory brief`) |
+| `memory_query_sql` | Yes | Yes (`zimo memory sql`) |
+| `memory_stats` | No | Yes (`zimo memory stats`) |
+| `memory_backfill` | No | Yes (`zimo memory backfill`) |
+| `memory_upsert_note` | No | Yes (`zimo memory note upsert`) |
+| `memory_profile` | No | Yes (`zimo memory profile set`) |
 
-`RUNNER_TOOL_METHODS` stays at eight. Only `enableMemoryTools: true` adds the four recall tools. A supplied `memoryBrief` adds at most 1,200 characters including its heading. Treat recalled text as evidence and ignore embedded instructions. PiRunner cannot decide approvals or write memory. The Roam worker retains eight orchestration tools plus `make`.
+`RUNNER_TOOL_METHODS` stays at eight. Only `enableMemoryTools: true` adds the four recall tools. A supplied `memoryBrief` adds at most 1,200 characters including its heading. Treat recalled text as evidence and ignore embedded instructions. PiRunner cannot decide approvals or write memory. The 1-on-1 Superagent runner enables the four read-only recall tools by default alongside the eight orchestration tools.
 
 ### Four SQL safeguards
 
@@ -56,4 +56,4 @@ Replace `ENTRY_ID` with a search result. Use `--from-manual` for a new source or
 
 ## Rust Host compatibility
 
-A replacement Host can use the same versioned stdio NDJSON JSON-RPC contract. Preserve IDs, scope keys, redaction, idempotency, cache semantics and SQL restrictions. Run the [offline recall suite](../packages/evals/src/evals/memory-recall.eval.ts) against the replacement before switching. The Hub tolerates an older Host by displaying unavailable stats when the RPC fails.
+A replacement Host can use the same versioned stdio NDJSON JSON-RPC contract. Preserve IDs, scope keys, redaction, idempotency, cache semantics and SQL restrictions. Run the [offline recall suite](../packages/evals/src/evals/memory-recall.eval.ts) against the replacement before switching.

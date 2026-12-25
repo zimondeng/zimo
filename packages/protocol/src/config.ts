@@ -7,12 +7,22 @@ import {
 } from "./constants.js";
 import { WorkerNameSchema } from "./enums.js";
 
+export const RunnerLlmApiSchema = z.enum([
+  "openai-completions",
+  "openai-responses",
+  "anthropic-messages",
+]);
+
+export type RunnerLlmApi = z.infer<typeof RunnerLlmApiSchema>;
+
 export const RunnerLlmConfigSchema = z
   .object({
     provider: z.string().min(1),
     model: z.string().min(1),
+    api: RunnerLlmApiSchema.optional(),
     baseUrl: z.url().optional(),
     apiKeyEnv: z.string().min(1),
+    contextWindow: z.number().int().positive().optional(),
     maxTurns: z.number().int().positive().optional(),
   })
   .strict();

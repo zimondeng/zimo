@@ -11,7 +11,9 @@ import {
 import {
   anthropicMessagesApi,
   openAICompletionsApi,
+  openAIResponsesApi,
 } from "@earendil-works/pi-ai/compat";
+import type { RunnerLlmApi } from "@zimo/protocol";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import {
   DEFAULT_LLM_API_KEY_ENV,
@@ -138,8 +140,8 @@ function buildGatewayAuth(
 /**
  * Resolves a `@earendil-works/pi-ai` Model + StreamFn from Zimo runner config.
  * Supports built-in providers (OpenAI, Anthropic, Google, DeepSeek, OpenRouter, etc.)
- * as well as custom OpenAI-compatible or Anthropic-compatible gateways via
- * `createProvider` + `openAICompletionsApi()` / `anthropicMessagesApi()`.
+ * as well as custom OpenAI-compatible, OpenAI Responses, or Anthropic-compatible gateways via
+ * `createProvider` + `openAICompletionsApi()` / `openAIResponsesApi()` / `anthropicMessagesApi()`.
  */
 export function resolvePiProvider(
   runnerConfig: ResolvedRunnerLlmConfig,
@@ -150,17 +152,21 @@ export function resolvePiProvider(
 
   const builtin = builtinModels();
 
-  // 1. Built-in provider & catalog model without custom baseUrl override.
-  if (!runnerConfig.baseUrl) {
+  // 1. Built-in provider & catalog model without custom baseUrl or explicit api override.
+  if (!runnerConfig.baseUrl && !runnerConfig.api) {
     const builtinModel = builtin.getModel(
       runnerConfig.provider,
       runnerConfig.model,
     );
     if (builtinModel) {
-      const streamFn: StreamFn = (model, context, options) =>
-        builtin.streamSimple(model, context, options);
+      const model: Model<Api> =
+        runnerConfig.contextWindow !== undefined
+          ? { ...builtinModel, contextWindow: runnerConfig.contextWindow }
+          : builtinModel;
+      const streamFn: StreamFn = (m, context, options) =>
+        builtin.streamSimple(m, context, options);
       return {
-        model: builtinModel,
+        model,
         streamFn,
         getApiKey,
         models: builtin,
@@ -169,15 +175,18 @@ export function resolvePiProvider(
     }
   }
 
-  // 2. Custom OpenAI-compatible (or Anthropic-compatible) gateway / custom model ID.
-  const useAnthropicApi =
+  // 2. Custom gateway / explicit wire API / custom model ID.
+  const inferredAnthropic =
     runnerConfig.provider.toLowerCase() === "anthropic" ||
     runnerConfig.provider.toLowerCase().includes("anthropic-compat");
+  const resolvedApi: RunnerLlmApi =
+    runnerConfig.api ??
+    (inferredAnthropic ? "anthropic-messages" : "openai-completions");
 
   const resolvedBaseUrl =
     runnerConfig.baseUrl ||
     builtin.getProvider(runnerConfig.provider)?.baseUrl ||
-    (useAnthropicApi
+    (resolvedApi === "anthropic-messages"
       ? "https://api.anthropic.com"
       : "https://api.openai.com/v1");
 
@@ -185,31 +194,29 @@ export function resolvePiProvider(
     new Set([runnerConfig.apiKeyEnv, DEFAULT_LLM_API_KEY_ENV]),
   );
 
-  const customModel: Model<Api> = useAnthropicApi
-    ? {
-        id: runnerConfig.model,
-        name: runnerConfig.model,
-        api: "anthropic-messages",
-        provider: runnerConfig.provider,
-        baseUrl: resolvedBaseUrl,
-        reasoning: false,
-        input: ["text"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 200_000,
-        maxTokens: 16_384,
-      }
-    : {
-        id: runnerConfig.model,
-        name: runnerConfig.model,
-        api: "openai-completions",
-        provider: runnerConfig.provider,
-        baseUrl: resolvedBaseUrl,
-        reasoning: false,
-        input: ["text"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 128_000,
-        maxTokens: 16_384,
-      };
+  const contextWindow =
+    runnerConfig.contextWindow ??
+    (resolvedApi === "anthropic-messages" ? 200_000 : 128_000);
+
+  const customModel: Model<Api> = {
+    id: runnerConfig.model,
+    name: runnerConfig.model,
+    api: resolvedApi,
+    provider: runnerConfig.provider,
+    baseUrl: resolvedBaseUrl,
+    reasoning: false,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow,
+    maxTokens: 16_384,
+  };
+
+  const apiStreams =
+    resolvedApi === "anthropic-messages"
+      ? anthropicMessagesApi()
+      : resolvedApi === "openai-responses"
+        ? openAIResponsesApi()
+        : openAICompletionsApi();
 
   const provider = createProvider({
     id: runnerConfig.provider,
@@ -222,7 +229,7 @@ export function resolvePiProvider(
       env,
     ),
     models: [customModel],
-    api: useAnthropicApi ? anthropicMessagesApi() : openAICompletionsApi(),
+    api: apiStreams,
   });
 
   const models = createModels();

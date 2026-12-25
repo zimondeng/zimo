@@ -12,7 +12,10 @@ import {
   type RequestApprovalResult,
   type Usage,
 } from "@zimo/protocol";
-import type { LoadedZimoConfig } from "../config/config.js";
+import {
+  resolveEffectiveZimoEnv,
+  type LoadedZimoConfig,
+} from "../config/config.js";
 import type { HostRpcClient } from "../rpc/host-client.js";
 import {
   createSyntheticOfflineModel,
@@ -55,6 +58,12 @@ export interface PiRunnerOptions {
   maxTurns?: number;
   toolExecution?: "parallel" | "sequential";
   awaitDispatch?: boolean;
+  initialMessages?: AgentMessage[];
+  sessionId?: string;
+  transformContext?: (
+    messages: AgentMessage[],
+    signal?: AbortSignal,
+  ) => Promise<AgentMessage[]>;
   env?: NodeJS.ProcessEnv;
   onEvent?: (event: AgentEvent) => void;
 }
@@ -178,7 +187,11 @@ export class PiRunner {
       streamFn = options.streamFn;
       model = options.model ?? createSyntheticOfflineModel();
     } else if (options.config?.runner) {
-      const resolved = resolvePiProvider(options.config.runner, options.env);
+      const { effectiveEnv } = resolveEffectiveZimoEnv(
+        options.config.zimoHome,
+        options.env ?? process.env,
+      );
+      const resolved = resolvePiProvider(options.config.runner, effectiveEnv);
       model = options.model ?? resolved.model;
       streamFn = resolved.streamFn;
       getApiKey = getApiKey ?? resolved.getApiKey;
@@ -195,9 +208,13 @@ export class PiRunner {
         systemPrompt,
         model,
         tools: this.tools,
+        ...(options.initialMessages ? { messages: options.initialMessages } : {}),
       },
       streamFn,
       ...(getApiKey ? { getApiKey } : {}),
+      ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+      ...(options.transformContext ? { transformContext: options.transformContext } : {}),
+      identity: { client: "zimo-superagent" },
       toolExecution: options.toolExecution ?? "parallel",
       missingToolError: (toolCall) => {
         if (toolCall.name === "decide_approval") {
@@ -221,6 +238,26 @@ export class PiRunner {
 
   getMessages(): readonly AgentMessage[] {
     return this.agent.state.messages;
+  }
+
+  getModel(): Model<Api> {
+    return this.agent.state.model;
+  }
+
+  replaceMessages(messages: AgentMessage[]): void {
+    this.agent.state.messages = messages;
+  }
+
+  followUp(input: string): void {
+    this.agent.followUp({
+      role: "user",
+      content: input,
+      timestamp: Date.now(),
+    });
+  }
+
+  isStreaming(): boolean {
+    return this.agent.state.isStreaming;
   }
 
   reset(): void {
