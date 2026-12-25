@@ -5,8 +5,10 @@ import { PiRunner, type RunnerToolCallRecord } from "../agent/pi-runner.js";
 import { resolvePiProvider } from "../agent/provider.js";
 import {
   DEFAULT_LLM_API_KEY_ENV,
+  RUNNER_NON_SECRET_ENV_KEYS,
   initZimoConfig,
   loadZimoConfig,
+  removeZimoEnvKeys,
   resolveEffectiveZimoEnv,
   upsertZimoEnvValue,
   type LoadedZimoConfig,
@@ -513,6 +515,7 @@ export class SuperagentRunner {
         runner: resolved.rawRunner,
         overwrite: true,
       });
+      removeZimoEnvKeys(this.zimoHome, RUNNER_NON_SECRET_ENV_KEYS);
       if (resolved.apiKey) {
         upsertZimoEnvValue(this.zimoHome, DEFAULT_LLM_API_KEY_ENV, resolved.apiKey);
       }

@@ -225,10 +225,25 @@ export function resolveModelChoice(
       catalog.find((e) => e.model.toLowerCase() === ql);
 
     if (!matched) {
-      // Allow ad-hoc `provider/model` or bare `model` (reusing current provider/gateway).
+      // Allow ad-hoc `provider/model` or bare/nested gateway model ID (e.g. `auto/gpt-5.6-luna` on `magpie`).
       const slashIdx = q.indexOf("/");
-      if (slashIdx > 0 && slashIdx < q.length - 1) {
-        const provider = q.slice(0, slashIdx).trim();
+      const currentProvider = options.loadedConfig?.runner?.provider;
+      const knownProviders = new Set<string>([
+        ...BUILTIN_PREFERRED_PROVIDERS,
+        "ollama",
+        ...catalog.map((e) => e.provider.toLowerCase()),
+      ]);
+      const prefix = slashIdx > 0 ? q.slice(0, slashIdx).trim() : "";
+      const matchesCurrentPrefix =
+        Boolean(currentProvider) &&
+        prefix.toLowerCase() === currentProvider!.toLowerCase();
+      const shouldSplitProvider =
+        slashIdx > 0 &&
+        slashIdx < q.length - 1 &&
+        (matchesCurrentPrefix || knownProviders.has(prefix.toLowerCase()));
+
+      if (shouldSplitProvider) {
+        const provider = prefix;
         const model = q.slice(slashIdx + 1).trim();
         const base =
           options.loadedConfig?.runner?.provider.toLowerCase() ===

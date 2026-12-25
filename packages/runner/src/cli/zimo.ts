@@ -25,10 +25,12 @@ import { PiRunner } from "../agent/pi-runner.js";
 import { checkProxyEnvironment } from "../agent/provider.js";
 import {
   DEFAULT_LLM_API_KEY_ENV,
+  RUNNER_NON_SECRET_ENV_KEYS,
   defaultProviderApiKeyEnv,
   initZimoConfig,
   loadZimoConfig,
   redactConfigForDisplay,
+  removeZimoEnvKeys,
   resolveEffectiveZimoEnv,
   resolveZimoHome,
   upsertZimoEnvValue,
@@ -921,6 +923,10 @@ function handleInit(
     ...(runner ? { runner } : {}),
     overwrite,
   });
+
+  if (runner && (initRes.created || overwrite)) {
+    removeZimoEnvKeys(zimoHome, RUNNER_NON_SECRET_ENV_KEYS);
+  }
 
   let envUpdated = false;
   if (importedApiKey && (initRes.created || overwrite)) {

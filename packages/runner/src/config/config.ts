@@ -14,6 +14,14 @@ import {
 
 export const DEFAULT_LLM_API_KEY_ENV = "ZIMO_LLM_API_KEY";
 
+export const RUNNER_NON_SECRET_ENV_KEYS = [
+  "ZIMO_LLM_PROVIDER",
+  "ZIMO_LLM_MODEL",
+  "ZIMO_LLM_API",
+  "ZIMO_LLM_BASE_URL",
+  "ZIMO_LLM_CONTEXT_WINDOW",
+] as const;
+
 export interface ResolvedRunnerLlmConfig {
   provider: string;
   model: string;
@@ -227,6 +235,45 @@ export function upsertZimoEnvValue(
   return envFilePath;
 }
 
+/**
+ * Removes specific keys from `<zimoHome>/.env` while preserving comments and
+ * all other entries (e.g. `ZIMO_LLM_API_KEY`). No-op if `.env` does not exist.
+ */
+export function removeZimoEnvKeys(
+  zimoHome: string,
+  keys: readonly string[],
+): boolean {
+  if (keys.length === 0) {
+    return false;
+  }
+  const envFilePath = path.join(zimoHome, ".env");
+  if (!fs.existsSync(envFilePath)) {
+    return false;
+  }
+  const raw = fs.readFileSync(envFilePath, "utf8");
+  const lines = raw.split(/\r?\n/);
+  const keyPatterns = keys.map(
+    (key) => new RegExp(`^\\s*(?:export\\s+)?${key}\\s*=`),
+  );
+  let removed = false;
+  const nextLines = lines.filter((line) => {
+    if (keyPatterns.some((pattern) => pattern.test(line))) {
+      removed = true;
+      return false;
+    }
+    return true;
+  });
+  if (!removed) {
+    return false;
+  }
+  const trimmed = nextLines.join("\n").replace(/\n*$/, "");
+  fs.writeFileSync(envFilePath, trimmed ? `${trimmed}\n` : "", {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  return true;
+}
+
 export function resolveEffectiveZimoEnv(
   zimoHome: string,
   rawEnv: NodeJS.ProcessEnv = process.env,
@@ -251,10 +298,14 @@ export function loadZimoConfig(
 ): LoadedZimoConfig {
   const rawEnv = options.env ?? process.env;
   const zimoHome = resolveZimoHome(options.zimoHome, rawEnv);
-  const { envFilePath, envFileExists, effectiveEnv } = resolveEffectiveZimoEnv(
-    zimoHome,
-    rawEnv,
-  );
+  const { envFilePath, envFileExists, values: dotEnvValues } =
+    loadZimoEnvFile(zimoHome);
+  const effectiveEnv: NodeJS.ProcessEnv = { ...dotEnvValues };
+  for (const [k, v] of Object.entries(rawEnv)) {
+    if (v !== undefined) {
+      effectiveEnv[k] = v;
+    }
+  }
 
   const configPath = path.join(zimoHome, "config.json");
   const configFileExists = fs.existsSync(configPath);
@@ -283,7 +334,12 @@ export function loadZimoConfig(
     ...(options.extraAllowedWorkspaces ?? []),
   ]);
 
-  const runner = resolveRunnerLlmConfig(fileConfig.runner, effectiveEnv);
+  const runner = resolveRunnerLlmConfig(
+    fileConfig.runner,
+    rawEnv,
+    dotEnvValues,
+    effectiveEnv,
+  );
 
   return {
     zimoHome,
@@ -368,26 +424,41 @@ export function redactConfigForDisplay(
 
 function resolveRunnerLlmConfig(
   fileRunner: RunnerLlmConfig | undefined,
-  env: NodeJS.ProcessEnv,
+  shellEnv: NodeJS.ProcessEnv,
+  dotEnvValues: Record<string, string>,
+  effectiveEnv: NodeJS.ProcessEnv,
 ): ResolvedRunnerLlmConfig | null {
-  const envProvider = env["ZIMO_LLM_PROVIDER"]?.trim();
-  const envModel = env["ZIMO_LLM_MODEL"]?.trim();
-  const envApiRaw = env["ZIMO_LLM_API"]?.trim();
-  const envBaseUrl = env["ZIMO_LLM_BASE_URL"]?.trim();
-  const envContextWindowRaw = env["ZIMO_LLM_CONTEXT_WINDOW"]?.trim();
-  const envDirectKey = env[DEFAULT_LLM_API_KEY_ENV]?.trim();
+  const shellProvider = shellEnv["ZIMO_LLM_PROVIDER"]?.trim();
+  const shellModel = shellEnv["ZIMO_LLM_MODEL"]?.trim();
+  const shellApiRaw = shellEnv["ZIMO_LLM_API"]?.trim();
+  const shellBaseUrl = shellEnv["ZIMO_LLM_BASE_URL"]?.trim();
+  const shellContextWindowRaw = shellEnv["ZIMO_LLM_CONTEXT_WINDOW"]?.trim();
+  const shellDirectKey = shellEnv[DEFAULT_LLM_API_KEY_ENV]?.trim();
 
-  const hasAnyEnvOverride = Boolean(
-    envProvider ||
-      envModel ||
-      envApiRaw ||
-      envBaseUrl ||
-      envContextWindowRaw ||
-      envDirectKey,
+  // Only fall back to non-secret routing keys in `.env` when `config.json` has no `runner` block,
+  // so stale `.env` entries can never silently override `config.json`.
+  const dotFallback = fileRunner ? undefined : dotEnvValues;
+  const envProvider = shellProvider || dotFallback?.["ZIMO_LLM_PROVIDER"]?.trim();
+  const envModel = shellModel || dotFallback?.["ZIMO_LLM_MODEL"]?.trim();
+  const envApiRaw = shellApiRaw || dotFallback?.["ZIMO_LLM_API"]?.trim();
+  const envBaseUrl = shellBaseUrl || dotFallback?.["ZIMO_LLM_BASE_URL"]?.trim();
+  const envContextWindowRaw =
+    shellContextWindowRaw || dotFallback?.["ZIMO_LLM_CONTEXT_WINDOW"]?.trim();
+
+  const hasShellRoutingOverride = Boolean(
+    shellProvider ||
+      shellModel ||
+      shellApiRaw ||
+      shellBaseUrl ||
+      shellContextWindowRaw ||
+      shellDirectKey,
+  );
+  const usedDotEnvRouting = Boolean(
+    !fileRunner && (dotFallback?.["ZIMO_LLM_PROVIDER"]?.trim() || dotFallback?.["ZIMO_LLM_MODEL"]?.trim()),
   );
 
-  const provider = envProvider || fileRunner?.provider;
-  const model = envModel || fileRunner?.model;
+  const provider = shellProvider || fileRunner?.provider || envProvider;
+  const model = shellModel || fileRunner?.model || envModel;
 
   if (!provider || !model) {
     return null;
@@ -409,18 +480,19 @@ function resolveRunnerLlmConfig(
     contextWindow = parsedWindow;
   }
 
-  const baseUrl = envBaseUrl || fileRunner?.baseUrl;
-  const apiKeyEnv = envDirectKey
+  const baseUrl = shellBaseUrl || fileRunner?.baseUrl || envBaseUrl;
+  const effectiveDirectKey = effectiveEnv[DEFAULT_LLM_API_KEY_ENV]?.trim();
+  const apiKeyEnv = effectiveDirectKey
     ? DEFAULT_LLM_API_KEY_ENV
     : fileRunner?.apiKeyEnv ||
       defaultProviderApiKeyEnv(provider) ||
       DEFAULT_LLM_API_KEY_ENV;
 
   const apiKeyConfigured = Boolean(
-    envDirectKey ||
-      env[apiKeyEnv]?.trim() ||
+    effectiveDirectKey ||
+      effectiveEnv[apiKeyEnv]?.trim() ||
       (defaultProviderApiKeyEnv(provider)
-        ? env[defaultProviderApiKeyEnv(provider)!]?.trim()
+        ? effectiveEnv[defaultProviderApiKeyEnv(provider)!]?.trim()
         : undefined),
   );
 
@@ -435,7 +507,7 @@ function resolveRunnerLlmConfig(
       ? { maxTurns: fileRunner.maxTurns }
       : {}),
     apiKeyConfigured,
-    source: hasAnyEnvOverride ? "env" : "config",
+    source: hasShellRoutingOverride || usedDotEnvRouting ? "env" : "config",
   };
 }
 

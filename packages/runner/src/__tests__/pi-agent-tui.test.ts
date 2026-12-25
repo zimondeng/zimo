@@ -16,6 +16,7 @@ import {
   loadExtensions,
   loadZimoConfig,
   resolveDefaultHostScriptPath,
+  resolveModelChoice,
   runInitWizard,
   runZimoCli,
   type HostRpcClient,
@@ -474,6 +475,116 @@ describe("Interactive `zimo init` wizard & global Host resolution", () => {
     const resolved = resolveDefaultHostScriptPath();
     expect(resolved.endsWith(path.join("dist", "bin", "zimo-host.js"))).toBe(true);
     expect(fs.existsSync(resolved)).toBe(true);
+  });
+
+  it("lets config.json override stale .env routing keys while preserving shell overrides and .env secrets", () => {
+    const dir = makeTempDir("zimo-env-prec-");
+    const zimoHome = path.join(dir, "zimo-home");
+    fs.mkdirSync(zimoHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(zimoHome, "config.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        allowedWorkspaces: [dir],
+        runner: {
+          provider: "magpie",
+          model: "codex/gpt-6.3-astra",
+          api: "openai-responses",
+          baseUrl: "https://relay.example.test:8445/v1",
+          apiKeyEnv: "ZIMO_LLM_API_KEY",
+          contextWindow: 271000,
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(zimoHome, ".env"),
+      [
+        'ZIMO_LLM_PROVIDER="anthropic"',
+        'ZIMO_LLM_MODEL="claude-sonnet-5"',
+        'ZIMO_LLM_BASE_URL="http://stale.example.test"',
+        'ZIMO_LLM_API_KEY="sk-kept-secret"',
+      ].join("\n") + "\n",
+    );
+
+    const loaded = loadZimoConfig({ zimoHome, env: {} });
+    expect(loaded.runner?.provider).toBe("magpie");
+    expect(loaded.runner?.model).toBe("codex/gpt-6.3-astra");
+    expect(loaded.runner?.baseUrl).toBe("https://relay.example.test:8445/v1");
+    expect(loaded.apiKeyConfigured).toBe(true);
+    expect(loaded.runner?.source).toBe("config");
+
+    const shellOverride = loadZimoConfig({
+      zimoHome,
+      env: { ZIMO_LLM_MODEL: "override-model" },
+    });
+    expect(shellOverride.runner?.model).toBe("override-model");
+    expect(shellOverride.runner?.provider).toBe("magpie");
+    expect(shellOverride.runner?.source).toBe("env");
+  });
+
+  it("cleans stale non-secret routing keys from .env during runInitWizard", async () => {
+    const dir = makeTempDir("zimo-wiz-clean-env-");
+    const zimoHome = path.join(dir, "zimo-home");
+    const dbPath = createFakeCcSwitchDb(dir);
+    fs.mkdirSync(zimoHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(zimoHome, ".env"),
+      [
+        'ZIMO_LLM_PROVIDER="anthropic"',
+        'ZIMO_LLM_MODEL="claude-sonnet-5"',
+        'ZIMO_LLM_BASE_URL="http://stale.example.test"',
+        'KEEP_ME="yes"',
+      ].join("\n") + "\n",
+    );
+
+    const stdin = Readable.from(["1\n", "1\n", "1\n", "\n"]);
+    await runInitWizard({
+      zimoHome,
+      defaultWorkspace: dir,
+      ccSwitchDbPath: dbPath,
+      env: {},
+      stdin,
+      stdout: { write: () => true },
+      stderr: { write: () => true },
+    });
+
+    const envRaw = fs.readFileSync(path.join(zimoHome, ".env"), "utf8");
+    expect(envRaw).not.toContain("ZIMO_LLM_PROVIDER");
+    expect(envRaw).not.toContain("ZIMO_LLM_MODEL");
+    expect(envRaw).not.toContain("ZIMO_LLM_BASE_URL");
+    expect(envRaw).toContain('KEEP_ME="yes"');
+    expect(envRaw).toContain("sk-ccswitch-secret-999");
+  });
+
+  it("keeps slash-containing gateway model IDs under the current provider", () => {
+    const dir = makeTempDir("zimo-nested-model-");
+    const zimoHome = path.join(dir, "zimo-home");
+    fs.mkdirSync(zimoHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(zimoHome, "config.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        allowedWorkspaces: [dir],
+        runner: {
+          provider: "magpie",
+          model: "codex/gpt-6.3-astra",
+          api: "openai-responses",
+          baseUrl: "https://relay.example.test:8445/v1",
+          apiKeyEnv: "ZIMO_LLM_API_KEY",
+          contextWindow: 271000,
+        },
+      }),
+    );
+
+    const loaded = loadZimoConfig({ zimoHome, env: { ZIMO_LLM_API_KEY: "dummy" } });
+    const resolved = resolveModelChoice("auto/gpt-5.6-luna", {
+      loadedConfig: loaded,
+      env: { ZIMO_LLM_API_KEY: "dummy" },
+      ccSwitchDbPath: path.join(dir, "missing.db"),
+    });
+    expect(resolved.rawRunner.provider).toBe("magpie");
+    expect(resolved.rawRunner.model).toBe("auto/gpt-5.6-luna");
+    expect(resolved.rawRunner.baseUrl).toBe("https://relay.example.test:8445/v1");
   });
 });
 

@@ -9,10 +9,12 @@ import {
 } from "../config/cc-switch.js";
 import {
   DEFAULT_LLM_API_KEY_ENV,
+  RUNNER_NON_SECRET_ENV_KEYS,
   defaultProviderApiKeyEnv,
   initZimoConfig,
   loadZimoConfig,
   redactConfigForDisplay,
+  removeZimoEnvKeys,
   upsertZimoEnvValue,
   type RedactedConfigSummary,
 } from "../config/config.js";
@@ -378,6 +380,8 @@ export async function runInitWizard(
       runner,
       overwrite: true,
     });
+
+    removeZimoEnvKeys(options.zimoHome, RUNNER_NON_SECRET_ENV_KEYS);
 
     let envUpdated = false;
     if (apiKeyToSave) {
