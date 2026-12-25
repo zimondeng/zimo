@@ -4,7 +4,7 @@ import path from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
 import { stripVTControlCharacters } from "node:util";
-import { visibleWidth, type Terminal } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth, type Terminal } from "@earendil-works/pi-tui";
 import type { TraceEvent } from "@zimo/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -78,18 +78,27 @@ function createFakeCcSwitchDb(dir: string): string {
 function createMemoryTerminal(): Terminal & {
   output: string;
   sendInput(data: string): void;
+  resize(columns: number, rows: number): void;
 } {
   let onInputCb: ((data: string) => void) | null = null;
+  let resize: (() => void) | null = null;
   const term = {
     output: "",
     columns: 120,
     rows: 40,
     kittyProtocolActive: false,
-    start(onInput: (data: string) => void, _onResize: () => void) {
+    start(onInput: (data: string) => void, onResize: () => void) {
       onInputCb = onInput;
+      resize = onResize;
+    },
+    resize(columns: number, rows: number) {
+      term.columns = columns;
+      term.rows = rows;
+      resize?.();
     },
     stop() {
       onInputCb = null;
+      resize = null;
     },
     async drainInput() {},
     write(data: string) {
@@ -589,7 +598,61 @@ describe("Interactive `zimo init` wizard & global Host resolution", () => {
   });
 });
 
+function visibleFrame(app: ZimoTuiApp): string[] {
+  app.tui.renderNow();
+  const { previousLines, previousViewportTop, previousHeight } = app.tui.captureRenderState();
+  const lines = Array.from({ length: previousHeight }, (_, row) =>
+    stripVTControlCharacters(previousLines[previousViewportTop + row] ?? ""),
+  );
+  const footer = truncateToWidth(` ${app["footerText"]}`, app.terminal.columns);
+  expect(footer.trim()).not.toBe("");
+  expect(lines.at(-1)?.trim()).toBe(stripVTControlCharacters(footer).trim());
+  return lines;
+}
+
 describe("Streaming Pi-TUI & bare `zimo` CLI entrypoint", () => {
+  it.each(["multiline", "autocomplete"])("restores input after %s shrinks in native scrollback", async mode => {
+    const dir = makeTempDir("zimo-scroll-");
+    const term = createMemoryTerminal();
+    term.resize(60, 16);
+    const app = new ZimoTuiApp({
+      hostClient: createMockHost(),
+      makePrivilegedClient: () => createMockHost({ privileged: true }),
+      loadedConfig: loadZimoConfig({ zimoHome: dir, env: {} }),
+      workspace: dir,
+      terminal: term,
+      runnerOverrides: { streamFn: createScriptedRunnerStreamFn([]) },
+    });
+    await app.start();
+    try {
+      app["appendSystemNotice"](Array.from({ length: 25 }, (_, i) => `history ${i}`).join("\n"));
+      const editor = app["editor"];
+      editor.setText(mode === "multiline" ? "one" : "/");
+      const idle = visibleFrame(app);
+      expect(app.tui.captureRenderState().previousViewportTop).toBeGreaterThan(0);
+      let top: number | undefined;
+      for (let cycle = 0; cycle < 3; cycle++) {
+        if (mode === "multiline") {
+          editor.setText("one\ntwo\nthree");
+          expect(visibleFrame(app)[13]).toContain("three");
+          for (let i = 0; i < 10; i++) term.sendInput("\x7f");
+        } else {
+          editor.setText("");
+          term.sendInput("/");
+          await vi.waitFor(() => expect(visibleFrame(app).join("\n")).toContain("Show commands"));
+          term.sendInput("\x1b");
+        }
+        expect(visibleFrame(app).slice(-4)).toEqual(idle.slice(-4));
+        const state = app.tui.captureRenderState();
+        top ??= state.previousViewportTop;
+        expect(state.previousViewportTop).toBe(top);
+        expect(state.hardwareCursorRow - top).toBe(13);
+      }
+    } finally {
+      await app.stop();
+    }
+  });
+
   it("keeps interleaved calls in start order and completes only the final reply", async () => {
     const dir = makeTempDir("zimo-order-");
     const app = new ZimoTuiApp({
@@ -598,11 +661,13 @@ describe("Streaming Pi-TUI & bare `zimo` CLI entrypoint", () => {
       loadedConfig: loadZimoConfig({ zimoHome: dir, env: {} }),
       workspace: dir,
       terminal: createMemoryTerminal(),
-      runnerOverrides: { streamFn: createScriptedRunnerStreamFn([{ text: "????" }]) },
+      runnerOverrides: { streamFn: createScriptedRunnerStreamFn([{
+        text: "调用前", toolCalls: [{ name: "list_workers", arguments: {} }],
+      }, { text: "最终回复" }]) },
     });
     await app.start();
     try {
-      const send = app.superagent.sendMessage.bind(app.superagent);
+      const send = vi.spyOn(app.superagent, "sendMessage");
       const emit = app.superagent["handleAgentEvent"].bind(app.superagent);
       const delta = (delta: string) => emit({
         type: "message_update", assistantMessageEvent: { type: "text_delta", delta },
@@ -612,20 +677,118 @@ describe("Streaming Pi-TUI & bare `zimo` CLI entrypoint", () => {
       const end = (toolCallId: string, isError: boolean) =>
         emit({ type: "tool_execution_end", toolCallId, toolName: "read", isError, result: {}, durationMs: 1000 });
       const transcript = () => app["transcript"].render(80).map(stripVTControlCharacters)
-        .map(line => line.trim()).filter(Boolean).slice(2);
-      vi.spyOn(app.superagent, "sendMessage").mockImplementationOnce(async input => {
-        delta("??");
+        .map(line => line.trim()).filter(Boolean);
+      const replies = () => {
+        const lines = transcript();
+        return lines.slice(lines.lastIndexOf("prompt") + 1);
+      };
+      type Reply = Awaited<ReturnType<typeof app.superagent.sendMessage>>;
+      let pending: string[] = [];
+      send.mockImplementationOnce(async () => {
+        delta("之前");
         start("a");
-        delta("??");
+        delta("之间");
         start("b");
         end("b", true);
+        pending = replies();
         end("a", false);
-        delta("?");
-        delta("?");
-        return { ...await send(input), finalText: "??????" };
+        delta("最");
+        delta("终");
+        return { finalText: "最终完整回复" } as Reply;
       });
       await app.sendUserPrompt("prompt");
-      expect(transcript()).toEqual(["??", "? read (1.0s)", "??", "? read (1.0s)", "??????"]);
+      expect(pending).toEqual(["之前", "▸ read …", "之间", "✖ read (1.0s)"]);
+      expect(replies()).toEqual(["之前", "✔ read (1.0s)", "之间", "✖ read (1.0s)", "最终完整回复"]);
+
+      send.mockImplementationOnce(async () => {
+        delta("前言");
+        start("a");
+        end("a", false);
+        return { finalText: "仅最终消息" } as Reply;
+      });
+      await app.sendUserPrompt("prompt");
+      expect(replies()).toEqual(["前言", "✔ read (1.0s)", "仅最终消息"]);
+
+      // A terminating tool leaves its own assistant message as the last one.
+      send.mockImplementationOnce(async () => {
+        emit({
+          type: "message_end",
+          message: { role: "assistant", content: [{ type: "text", text: "等待审批" }] },
+        } as Parameters<typeof emit>[0]);
+        start("a");
+        end("a", false);
+        return { finalText: "等待审批" } as Reply;
+      });
+      await app.sendUserPrompt("prompt");
+      expect(replies()).toEqual(["等待审批", "✔ read (1.0s)"]);
+
+      // Run the real Pi loop with a scripted model and the mock Host.
+      await app.sendUserPrompt("prompt");
+      expect(replies()).toEqual(["调用前", expect.stringMatching(/^✔ list_workers/), "最终回复"]);
+      expect(await send.mock.results.at(-1)!.value).toMatchObject({ finalText: "最终回复" });
+    } finally {
+      await app.stop();
+    }
+  });
+
+  it("aligns wrapped text, keeps Markdown nesting and anchors input across status changes and resize", async () => {
+    const dir = makeTempDir("zimo-layout-");
+    const term = createMemoryTerminal();
+    const app = new ZimoTuiApp({
+      hostClient: createMockHost(),
+      makePrivilegedClient: () => createMockHost({ privileged: true }),
+      loadedConfig: loadZimoConfig({ zimoHome: dir, env: {} }),
+      workspace: dir,
+      terminal: term,
+      runnerOverrides: { streamFn: createScriptedRunnerStreamFn([
+        { text: "普通回复正文".repeat(5) + "\n\n- 外层\n  - 内层" },
+      ]) },
+    });
+    await app.start();
+    try {
+      await app.sendUserPrompt("输入正文".repeat(6) + "\n续行");
+      app["editor"].setText("草稿");
+      const panel = app["workerPanel"];
+      const worker = {
+        dispatchId: "d", taskId: null, worker: "中文助手", role: null, mode: null,
+        startedAt: "", lastActivityAt: "", status: "running", progressBytes: 0,
+        progressChunks: 0, lastActivity: "读取文件".repeat(10),
+      };
+      const approval = {
+        approvalId: "审批", planVersion: null, taskId: null, planPath: null, summary: null, createdAt: "",
+      };
+      panel.setState([worker], [approval]);
+      for (const width of [1, 4, 5, 8, 15, 26, 27, 28, 39, 100]) {
+        const rows = panel.render(width);
+        expect(rows.map(visibleWidth)).toEqual(rows.map(() => width));
+        if (width >= 5) expect(stripVTControlCharacters(rows[0]!)).toMatch(/^┌.*┐$/);
+      }
+      panel.setState([], []);
+      const frame = () => visibleFrame(app);
+      for (const [width, height] of [[120, 40], [24, 16], [90, 40], [90, 24]] as const) {
+        term.resize(width, height);
+        const idle = frame();
+        const row = idle.findIndex(line => line.startsWith(" 草稿"));
+        expect(row).toBe(height - 3);
+        expect(visibleWidth(idle.at(-1)!)).toBeLessThanOrEqual(width);
+        panel.setState([worker], [approval]);
+        app["startLoader"]("正在思考");
+        const active = frame();
+        expect(active[row]).toEqual(idle[row]);
+        expect(active.join("\n")).toContain("正在思考");
+        expect(active.join("\n")).toContain("中文助手");
+        app["stopLoader"]();
+        panel.setState([], []);
+        const cleared = frame();
+        expect(cleared[row]).toEqual(idle[row]);
+        expect(cleared.join("\n")).not.toMatch(/正在思考|中文助手/);
+      }
+      const lines = app["transcript"].render(24).map(stripVTControlCharacters);
+      const plain = lines.filter(line => /[输入正文续行普通回复]/.test(line));
+      expect(plain.length).toBeGreaterThan(5);
+      expect(plain.every(line => /^ [^ ]/.test(line))).toBe(true);
+      expect(lines.find(line => line.includes("内层"))!.search(/\S/))
+        .toBeGreaterThan(lines.find(line => line.includes("外层"))!.search(/\S/));
     } finally {
       await app.stop();
     }

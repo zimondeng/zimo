@@ -1,5 +1,5 @@
 import type { Component } from "@earendil-works/pi-tui";
-import { truncateToWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type {
   ActiveWorkerSnapshot,
   PendingApprovalInfo,
@@ -53,13 +53,16 @@ export class WorkerStatusPanel implements Component {
     }
 
     const lines: string[] = [];
-    const safeWidth = Math.max(20, width);
-    const innerWidth = safeWidth - 4;
+    if (width <= 0) return [];
+    const framed = width >= 5;
+    const innerWidth = framed ? width - 4 : width;
 
     if (this.workers.length > 0) {
-      const header = `Active ACP Workers (${this.workers.length})`;
-      const topFill = Math.max(0, safeWidth - header.length - 5);
-      lines.push(style.cyan(`┌─ ${header} ${"─".repeat(topFill)}┐`));
+      if (framed) {
+        const header = truncateToWidth(`Active ACP Workers (${this.workers.length})`, width - 5, "…");
+        const topFill = width - visibleWidth(header) - 5;
+        lines.push(style.cyan(`┌─ ${header} ${"─".repeat(topFill)}┐`));
+      }
 
       for (const w of this.workers) {
         const rolePart = w.role ? `/${w.role}` : "";
@@ -69,30 +72,24 @@ export class WorkerStatusPanel implements Component {
         const perm = w.lastPermission ? ` · perm:${w.lastPermission}` : "";
         const bytes = w.progressBytes > 0 ? ` · ${formatBytes(w.progressBytes)}` : "";
         const raw = `● ${w.worker}${rolePart}${modePart} ${elapsed}${activity}${perm}${bytes}`;
-        lines.push(
-          `${style.cyan("│")} ${truncateToWidth(raw, innerWidth)}${" ".repeat(
-            Math.max(0, innerWidth - visibleLen(truncateToWidth(raw, innerWidth))),
-          )} ${style.cyan("│")}`,
-        );
+        const body = truncateToWidth(raw.replace(/[\r\n\t]/g, " "), innerWidth, "…", true);
+        lines.push(framed ? `${style.cyan("│")} ${body} ${style.cyan("│")}` : body);
       }
 
-      lines.push(style.cyan(`└${"─".repeat(safeWidth - 2)}┘`));
+      if (framed) lines.push(style.cyan(`└${"─".repeat(width - 2)}┘`));
     }
 
     if (this.approvals.length > 0) {
       for (const apr of this.approvals) {
+        const margin = width >= 3 ? " " : "";
         const msg = truncateToWidth(
           `! Approval waiting: ${apr.approvalId} (plan v${apr.planVersion ?? "?"}${apr.taskId ? `, task ${apr.taskId}` : ""}) — press Ctrl+O to review`,
-          safeWidth - 2,
+          width - 2 * margin.length, "…", true,
         );
-        lines.push(style.bgWarn(style.bold(style.brightYellow(` ${msg} `))));
+        lines.push(style.bgWarn(style.bold(style.brightYellow(`${margin}${msg}${margin}`))));
       }
     }
 
     return lines;
   }
-}
-
-function visibleLen(s: string): number {
-  return s.replace(/\x1b\[[0-9;]*m/g, "").length;
 }

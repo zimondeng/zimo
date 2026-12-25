@@ -52,6 +52,8 @@ export interface ZimoTuiOptions {
   >;
 }
 
+const BODY_PADDING = 1;
+
 const BUILTIN_SLASH_COMMANDS: readonly SlashCommand[] = [
   { name: "help", description: "Show commands and shortcuts" },
   { name: "model", description: "Switch active LLM model (opens picker)" },
@@ -95,7 +97,9 @@ export class ZimoTuiApp {
   private readonly workerPanel: WorkerStatusPanel;
   private readonly loaderContainer: Container;
   private readonly editor: Editor;
-  private readonly footerText: Text;
+  private footerText = "";
+  private pageHeight = 0;
+  private pageSize = "";
 
   private activeLoader: Loader | null = null;
   private activeOverlay: OverlayHandle | null = null;
@@ -119,10 +123,6 @@ export class ZimoTuiApp {
       this.resolveExit = resolve;
     });
 
-    let currentStreamMd: Markdown | null = null;
-    let currentStreamText = "";
-    let currentToolContainer: Container | null = null;
-
     this.superagent = new SuperagentRunner({
       hostClient: options.hostClient,
       config: options.loadedConfig,
@@ -133,35 +133,25 @@ export class ZimoTuiApp {
       ...(options.env ? { env: options.env } : {}),
       ...options.runnerOverrides,
       onTextDelta: (delta) => {
-        currentStreamText += delta;
-        if (!currentStreamMd) {
-          currentStreamMd = new Markdown("", 1, 0, this.mdTheme);
-          this.transcript.addChild(currentStreamMd);
-        }
-        currentStreamMd.setText(currentStreamText);
+        this.setStreamText(this.streamText + delta);
+        this.assistantEnded = false;
+      },
+      onAssistantEnd: (text) => {
+        // Pi emits this before tool execution, even when there were no text deltas.
+        if (text) this.setStreamText(text);
+        this.endSegment();
+        this.assistantEnded = true;
+      },
+      onToolStart: (toolName, _args, id) => {
+        this.endSegment();
+        this.toolRow(id).setText(style.dim(style.cyan(`▸ ${toolName} …`)));
         this.tui.requestRender();
       },
-      onToolStart: (toolName) => {
-        if (!currentToolContainer) {
-          currentToolContainer = new Container();
-          this.transcript.addChild(currentToolContainer);
-        }
-        currentToolContainer.addChild(
-          new Text(style.dim(style.cyan(`  ▸ ${toolName} …`)), 0, 0),
-        );
-        this.tui.requestRender();
-      },
-      onToolEnd: (toolName, isError, durationMs) => {
-        if (!currentToolContainer) {
-          currentToolContainer = new Container();
-          this.transcript.addChild(currentToolContainer);
-        }
+      onToolEnd: (toolName, isError, durationMs, id) => {
         const dur =
           durationMs !== undefined ? ` (${(durationMs / 1000).toFixed(1)}s)` : "";
-        const icon = isError ? style.red("  ✖") : style.green("  ✔");
-        currentToolContainer.addChild(
-          new Text(`${icon} ${style.gray(`${toolName}${dur}`)}`, 0, 0),
-        );
+        const icon = isError ? style.red("✖") : style.green("✔");
+        this.toolRow(id).setText(`${icon} ${style.gray(`${toolName}${dur}`)}`);
         this.tui.requestRender();
       },
       onL1Status: (_msg, workers) => {
@@ -185,14 +175,6 @@ export class ZimoTuiApp {
       },
     });
 
-    // Save references for resetting stream holders inside sendUserPrompt
-    this.resetTurnStreamState = () => {
-      currentStreamMd = null;
-      currentStreamText = "";
-      currentToolContainer = null;
-    };
-    this.getStreamedMarkdown = () => currentStreamMd;
-
     this.headerBox = new Box(1, 0, style.bgAccent);
     this.headerText = new Text("", 0, 0);
     this.headerBox.addChild(this.headerText);
@@ -202,27 +184,83 @@ export class ZimoTuiApp {
     this.loaderContainer = new Container();
 
     this.editor = new Editor(this.tui, createEditorTheme(), {
-      paddingX: 1,
+      paddingX: BODY_PADDING,
       autocompleteMaxVisible: 8,
     });
     this.editor.onSubmit = (rawText) => {
       void this.handleSubmit(rawText);
     };
 
-    this.footerText = new Text("", 1, 0);
-
-    this.tui.addChild(this.headerBox);
-    this.tui.addChild(new Text("", 0, 0));
-    this.tui.addChild(this.transcript);
-    this.tui.addChild(this.workerPanel);
-    this.tui.addChild(this.loaderContainer);
-    this.tui.addChild(this.editor);
-    this.tui.addChild(this.footerText);
+    const history = new Container();
+    history.addChild(this.headerBox);
+    history.addChild(this.transcript);
+    const bottom = new Container();
+    bottom.addChild(this.workerPanel);
+    bottom.addChild(this.loaderContainer);
+    bottom.addChild(this.editor);
+    bottom.addChild({
+      render: (width) => [truncateToWidth(` ${this.footerText}`, width)],
+      invalidate() {},
+    });
+    let bottomTop = 0;
+    this.tui.addChild({
+      invalidate: () => {
+        history.invalidate();
+        bottom.invalidate();
+      },
+      handleMouse: (event) => bottom.handleMouse({
+        ...event,
+        y: event.y - bottomTop,
+        height: event.height - bottomTop,
+      }),
+      render: (width) => {
+        const lines = history.render(width);
+        const controls = bottom.render(width);
+        const size = `${width}x${this.terminal.rows}`;
+        if (this.pageSize !== size) {
+          this.pageSize = size;
+          this.pageHeight = 0;
+        }
+        // Native scrollback keeps its viewport origin when controls shrink.
+        // Measure unpadded content so repeated expansions reuse the same gap.
+        this.pageHeight = Math.max(this.pageHeight, this.terminal.rows, lines.length + controls.length);
+        bottomTop = this.pageHeight - controls.length;
+        const gap = bottomTop - lines.length;
+        return [...lines, ...Array<string>(gap).fill(""), ...controls];
+      },
+    });
     this.tui.setFocus(this.editor);
   }
 
-  private readonly resetTurnStreamState: () => void;
-  private readonly getStreamedMarkdown: () => Markdown | null;
+  private streamMd: Markdown | null = null;
+  private streamText = "";
+  private assistantEnded = false;
+  private readonly toolRows = new Map<string, Text>();
+
+  private setStreamText(text: string): void {
+    if (!this.streamMd) {
+      this.streamMd = new Markdown("", BODY_PADDING, 0, this.mdTheme);
+      this.transcript.addChild(this.streamMd);
+    }
+    this.streamText = text;
+    this.streamMd.setText(text);
+    this.tui.requestRender();
+  }
+
+  private endSegment(): void {
+    this.streamMd = null;
+    this.streamText = "";
+  }
+
+  private toolRow(id: string): Text {
+    let row = this.toolRows.get(id);
+    if (!row) {
+      row = new Text("", BODY_PADDING, 0);
+      this.toolRows.set(id, row);
+      this.transcript.addChild(row);
+    }
+    return row;
+  }
 
   async start(): Promise<void> {
     await this.superagent.init();
@@ -284,7 +322,9 @@ export class ZimoTuiApp {
     }
 
     this.busy = true;
-    this.resetTurnStreamState();
+    this.endSegment();
+    this.toolRows.clear();
+    this.assistantEnded = false;
     this.appendUserCard(input);
     this.startLoader("Thinking & coordinating workers...");
     this.updateChrome();
@@ -293,8 +333,8 @@ export class ZimoTuiApp {
       const result = await this.superagent.sendMessage(input);
       this.stopLoader();
 
-      if (!this.getStreamedMarkdown() && result.finalText) {
-        this.transcript.addChild(new Markdown(result.finalText, 1, 0, this.mdTheme));
+      if (!this.assistantEnded && result.finalText) {
+        this.setStreamText(result.finalText);
       }
       if (result.errorMessage) {
         this.appendSystemNotice(style.red(`Error: ${result.errorMessage}`));
@@ -996,6 +1036,7 @@ export class ZimoTuiApp {
   }
 
   private replayActiveTranscript(): void {
+    this.pageHeight = 0;
     this.transcript.clear();
     const turns = this.superagent.getActiveTurns();
     const conv = this.superagent.getConversation();
@@ -1023,28 +1064,30 @@ export class ZimoTuiApp {
     if (turn.role === "user") {
       this.appendUserCard(turn.content);
     } else if (turn.role === "assistant" && turn.content.trim()) {
-      this.transcript.addChild(new Markdown(turn.content, 1, 0, this.mdTheme));
+      this.transcript.addChild(new Markdown(turn.content, BODY_PADDING, 0, this.mdTheme));
       this.transcript.addChild(new Text("", 0, 0));
     }
   }
 
   private appendUserCard(text: string): void {
-    const box = new Box(1, 0, style.bgSubtle);
-    box.addChild(new Text(`${style.bold(style.cyan("you › "))}${text}`, 0, 0));
+    const box = new Box(BODY_PADDING, 0, style.bgSubtle);
+    box.addChild(new Text(style.bold(style.cyan("you ›")), 0, 0));
+    box.addChild(new Text(text, 0, 0));
     this.transcript.addChild(box);
     this.transcript.addChild(new Text("", 0, 0));
     this.tui.requestRender();
   }
 
   private appendL2Card(ev: StoredOutboxEvent): void {
-    const box = new Box(1, 0, style.bgWarn);
-    box.addChild(new Text(`${style.bold(style.brightYellow("[L2] "))}${ev.summary}`, 0, 0));
+    const box = new Box(BODY_PADDING, 0, style.bgWarn);
+    box.addChild(new Text(style.bold(style.brightYellow("[L2]")), 0, 0));
+    box.addChild(new Text(ev.summary, 0, 0));
     this.transcript.addChild(box);
     this.tui.requestRender();
   }
 
   private appendSystemNotice(text: string): void {
-    this.transcript.addChild(new Text(style.gray(text), 1, 0));
+    this.transcript.addChild(new Text(style.gray(text), BODY_PADDING, 0));
     this.transcript.addChild(new Text("", 0, 0));
     this.tui.requestRender();
   }
@@ -1130,9 +1173,7 @@ export class ZimoTuiApp {
     const footerRaw = style.dim(
       `${model.provider}/${model.model} │ ${fillLabel} (0.6E) │ workers:${activeWorkers}${pendingApprovals > 0 ? style.brightYellow(` │ approvals:${pendingApprovals}`) : ""} │ Ctrl+P model · Alt+F fork · Ctrl+S sessions · Ctrl+O approve · Esc abort`,
     );
-    this.footerText.setText(
-      truncateToWidth(footerRaw, Math.max(20, this.terminal.columns - 2)),
-    );
+    this.footerText = footerRaw;
   }
 }
 

@@ -227,8 +227,9 @@ export interface SuperagentRunnerOptions {
   ccSwitchDbPath?: string;
   env?: NodeJS.ProcessEnv;
   onTextDelta?: (delta: string) => void;
-  onToolStart?: (toolName: string, args: unknown) => void;
-  onToolEnd?: (toolName: string, isError: boolean, durationMs?: number) => void;
+  onAssistantEnd?: (text: string) => void;
+  onToolStart?: (toolName: string, args: unknown, toolCallId: string) => void;
+  onToolEnd?: (toolName: string, isError: boolean, durationMs: number | undefined, toolCallId: string) => void;
   onL1Status?: (message: string, activeWorkers: ActiveWorkerSnapshot[]) => void;
   onL2Event?: (event: StoredOutboxEvent) => void;
   onActivityChange?: (activeWorkers: ActiveWorkerSnapshot[]) => void;
@@ -966,14 +967,16 @@ export class SuperagentRunner {
         this.streamedDuringTurn = true;
         this.options.onTextDelta?.(ae.delta);
       }
+    } else if (event.type === "message_end" && event.message.role === "assistant") {
+      this.options.onAssistantEnd?.(extractMessageText(event.message));
     } else if (event.type === "tool_execution_start") {
-      this.options.onToolStart?.(event.toolName, event.args);
+      this.options.onToolStart?.(event.toolName, event.args, event.toolCallId);
       this.options.onL1Status?.(
         `tool start: ${event.toolName}`,
         this.attentionGate.getActiveWorkers(),
       );
     } else if (event.type === "tool_execution_end") {
-      this.options.onToolEnd?.(event.toolName, event.isError, event.durationMs);
+      this.options.onToolEnd?.(event.toolName, event.isError, event.durationMs, event.toolCallId);
       this.options.onL1Status?.(
         `tool ${event.isError ? "error" : "done"}: ${event.toolName}`,
         this.attentionGate.getActiveWorkers(),
