@@ -3,9 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
-import type { Terminal } from "@earendil-works/pi-tui";
+import { stripVTControlCharacters } from "node:util";
+import { visibleWidth, type Terminal } from "@earendil-works/pi-tui";
 import type { TraceEvent } from "@zimo/protocol";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   SuperagentRunner,
   SuperagentSessionStore,
@@ -589,6 +590,47 @@ describe("Interactive `zimo init` wizard & global Host resolution", () => {
 });
 
 describe("Streaming Pi-TUI & bare `zimo` CLI entrypoint", () => {
+  it("keeps interleaved calls in start order and completes only the final reply", async () => {
+    const dir = makeTempDir("zimo-order-");
+    const app = new ZimoTuiApp({
+      hostClient: createMockHost(),
+      makePrivilegedClient: () => createMockHost({ privileged: true }),
+      loadedConfig: loadZimoConfig({ zimoHome: dir, env: {} }),
+      workspace: dir,
+      terminal: createMemoryTerminal(),
+      runnerOverrides: { streamFn: createScriptedRunnerStreamFn([{ text: "????" }]) },
+    });
+    await app.start();
+    try {
+      const send = app.superagent.sendMessage.bind(app.superagent);
+      const emit = app.superagent["handleAgentEvent"].bind(app.superagent);
+      const delta = (delta: string) => emit({
+        type: "message_update", assistantMessageEvent: { type: "text_delta", delta },
+      } as Parameters<typeof emit>[0]);
+      const start = (toolCallId: string) =>
+        emit({ type: "tool_execution_start", toolCallId, toolName: "read", args: {} });
+      const end = (toolCallId: string, isError: boolean) =>
+        emit({ type: "tool_execution_end", toolCallId, toolName: "read", isError, result: {}, durationMs: 1000 });
+      const transcript = () => app["transcript"].render(80).map(stripVTControlCharacters)
+        .map(line => line.trim()).filter(Boolean).slice(2);
+      vi.spyOn(app.superagent, "sendMessage").mockImplementationOnce(async input => {
+        delta("??");
+        start("a");
+        delta("??");
+        start("b");
+        end("b", true);
+        end("a", false);
+        delta("?");
+        delta("?");
+        return { ...await send(input), finalText: "??????" };
+      });
+      await app.sendUserPrompt("prompt");
+      expect(transcript()).toEqual(["??", "? read (1.0s)", "??", "? read (1.0s)", "??????"]);
+    } finally {
+      await app.stop();
+    }
+  });
+
   it("streams Markdown, displays active ACP worker panel, and executes privileged interactive approval", async () => {
     const dir = makeTempDir("zimo-tui-");
     const zimoHome = path.join(dir, "zimo-home");

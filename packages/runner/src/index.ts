@@ -5,6 +5,7 @@ export const RUNNER_SCHEMA_VERSION = SCHEMA_VERSION;
 
 export * from "./config/config.js";
 export * from "./config/cc-switch.js";
+export * from "./config/cc-switch-sync.js";
 export * from "./rpc/host-client.js";
 export * from "./agent/tools.js";
 export * from "./agent/provider.js";

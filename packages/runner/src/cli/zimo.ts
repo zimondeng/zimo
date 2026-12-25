@@ -42,6 +42,10 @@ import {
   type CcSwitchAppType,
 } from "../config/cc-switch.js";
 import {
+  syncCcSwitchEcosystem,
+  type CcSwitchSyncReport,
+} from "../config/cc-switch-sync.js";
+import {
   HARD_GUARD_RATIO,
   SOFT_COMPACT_RATIO,
   SuperagentRunner,
@@ -89,6 +93,7 @@ const VALUE_FLAGS = new Set([
   "ccswitch-provider",
   "ccswitch-app",
   "ccswitch-db",
+  "sync",
   "worker",
   "role",
   "workflow",
@@ -175,7 +180,7 @@ function printHelp(write: (s: string) => void): void {
       "  zimo [--workspace <dir>] [--new] [--session <conversationId>] [--plain]   Launch streaming Pi-TUI (default)",
       "  zimo init [--interactive] [--workspace <dir>] [--provider <name>] [--model <id>] [--api <openai-completions|openai-responses|anthropic-messages>] [--context-window <n>] [--base-url <url>] [--api-key-env <ENV>] [--overwrite] [--json]",
       "  zimo init --list-ccswitch [--ccswitch-app <pi|claude|codex>] [--ccswitch-db <path>] [--json]",
-      "  zimo init --from-ccswitch [--ccswitch-app <pi|claude|codex>] [--ccswitch-provider <id>] [--model <id>] [--ccswitch-db <path>] [--workspace <dir>] [--overwrite] [--json]",
+      "  zimo init --from-ccswitch [--ccswitch-app <pi|claude|codex>] [--ccswitch-provider <id>] [--model <id>] [--ccswitch-db <path>] [--sync-all | --sync <mcp,skills,plugins,prompt,sessions,profiles>] [--workspace <dir>] [--overwrite] [--json]",
       "  zimo doctor [--zimo-home <dir>] [--json]",
       "  zimo chat|superagent|tui [--workspace <dir>] [--new] [--session <conversationId>] [--plain] [--zimo-home <dir>]",
       '  zimo run "<prompt>" --workspace <dir> [--no-plan] [--worker <agy|codex|claude|grok>] [--role <role>] [--workflow <plan-then-code|single|parallel>] [--prompt-file <path>] [--plan-file <spec.json>] [--direct] [--json]',
@@ -412,6 +417,8 @@ export async function runZimoCli(
       jsonOutput ||
       parsed.booleans.has("list-ccswitch") ||
       parsed.booleans.has("from-ccswitch") ||
+      parsed.booleans.has("sync-all") ||
+      parsed.flags.has("sync") ||
       parsed.flags.has("provider") ||
       parsed.flags.has("model") ||
       parsed.flags.has("ccswitch-provider") ||
@@ -916,11 +923,50 @@ function handleInit(
         : undefined;
   }
 
+  const syncAll = parsed.booleans.has("sync-all");
+  const syncCsv = getFlag(parsed, "sync")?.trim();
+  let syncReport: CcSwitchSyncReport | undefined;
+
+  if (syncAll || syncCsv) {
+    const tokens = new Set(
+      (syncCsv ?? "")
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
+    );
+    syncReport = syncCcSwitchEcosystem({
+      zimoHome,
+      workspace: resolvedWorkspaces[0] ?? path.resolve(cwd()),
+      ...(ccSwitchDb ? { ccSwitchDbPath: ccSwitchDb } : {}),
+      env,
+      modelProfiles: syncAll || tokens.has("profiles"),
+      mcp: syncAll || tokens.has("mcp"),
+      skills: syncAll || tokens.has("skills"),
+      plugins: syncAll || tokens.has("plugins"),
+      prompt: syncAll || tokens.has("prompt"),
+      sessions: syncAll || tokens.has("sessions"),
+    });
+  }
+
   const initRes = initZimoConfig({
     zimoHome,
     env,
     allowedWorkspaces: resolvedWorkspaces,
     ...(runner ? { runner } : {}),
+    ...(syncReport?.modelProfiles.length
+      ? { modelProfiles: syncReport.modelProfiles }
+      : {}),
+    ...(syncReport?.skillsDirs.length ? { skillsDirs: syncReport.skillsDirs } : {}),
+    ...(syncReport?.extensionPaths.length
+      ? { extensions: syncReport.extensionPaths }
+      : {}),
+    ...(syncReport?.systemPromptPath
+      ? { systemPromptPath: syncReport.systemPromptPath }
+      : {}),
+    ...(syncReport?.mcpConfigPath ? { mcpConfigPath: syncReport.mcpConfigPath } : {}),
+    ...(syncReport?.pluginsConfigPath
+      ? { pluginsConfigPath: syncReport.pluginsConfigPath }
+      : {}),
     overwrite,
   });
 
@@ -939,7 +985,7 @@ function handleInit(
 
   if (jsonOutput) {
     writeOut(
-      `${JSON.stringify({ created: initRes.created, overwritten: overwrite, ...(importedSource ? { importedFromCcSwitch: importedSource, envUpdated } : {}), config: redacted }, null, 2)}\n`,
+      `${JSON.stringify({ created: initRes.created, overwritten: overwrite, ...(importedSource ? { importedFromCcSwitch: importedSource, envUpdated } : {}), ...(syncReport ? { syncReport } : {}), config: redacted }, null, 2)}\n`,
     );
     return 0;
   }
@@ -956,6 +1002,11 @@ function handleInit(
     ...(importedSource ? [`  CC Switch source:  ${importedSource}`] : []),
     `  AllowedWorkspaces: ${redacted.allowedWorkspaces.join(", ") || "(none)"}`,
     `  Runner LLM:        ${runnerSummary}`,
+    ...(syncReport
+      ? [
+          `  Synced ecosystem:  profiles=${syncReport.modelProfilesCount}, mcp=${syncReport.mcpServersCount} (secrets->.env: ${syncReport.mcpSecretsExtracted}), skills=${syncReport.skillsCount}, plugins=${syncReport.pluginsCount}, prompt=${syncReport.promptSynced ? syncReport.promptSource ?? "yes" : "no"}, sessions=+${syncReport.sessionsImported}/${syncReport.sessionsScanned} (skipped=${syncReport.sessionsSkippedExisting})`,
+        ]
+      : []),
   ];
   if (redacted.runner.configured && !redacted.runner.apiKeyConfigured && redacted.runner.apiKeyEnv) {
     lines.push(
@@ -1818,6 +1869,9 @@ async function handleChat(
             "  /skills                      List discovered SKILL.md skills",
             "  /skill:<name>                Activate a skill",
             "  /extensions                  List loaded extensions",
+            "  /mcp                         List synced MCP servers",
+            "  /plugins                     List synced CLI plugins",
+            "  /prompt                      Show synced SYSTEM_PROMPT.md preview",
             "  /reload                      Reload skills and extensions",
             "  /brief                       Refresh and print L0 memory brief",
             "  /approve <approvalId> [msg]  Approve a frozen plan (privileged CLI)",
@@ -2041,6 +2095,48 @@ async function handleChat(
         for (const er of ext.errors) {
           writeErr(`  ! ${er.filePath}: ${er.error}\n`);
         }
+        continue;
+      }
+
+      if (trimmed === "/mcp") {
+        if (!superagent) {
+          writeErr("Superagent session not active (configure Runner LLM first).\n");
+          continue;
+        }
+        const servers = superagent.getMcpServers();
+        if (servers.length === 0) {
+          writeOut("No synced MCP servers.\n");
+        } else {
+          for (const s of servers) {
+            writeOut(`  ${s.name} [${s.transport}] src=${s.source}\n`);
+          }
+        }
+        continue;
+      }
+
+      if (trimmed === "/plugins") {
+        if (!superagent) {
+          writeErr("Superagent session not active (configure Runner LLM first).\n");
+          continue;
+        }
+        const plugins = superagent.getSyncedPlugins();
+        if (plugins.length === 0) {
+          writeOut("No synced plugins.\n");
+        } else {
+          for (const p of plugins) {
+            writeOut(`  ${p.name} [${p.source}] enabled=${String(p.enabled)}\n`);
+          }
+        }
+        continue;
+      }
+
+      if (trimmed === "/prompt") {
+        if (!superagent) {
+          writeErr("Superagent session not active (configure Runner LLM first).\n");
+          continue;
+        }
+        const p = superagent.getUserSystemPrompt();
+        writeOut(p ? `${p}\n` : "No synced SYSTEM_PROMPT.md configured.\n");
         continue;
       }
 

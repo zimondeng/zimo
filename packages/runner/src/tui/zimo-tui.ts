@@ -61,6 +61,9 @@ const BUILTIN_SLASH_COMMANDS: readonly SlashCommand[] = [
   { name: "new", description: "Start a fresh conversation", argumentHint: "[title]" },
   { name: "skills", description: "List discovered SKILL.md skills (opens picker)" },
   { name: "extensions", description: "List loaded extensions & errors" },
+  { name: "mcp", description: "List synced MCP servers (redacted)" },
+  { name: "plugins", description: "List synced CLI plugins" },
+  { name: "prompt", description: "Show synced SYSTEM_PROMPT.md preview" },
   { name: "reload", description: "Reload skills & extensions from disk" },
   { name: "workers", description: "List local worker CLI availability" },
   { name: "tasks", description: "List recent tasks from Host SQLite", argumentHint: "[runId]" },
@@ -429,6 +432,53 @@ export class ZimoTuiApp {
       return;
     }
 
+    if (cmd === "mcp") {
+      const servers = this.superagent.getMcpServers();
+      if (servers.length === 0) {
+        this.appendSystemNotice("No synced MCP servers. Run `zimo init` to sync from CC Switch.");
+      } else {
+        this.appendSystemNotice(
+          [
+            `Synced MCP Servers (${servers.length}):`,
+            ...servers.map(
+              (s) =>
+                `  - ${s.name} [${s.transport}] src=${s.source}${s.secretEnvKeys.length > 0 ? ` secrets=${s.secretEnvKeys.length}(env)` : ""}${s.description ? ` — ${s.description}` : ""}`,
+            ),
+          ].join("\n"),
+        );
+      }
+      return;
+    }
+
+    if (cmd === "plugins") {
+      const plugins = this.superagent.getSyncedPlugins();
+      if (plugins.length === 0) {
+        this.appendSystemNotice("No synced plugins. Run `zimo init` to sync from CC Switch.");
+      } else {
+        this.appendSystemNotice(
+          [
+            `Synced Plugins (${plugins.length}):`,
+            ...plugins.map(
+              (p) =>
+                `  - ${p.name} [${p.source}] enabled=${String(p.enabled)}${p.version ? ` v${p.version}` : ""}${p.hasSkillsDir ? " (skills)" : ""}`,
+            ),
+          ].join("\n"),
+        );
+      }
+      return;
+    }
+
+    if (cmd === "prompt") {
+      const p = this.superagent.getUserSystemPrompt();
+      if (!p) {
+        this.appendSystemNotice("No synced SYSTEM_PROMPT.md configured.");
+      } else {
+        const preview = p.length > 1_200 ? `${p.slice(0, 1_200)}\n… (${p.length} chars total)` : p;
+        this.appendSystemNotice(`Synced System Prompt:\n${preview}`);
+      }
+      return;
+    }
+
     if (cmd === "reload") {
       const stats = await this.superagent.reload();
       this.refreshAutocomplete();
@@ -659,7 +709,7 @@ export class ZimoTuiApp {
     const items: SelectItem[] = sessions.map((s) => ({
       value: s.conversationId,
       label: `${s.conversationId}${s.conversationId === currentId ? " *active*" : ""}`,
-      description: `${s.title ?? "(untitled)"}${s.parentConversationId ? ` · fork of ${s.parentConversationId.slice(0, 10)}` : ""} · ${s.updatedAt}`,
+      description: `${s.title ?? "(untitled)"}${s.externalSource ? ` [imported:${s.externalSource}]` : ""}${s.parentConversationId ? ` · fork of ${s.parentConversationId.slice(0, 10)}` : ""} · ${s.updatedAt}`,
     }));
 
     this.showPickerOverlay(
@@ -1054,12 +1104,20 @@ export class ZimoTuiApp {
     const skillsCount = this.superagent.getSkills().length;
     const activeSkillsCount = this.superagent.getActiveSkills().length;
     const extCount = this.superagent.getExtensions().extensions.length;
+    const mcpCount = this.superagent.getMcpServers().length;
+    const pluginCount = this.superagent.getSyncedPlugins().length;
+    const extraBadges = [
+      mcpCount > 0 ? `mcp:${mcpCount}` : "",
+      pluginCount > 0 ? `plugins:${pluginCount}` : "",
+    ]
+      .filter(Boolean)
+      .join("  ");
     const forkTag = conv.parentConversationId
       ? ` (fork of ${conv.parentConversationId.slice(0, 10)})`
       : "";
 
     this.headerText.setText(
-      `${style.bold("Zimo Superagent")}  ${style.gray(this.workspace)}  ·  ${style.brightCyan(`${model.provider}/${model.model}`)}  ·  ${style.dim(`${conv.conversationId}${forkTag}`)}  ·  ${style.green("memory:on")}  ·  skills:${activeSkillsCount}/${skillsCount}  ext:${extCount}`,
+      `${style.bold("Zimo Superagent")}  ${style.gray(this.workspace)}  ·  ${style.brightCyan(`${model.provider}/${model.model}`)}  ·  ${style.dim(`${conv.conversationId}${forkTag}`)}  ·  ${style.green("memory:on")}  ·  skills:${activeSkillsCount}/${skillsCount}  ext:${extCount}${extraBadges ? `  ${extraBadges}` : ""}`,
     );
 
     const fillPct = Math.round(fill.fillRatio * 100);

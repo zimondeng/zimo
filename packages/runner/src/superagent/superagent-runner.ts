@@ -4,6 +4,13 @@ import type { RequestApprovalResult, TraceEvent, Usage } from "@zimo/protocol";
 import { PiRunner, type RunnerToolCallRecord } from "../agent/pi-runner.js";
 import { resolvePiProvider } from "../agent/provider.js";
 import {
+  loadSyncedMcpServers,
+  loadSyncedPlugins,
+  loadSyncedSystemPrompt,
+  type SyncedMcpServer,
+  type SyncedPluginRecord,
+} from "../config/cc-switch-sync.js";
+import {
   DEFAULT_LLM_API_KEY_ENV,
   RUNNER_NON_SECRET_ENV_KEYS,
   initZimoConfig,
@@ -56,6 +63,8 @@ export interface SuperagentSystemPromptOptions {
   defaultWorkspace: string;
   memoryBrief?: string | null;
   summaryCheckpoint?: string | null;
+  userSystemPrompt?: string | null;
+  mcpServers?: readonly SyncedMcpServer[];
   skills?: readonly LoadedSkill[];
   activeSkills?: readonly LoadedSkill[];
   extensionSections?: ReadonlyArray<{ title: string; content: string }>;
@@ -124,6 +133,22 @@ export function buildSuperagentSystemPrompt(
     for (const sec of options.extensionSections) {
       blocks.push(`## Extension: ${sec.title}\n${sec.content}`);
     }
+  }
+
+  const userPrompt = options.userSystemPrompt?.trim();
+  if (userPrompt) {
+    blocks.push(`## User System Prompt (Synced)\n${userPrompt}`);
+  }
+
+  if (options.mcpServers && options.mcpServers.length > 0) {
+    const mcpLines = [
+      "## Synced MCP Servers (configured reference)",
+      ...options.mcpServers.map(
+        (s) =>
+          `- \`${s.name}\` [${s.transport}]${s.description ? `: ${s.description}` : ""}`,
+      ),
+    ];
+    blocks.push(mcpLines.join("\n"));
   }
 
   const activatedText = options.activeSkills
@@ -240,6 +265,9 @@ export class SuperagentRunner {
   private loadedConfig: LoadedZimoConfig | undefined;
   private conversation: StoredConversation;
   private memoryBrief: string | null = null;
+  private userSystemPrompt: string | null = null;
+  private mcpServers: SyncedMcpServer[] = [];
+  private syncedPlugins: SyncedPluginRecord[] = [];
   private skills: LoadedSkill[] = [];
   private activeSkillNames = new Set<string>();
   private extensions: LoadedExtensionsSummary = createEmptyExtensionsSummary();
@@ -316,6 +344,19 @@ export class SuperagentRunner {
     });
     this.attentionGate.attach(this.hostClient);
 
+    this.userSystemPrompt = loadSyncedSystemPrompt(
+      this.zimoHome,
+      this.loadedConfig?.config.systemPromptPath,
+    );
+    this.mcpServers = loadSyncedMcpServers(
+      this.zimoHome,
+      this.loadedConfig?.config.mcpConfigPath,
+    );
+    this.syncedPlugins = loadSyncedPlugins(
+      this.zimoHome,
+      this.loadedConfig?.config.pluginsConfigPath,
+    );
+
     this.skills = discoverSkills({
       workspace: this.workspace,
       zimoHome: this.zimoHome,
@@ -370,6 +411,18 @@ export class SuperagentRunner {
   }
 
   async reload(): Promise<{ skills: number; extensions: number; errors: number }> {
+    this.userSystemPrompt = loadSyncedSystemPrompt(
+      this.zimoHome,
+      this.loadedConfig?.config.systemPromptPath,
+    );
+    this.mcpServers = loadSyncedMcpServers(
+      this.zimoHome,
+      this.loadedConfig?.config.mcpConfigPath,
+    );
+    this.syncedPlugins = loadSyncedPlugins(
+      this.zimoHome,
+      this.loadedConfig?.config.pluginsConfigPath,
+    );
     this.skills = discoverSkills({
       workspace: this.workspace,
       zimoHome: this.zimoHome,
@@ -443,6 +496,18 @@ export class SuperagentRunner {
 
   getExtensions(): LoadedExtensionsSummary {
     return this.extensions;
+  }
+
+  getUserSystemPrompt(): string | null {
+    return this.userSystemPrompt;
+  }
+
+  getMcpServers(): SyncedMcpServer[] {
+    return [...this.mcpServers];
+  }
+
+  getSyncedPlugins(): SyncedPluginRecord[] {
+    return [...this.syncedPlugins];
   }
 
   getModelInfo(): SuperagentModelInfo {
@@ -854,6 +919,8 @@ export class SuperagentRunner {
       defaultWorkspace: this.workspace,
       memoryBrief: this.memoryBrief,
       summaryCheckpoint: this.conversation.summaryCheckpoint,
+      userSystemPrompt: this.userSystemPrompt,
+      mcpServers: this.mcpServers,
       skills: this.skills,
       activeSkills: this.getActiveSkills(),
       extensionSections: this.extensions.promptSections,

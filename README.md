@@ -23,11 +23,11 @@ Requires Node.js `>= 24.0.0`.
 zimo init
 ```
 
-The interactive wizard automatically detects your local CC Switch database (`~/.cc-switch/cc-switch.db`), displays redacted provider summaries, and asks whether to:
-1. Reuse an existing CC Switch provider and model, or
-2. Manually enter a custom provider, Wire API (`openai-completions`, `openai-responses`, `anthropic-messages`), base URL, model ID, context window, and API key.
+The interactive wizard automatically detects your local CC Switch database (`~/.cc-switch/cc-switch.db`) and companion CLI configs, letting you:
+1. Reuse an existing CC Switch provider and model (or manually enter a custom provider, Wire API, base URL, model ID, context window, and API key), and
+2. Sync **Model Profiles, MCP servers** (secret env/header keys extracted to `~/.zimo/.env` as `${ZIMO_MCP_...}`), **Skills** (`SKILL.md` roots + `synced-skills.json`), **Plugins & Pi extensions** (`plugins.json` + loadable `.mjs`/`.js` extensions), **System Prompt** (`SYSTEM_PROMPT.md`), and **recent Sessions** (idempotently imported from Pi/Claude/Codex JSONL into `~/.zimo/runner.sqlite`).
 
-Secrets are written exclusively to `~/.zimo/.env` (mode `0600`), never to `~/.zimo/config.json`.
+Non-interactive full sync is also supported via `zimo init --from-ccswitch --sync-all --overwrite` (or `--sync mcp,skills,plugins,prompt,sessions,profiles`). Secrets are written exclusively to `~/.zimo/.env` (mode `0600`), never to `~/.zimo/config.json` or `mcp.json`.
 
 ### Launch the streaming Pi-TUI
 

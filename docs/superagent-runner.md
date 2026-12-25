@@ -41,8 +41,8 @@ For non-interactive setup, Zimo reads `~/.cc-switch/cc-switch.db` **read-only**,
 # List available providers (keys redacted)
 zimo init --list-ccswitch
 
-# Import a provider (supports pi, claude, codex; wire APIs: openai-responses, anthropic-messages, openai-completions)
-zimo init --from-ccswitch --ccswitch-app pi --ccswitch-provider Z1m0n --model gpt-5.6-luna --workspace e:\work_space\zimo --overwrite
+# Import a provider + full ecosystem sync (model profiles, MCP, skills, plugins, system prompt, recent sessions)
+zimo init --from-ccswitch --ccswitch-app pi --ccswitch-provider Z1m0n --model gpt-5.6-luna --sync-all --workspace e:\work_space\zimo --overwrite
 
 # Verify config, Host, token-optimizer, and workers
 zimo doctor
@@ -53,6 +53,6 @@ zimo --workspace e:\work_space\zimo
 
 ## Interactive Slash Commands & Shortcuts
 
-Commands: `/help`, `/model [id]`, `/fork [title]`, `/sessions`, `/resume <conversationId>`, `/new [title]`, `/skills`, `/skill:<name>`, `/extensions`, `/reload`, `/workers`, `/tasks [runId]`, `/status [taskId]`, `/inbox`, `/usage`, `/memory <query>`, `/brief`, `/context`, `/compact`, `/approve <approvalId> [msg]`, `/reject <approvalId> [msg]`, `/cancel <taskId>`, `/quit`.
+Commands: `/help`, `/model [id]`, `/fork [title]`, `/sessions`, `/resume <conversationId>`, `/new [title]`, `/skills`, `/skill:<name>`, `/extensions`, `/mcp`, `/plugins`, `/prompt`, `/reload`, `/workers`, `/tasks [runId]`, `/status [taskId]`, `/inbox`, `/usage`, `/memory <query>`, `/brief`, `/context`, `/compact`, `/approve <approvalId> [msg]`, `/reject <approvalId> [msg]`, `/cancel <taskId>`, `/quit`.
 
 TUI shortcuts: `Ctrl+P` / `Alt+M` (model switcher), `Alt+F` (fork picker), `Ctrl+S` / `Alt+S` (sessions switcher), `Ctrl+O` / `Alt+A` (approval overlay), `Esc` (abort streaming turn), `Ctrl+C` (abort or exit).

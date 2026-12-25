@@ -11,6 +11,8 @@ export interface StoredConversation {
   forkedFromTurnId: number | null;
   modelProvider: string | null;
   modelId: string | null;
+  externalSource: string | null;
+  externalSessionId: string | null;
   summaryCheckpoint: string | null;
   checkpointBeforeTurnId: number;
   totalInputTokens: number;
@@ -140,6 +142,8 @@ function mapConversation(row: RawRow): StoredConversation {
         : null,
     modelProvider: asNullableString(row.model_provider),
     modelId: asNullableString(row.model_id),
+    externalSource: asNullableString(row.external_source),
+    externalSessionId: asNullableString(row.external_session_id),
     summaryCheckpoint: asNullableString(row.summary_checkpoint),
     checkpointBeforeTurnId: asNumber(row.checkpoint_before_turn_id),
     totalInputTokens: asNumber(row.total_input_tokens),
@@ -218,12 +222,19 @@ export class SuperagentSessionStore {
       ["forked_from_turn_id", "INTEGER"],
       ["model_provider", "TEXT"],
       ["model_id", "TEXT"],
+      ["external_source", "TEXT"],
+      ["external_session_id", "TEXT"],
     ];
     for (const [col, type] of additions) {
       if (!existing.has(col)) {
         this.db.exec(`ALTER TABLE conversations ADD COLUMN ${col} ${type};`);
       }
     }
+    this.db.exec(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_external
+       ON conversations(external_source, external_session_id)
+       WHERE external_source IS NOT NULL AND external_session_id IS NOT NULL;`,
+    );
   }
 
   getOrCreateDefaultConversation(workspace: string): {
@@ -234,7 +245,7 @@ export class SuperagentSessionStore {
     const existing = this.db
       .prepare(
         `SELECT * FROM conversations
-         WHERE workspace = ?
+         WHERE workspace = ? AND external_source IS NULL
          ORDER BY updated_at DESC, created_at DESC
          LIMIT 1`,
       )
@@ -246,6 +257,125 @@ export class SuperagentSessionStore {
       conversation: this.createConversation(wsKey, "1-on-1 Superagent"),
       resumed: false,
     };
+  }
+
+  upsertImportedConversation(input: {
+    workspace: string;
+    title: string;
+    externalSource: string;
+    externalSessionId: string;
+    modelProvider?: string | null;
+    modelId?: string | null;
+    createdAt?: string;
+    updatedAt?: string;
+    turns: ReadonlyArray<{
+      role: "user" | "assistant";
+      content: string;
+      createdAt?: string;
+    }>;
+  }): { conversation: StoredConversation; imported: boolean } {
+    const existingRow = this.db
+      .prepare(
+        `SELECT * FROM conversations
+         WHERE external_source = ? AND external_session_id = ?
+         LIMIT 1`,
+      )
+      .get(input.externalSource, input.externalSessionId) as RawRow | undefined;
+    if (existingRow) {
+      return { conversation: mapConversation(existingRow), imported: false };
+    }
+
+    const wsKey = normalizeWorkspaceKey(input.workspace);
+    const now = new Date().toISOString();
+    const createdAt = input.createdAt ?? now;
+    const updatedAt = input.updatedAt ?? createdAt;
+    const conversationId = generateConversationId();
+
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO conversations (
+             conversation_id, workspace, title,
+             parent_conversation_id, forked_from_turn_id,
+             model_provider, model_id,
+             external_source, external_session_id,
+             summary_checkpoint, checkpoint_before_turn_id,
+             total_input_tokens, total_output_tokens,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, 0, 0, 0, ?, ?)`,
+        )
+        .run(
+          conversationId,
+          wsKey,
+          input.title,
+          input.modelProvider ?? null,
+          input.modelId ?? null,
+          input.externalSource,
+          input.externalSessionId,
+          createdAt,
+          updatedAt,
+        );
+
+      const insertTurn = this.db.prepare(
+        `INSERT INTO conversation_turns (
+           conversation_id, role, content, message_json, est_tokens, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+
+      for (const turn of input.turns) {
+        const tsIso = turn.createdAt ?? updatedAt;
+        const tsMs = Date.parse(tsIso);
+        const msgObj =
+          turn.role === "user"
+            ? {
+                role: "user",
+                content: turn.content,
+                timestamp: Number.isNaN(tsMs) ? Date.now() : tsMs,
+              }
+            : {
+                role: "assistant",
+                content: [{ type: "text", text: turn.content }],
+                api: "openai-completions",
+                provider: input.modelProvider ?? input.externalSource,
+                model: input.modelId ?? "imported",
+                usage: {
+                  input: 0,
+                  output: 0,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  totalTokens: 0,
+                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                },
+                stopReason: "stop",
+                timestamp: Number.isNaN(tsMs) ? Date.now() : tsMs,
+              };
+        const estTokens = Math.max(1, Math.ceil(turn.content.length * 0.4));
+        insertTurn.run(
+          conversationId,
+          turn.role,
+          turn.content,
+          JSON.stringify(msgObj),
+          estTokens,
+          tsIso,
+        );
+      }
+
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {
+        // Ignore rollback failure.
+      }
+      throw err;
+    }
+
+    const created = this.getConversation(conversationId);
+    if (!created) {
+      throw new Error(`Failed to read imported conversation ${conversationId}`);
+    }
+    return { conversation: created, imported: true };
   }
 
   createConversation(

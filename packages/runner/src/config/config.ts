@@ -7,6 +7,7 @@ import {
   RunnerLlmApiSchema,
   SCHEMA_VERSION,
   ZimoConfigSchema,
+  type ModelProfileConfig,
   type RunnerLlmApi,
   type RunnerLlmConfig,
   type ZimoConfig,
@@ -77,6 +78,12 @@ export interface InitZimoConfigOptions {
   env?: NodeJS.ProcessEnv;
   allowedWorkspaces?: readonly string[];
   runner?: RunnerLlmConfig;
+  modelProfiles?: readonly ModelProfileConfig[];
+  skillsDirs?: readonly string[];
+  extensions?: readonly string[];
+  systemPromptPath?: string;
+  mcpConfigPath?: string;
+  pluginsConfigPath?: string;
   overwrite?: boolean;
 }
 
@@ -101,11 +108,36 @@ export function resolveConfigPath(
 export function createDefaultZimoConfig(
   allowedWorkspaces: readonly string[] = [],
   runner?: RunnerLlmConfig,
+  extras?: Pick<
+    InitZimoConfigOptions,
+    | "modelProfiles"
+    | "skillsDirs"
+    | "extensions"
+    | "systemPromptPath"
+    | "mcpConfigPath"
+    | "pluginsConfigPath"
+  >,
 ): ZimoConfig {
   return ZimoConfigSchema.parse({
     schemaVersion: SCHEMA_VERSION,
     allowedWorkspaces: dedupeWorkspaces(allowedWorkspaces),
     ...(runner ? { runner } : {}),
+    ...(extras?.modelProfiles && extras.modelProfiles.length > 0
+      ? { modelProfiles: [...extras.modelProfiles] }
+      : {}),
+    ...(extras?.skillsDirs && extras.skillsDirs.length > 0
+      ? { skillsDirs: [...extras.skillsDirs] }
+      : {}),
+    ...(extras?.extensions && extras.extensions.length > 0
+      ? { extensions: [...extras.extensions] }
+      : {}),
+    ...(extras?.systemPromptPath
+      ? { systemPromptPath: extras.systemPromptPath }
+      : {}),
+    ...(extras?.mcpConfigPath ? { mcpConfigPath: extras.mcpConfigPath } : {}),
+    ...(extras?.pluginsConfigPath
+      ? { pluginsConfigPath: extras.pluginsConfigPath }
+      : {}),
     defaults: {
       timeoutMs: DEFAULT_DISPATCH_TIMEOUT_MS,
       cancelGracePeriodMs: DEFAULT_CANCEL_GRACE_PERIOD_MS,
@@ -133,6 +165,14 @@ export function initZimoConfig(options: InitZimoConfigOptions = {}): {
   const config = createDefaultZimoConfig(
     options.allowedWorkspaces ?? [],
     options.runner,
+    {
+      modelProfiles: options.modelProfiles,
+      skillsDirs: options.skillsDirs,
+      extensions: options.extensions,
+      systemPromptPath: options.systemPromptPath,
+      mcpConfigPath: options.mcpConfigPath,
+      pluginsConfigPath: options.pluginsConfigPath,
+    },
   );
   fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
   return { zimoHome, configPath, created: true, config };

@@ -8,6 +8,11 @@ import {
   type CcSwitchProviderSummary,
 } from "../config/cc-switch.js";
 import {
+  inspectCcSwitchEcosystem,
+  syncCcSwitchEcosystem,
+  type CcSwitchSyncReport,
+} from "../config/cc-switch-sync.js";
+import {
   DEFAULT_LLM_API_KEY_ENV,
   RUNNER_NON_SECRET_ENV_KEYS,
   defaultProviderApiKeyEnv,
@@ -23,6 +28,7 @@ export interface InitWizardOptions {
   zimoHome: string;
   defaultWorkspace: string;
   ccSwitchDbPath?: string;
+  homeDir?: string;
   env?: NodeJS.ProcessEnv;
   stdin?: NodeJS.ReadableStream;
   stdout?: Pick<NodeJS.WriteStream, "write">;
@@ -34,6 +40,7 @@ export interface InitWizardResult {
   source: "ccswitch" | "manual";
   importedFromCcSwitch?: string;
   envUpdated: boolean;
+  syncReport?: CcSwitchSyncReport;
   config: RedactedConfigSummary;
 }
 
@@ -373,11 +380,120 @@ export async function runInitWizard(
     const chosenWorkspace = path.resolve(wsInput || options.defaultWorkspace);
     const allowedWorkspaces = [...existingWorkspaces, chosenWorkspace];
 
+    // Inspect CC Switch ecosystem (MCP, Skills, Plugins, System Prompts, Sessions)
+    const eco = inspectCcSwitchEcosystem({
+      workspace: chosenWorkspace,
+      ...(options.ccSwitchDbPath ? { ccSwitchDbPath: options.ccSwitchDbPath } : {}),
+      ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+      env,
+    });
+    const hasExtraAssets =
+      eco.mcpServers.length > 0 ||
+      eco.skills.length > 0 ||
+      eco.plugins.length > 0 ||
+      eco.prompts.length > 0 ||
+      eco.sessions.length > 0;
+
+    let syncReport: CcSwitchSyncReport | undefined;
+    if (hasExtraAssets) {
+      writeOut("\n检测到本机可同步的 CC Switch / CLI 生态资产（密钥自动脱敏并写入 .env）:\n");
+      writeOut(`  - MCP 服务:       ${eco.mcpServers.length}\n`);
+      writeOut(`  - Skills:         ${eco.skills.length} (${eco.skillDirs.length} 目录)\n`);
+      writeOut(`  - Plugins/扩展:   ${eco.plugins.length} (${eco.extensionPaths.length} 个可直接加载扩展)\n`);
+      writeOut(`  - System Prompts: ${eco.prompts.length}\n`);
+      writeOut(`  - 最近会话:       ${eco.sessions.length}\n`);
+      writeOut("\n请选择同步范围:\n");
+      writeOut("  [1] 全部同步 (MCP + Skills + Plugins + System Prompt + 最近会话) (推荐)\n");
+      writeOut("  [2] 自定义选择同步项\n");
+      writeOut("  [3] 跳过，仅保存模型配置\n");
+      const syncMode = await prompter.ask("请输入选项 [1]: ");
+
+      const askYesNo = async (label: string, defaultYes = true): Promise<boolean> => {
+        const hint = defaultYes ? "[Y/n]" : "[y/N]";
+        const ans = (await prompter.ask(`${label} ${hint}: `)).toLowerCase();
+        if (!ans) return defaultYes;
+        return ans === "y" || ans === "yes";
+      };
+
+      let wantMcp = false;
+      let wantSkills = false;
+      let wantPlugins = false;
+      let wantPrompt = false;
+      let wantSessions = false;
+      let wantProfiles = eco.providerCount > 0;
+
+      if (syncMode === "" || syncMode === "1") {
+        wantMcp = eco.mcpServers.length > 0;
+        wantSkills = eco.skills.length > 0;
+        wantPlugins = eco.plugins.length > 0;
+        wantPrompt = eco.prompts.length > 0;
+        wantSessions = eco.sessions.length > 0;
+      } else if (syncMode === "2") {
+        if (eco.mcpServers.length > 0) wantMcp = await askYesNo("  同步 MCP 服务?");
+        if (eco.skills.length > 0) wantSkills = await askYesNo("  同步 Skills?");
+        if (eco.plugins.length > 0) wantPlugins = await askYesNo("  同步 Plugins/扩展?");
+        if (eco.prompts.length > 0) wantPrompt = await askYesNo("  同步 System Prompt?");
+        if (eco.sessions.length > 0) wantSessions = await askYesNo("  同步最近会话 (最多 15 条)?");
+      } else {
+        wantProfiles = false;
+      }
+
+      let promptId: string | undefined;
+      if (wantPrompt && eco.prompts.length > 1) {
+        writeOut("\n可用 System Prompts:\n");
+        eco.prompts.forEach((p, idx) => {
+          writeOut(
+            `  [${idx + 1}] [${p.appType}] ${p.name}${p.enabled ? " *enabled*" : ""} (${p.length} chars)\n`,
+          );
+        });
+        const pAns = await prompter.ask("选择要同步的 System Prompt 编号 [1]: ");
+        const pIdx = pAns ? Number.parseInt(pAns, 10) : 1;
+        const safePIdx =
+          Number.isInteger(pIdx) && pIdx >= 1 && pIdx <= eco.prompts.length
+            ? pIdx - 1
+            : 0;
+        promptId = eco.prompts[safePIdx]?.id;
+      } else if (wantPrompt && eco.prompts[0]) {
+        promptId = eco.prompts[0].id;
+      }
+
+      if (wantMcp || wantSkills || wantPlugins || wantPrompt || wantSessions || wantProfiles) {
+        syncReport = syncCcSwitchEcosystem({
+          zimoHome: options.zimoHome,
+          workspace: chosenWorkspace,
+          ...(options.ccSwitchDbPath ? { ccSwitchDbPath: options.ccSwitchDbPath } : {}),
+          ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+          env,
+          modelProfiles: wantProfiles,
+          mcp: wantMcp,
+          skills: wantSkills,
+          plugins: wantPlugins,
+          prompt: wantPrompt,
+          sessions: wantSessions,
+          ...(promptId ? { promptId } : {}),
+        });
+      }
+    }
+
     initZimoConfig({
       zimoHome: options.zimoHome,
       env,
       allowedWorkspaces,
       runner,
+      ...(syncReport?.modelProfiles.length
+        ? { modelProfiles: syncReport.modelProfiles }
+        : {}),
+      ...(syncReport?.skillsDirs.length ? { skillsDirs: syncReport.skillsDirs } : {}),
+      ...(syncReport?.extensionPaths.length
+        ? { extensions: syncReport.extensionPaths }
+        : {}),
+      ...(syncReport?.systemPromptPath
+        ? { systemPromptPath: syncReport.systemPromptPath }
+        : {}),
+      ...(syncReport?.mcpConfigPath ? { mcpConfigPath: syncReport.mcpConfigPath } : {}),
+      ...(syncReport?.pluginsConfigPath
+        ? { pluginsConfigPath: syncReport.pluginsConfigPath }
+        : {}),
       overwrite: true,
     });
 
@@ -404,6 +520,14 @@ export async function runInitWizard(
       `  Runner 模型:       ${redacted.runner.provider}/${redacted.runner.model}${redacted.runner.api ? ` [${redacted.runner.api}]` : ""} (apiKeyConfigured=${String(redacted.runner.apiKeyConfigured)})\n`,
     );
     writeOut(`  授权工作区:        ${redacted.allowedWorkspaces.join(", ")}\n`);
+    if (syncReport) {
+      writeOut(
+        `  生态同步摘要:      profiles=${syncReport.modelProfilesCount}, mcp=${syncReport.mcpServersCount} (secrets->.env: ${syncReport.mcpSecretsExtracted}), skills=${syncReport.skillsCount}, plugins=${syncReport.pluginsCount}, prompt=${syncReport.promptSynced ? syncReport.promptSource ?? "yes" : "no"}, sessions=+${syncReport.sessionsImported}/${syncReport.sessionsScanned} (skipped=${syncReport.sessionsSkippedExisting})\n`,
+      );
+      for (const w of syncReport.warnings) {
+        stderr.write(`  [warn] ${w}\n`);
+      }
+    }
     writeOut("\n现在直接输入 `zimo` 即可进入交互式 TUI 页面。\n\n");
 
     return {
@@ -411,6 +535,7 @@ export async function runInitWizard(
       source,
       ...(importedFromCcSwitch ? { importedFromCcSwitch } : {}),
       envUpdated,
+      ...(syncReport ? { syncReport } : {}),
       config: redacted,
     };
   } finally {

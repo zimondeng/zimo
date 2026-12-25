@@ -90,6 +90,9 @@ export const ZimoConfigSchema = z
     modelProfiles: z.array(ModelProfileConfigSchema).optional(),
     skillsDirs: z.array(z.string().min(1)).optional(),
     extensions: z.array(z.string().min(1)).optional(),
+    systemPromptPath: z.string().min(1).optional(),
+    mcpConfigPath: z.string().min(1).optional(),
+    pluginsConfigPath: z.string().min(1).optional(),
     workers: z
       .partialRecord(WorkerNameSchema, WorkerConfigOverrideSchema)
       .optional(),
