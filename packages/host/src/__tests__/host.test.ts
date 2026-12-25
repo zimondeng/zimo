@@ -15,6 +15,7 @@ import {
   createMockWorkerAdapters,
 } from "../adapters/mock-adapter.js";
 import { createHostService, type HostService } from "../control/host-service.js";
+import { initializeHostSchema } from "../db/schema.js";
 import { HostDatabase } from "../db/sqlite.js";
 
 function makeTempDir(prefix: string): string {
@@ -208,6 +209,67 @@ describe("HostService core control plane", () => {
       }),
       "WORKSPACE_NOT_ALLOWED",
     );
+  });
+
+  it("upgrades a legacy execution table without a workspace column", () => {
+    const db = new HostDatabase(":memory:");
+    try {
+      db.raw.exec("ALTER TABLE executions DROP COLUMN workspace");
+      initializeHostSchema(db.raw);
+      expect(db.listActiveWorkspaceWrites()).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("serializes overlapping writes before consuming approvals and permits independent sessions", async () => {
+    const { host, workspace } = setupEnv({
+      codex: { delayMs: 800 },
+      agy: { supportsResume: true, nativeSessionId: "resume-id" },
+    });
+    const schemaVersion = SCHEMA_VERSION;
+    const child = path.join(workspace, "child");
+    const sibling = path.join(workspace, "child-other");
+    fs.mkdirSync(child);
+    fs.mkdirSync(sibling);
+    async function request(dir: string, key: string) {
+      const { taskId } = await host.createTask({ schemaVersion, workspace: dir, goal: key });
+      return { schemaVersion, taskId, workspace: dir, idempotencyKey: key,
+        worker: "codex", role: "developer", mode: "workspace-write", prompt: key };
+    }
+    const prior = await host.dispatchTask({
+      ...await request(child, "prior-read"), mode: "read-only", worker: "agy", role: "planner",
+    });
+    await host.waitForAllActive();
+    const writes = [];
+    for (const key of ["write-first", "write-second"]) {
+      // The task can be created at the root but dispatched to a subdirectory.
+      const params = { ...await request(workspace, key), workspace: child };
+      const { approvalId, planVersion } = await host.requestApproval({
+        schemaVersion, taskId: params.taskId, planContent: "Approved work",
+      });
+      await host.decideApproval({ schemaVersion, approvalId, decision: "APPROVED" });
+      writes.push({ ...params, approvalId, planVersion });
+    }
+    const results = await Promise.allSettled(writes.map(params => host.dispatchTask(params)));
+    const winner = results.find(result => result.status === "fulfilled")!.value;
+    const loser = results.findIndex(result => result.status === "rejected");
+    expect(results[loser]).toMatchObject({ reason: { errorCode: "WORKSPACE_WRITE_CONFLICT" } });
+    expect(host.db.getApproval(writes[loser]!.approvalId)?.status).toBe("APPROVED");
+    const conflict = await expectRpcError(
+      host.dispatchTask(await request(workspace, "parent-write")), "WORKSPACE_WRITE_CONFLICT",
+    );
+    for (const part of [winner.taskId, winner.dispatchId, "codex", child, "/cancel", "read-only"]) {
+      expect(conflict.message).toContain(part);
+    }
+    await expectRpcError(host.messageWorker({
+      schemaVersion, taskId: prior.taskId, sessionId: prior.sessionId, mode: "workspace-write",
+      prompt: "Resume", idempotencyKey: "resume-write",
+    }), "WORKSPACE_WRITE_CONFLICT");
+    const read = await host.dispatchTask({ ...await request(child, "parallel-read"), mode: "read-only" });
+    expect(read.sessionId).not.toBe(winner.sessionId);
+    await host.dispatchTask(await request(sibling, "sibling-write"));
+    expect(host.db.listActiveWorkspaceWrites()).toHaveLength(2);
   });
 
   it("enforces idempotencyKey deduplication and rejects concurrent dispatch on same task", async () => {

@@ -40,6 +40,7 @@ export interface ZimoTuiOptions {
   loadedConfig: LoadedZimoConfig;
   workspace: string;
   startNew?: boolean;
+  continueLatest?: boolean;
   conversationId?: string;
   env?: NodeJS.ProcessEnv;
   terminal?: Terminal;
@@ -53,6 +54,114 @@ export interface ZimoTuiOptions {
 }
 
 const BODY_PADDING = 1;
+const IDLE_CONTROLS = 4; // Editor borders, one input row and footer.
+const MIN_BODY_ROWS = 3;
+const RESIZE_SETTLE_MS = 80;
+
+class ToolRow extends Text {
+  renderedStart?: number;
+}
+
+/**
+ * Coalesces rapid terminal resizes (e.g. Windows Terminal F11 / drag bursts)
+ * into a single settled redraw, forces a repaint after a same-size round-trip
+ * whose intermediate resize reflowed the terminal, defers output renders while
+ * settling, and cancels pending timers cleanly on stop().
+ */
+class ResizeCoalescingTui extends TuiMainScreen {
+  private resizeTimer: NodeJS.Timeout | null = null;
+  private resizeDirty = false;
+  private deferredForce = false;
+
+  constructor(terminal: Terminal, showHardwareCursor?: boolean) {
+    let onResizeRef: (() => void) | null = null;
+    const proxiedTerminal = new Proxy(terminal, {
+      get(target, prop) {
+        if (prop === "start") {
+          return (onInput: (data: string) => void, _onResize: () => void) => {
+            target.start(onInput, () => onResizeRef?.());
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    super(proxiedTerminal, showHardwareCursor);
+    onResizeRef = () => this.handleResize();
+  }
+
+  private handleResize(): void {
+    if (this.stopped) return;
+    const { previousWidth, previousHeight } = this.captureRenderState();
+    const width = this.terminal.columns;
+    const height = this.terminal.rows;
+    if (
+      previousWidth > 0 &&
+      previousHeight > 0 &&
+      (width !== previousWidth || height !== previousHeight)
+    ) {
+      this.resizeDirty = true;
+    }
+    if (!this.resizeDirty && !this.resizeTimer) {
+      super.requestRender();
+      return;
+    }
+    if (this.resizeTimer) {
+      clearTimeout(this.resizeTimer);
+    }
+    this.resizeTimer = setTimeout(() => {
+      this.resizeTimer = null;
+      if (this.stopped) return;
+      this.renderNow();
+    }, RESIZE_SETTLE_MS);
+    this.resizeTimer.unref?.();
+  }
+
+  private clearPendingResize(): void {
+    if (this.resizeTimer) {
+      clearTimeout(this.resizeTimer);
+      this.resizeTimer = null;
+    }
+    this.resizeDirty = false;
+    this.deferredForce = false;
+  }
+
+  override requestRender(force = false): void {
+    if (this.resizeTimer) {
+      if (force) this.deferredForce = true;
+      return;
+    }
+    super.requestRender(force);
+  }
+
+  override renderNow(force = false): void {
+    if (this.resizeTimer) {
+      clearTimeout(this.resizeTimer);
+      this.resizeTimer = null;
+    }
+    const { previousWidth, previousHeight } = this.captureRenderState();
+    const sameAsRendered =
+      previousWidth === this.terminal.columns &&
+      previousHeight === this.terminal.rows;
+    const effectiveForce =
+      force || this.deferredForce || (this.resizeDirty && sameAsRendered);
+    this.resizeDirty = false;
+    this.deferredForce = false;
+    super.renderNow(effectiveForce);
+  }
+
+  protected override doRender(): void {
+    if (this.resizeTimer) {
+      return;
+    }
+    super.doRender();
+  }
+
+  override stop(options?: Parameters<TuiMainScreen["stop"]>[0]): void {
+    this.clearPendingResize();
+    super.stop(options);
+  }
+}
 
 const BUILTIN_SLASH_COMMANDS: readonly SlashCommand[] = [
   { name: "help", description: "Show commands and shortcuts" },
@@ -108,6 +217,7 @@ export class ZimoTuiApp {
   private tickTimer: NodeJS.Timeout | null = null;
   private inputUnsub: (() => void) | null = null;
   private busy = false;
+  private readonly promptQueue: string[] = [];
   private closing = false;
   private resolveExit: (() => void) | null = null;
   private exitPromise: Promise<void>;
@@ -117,7 +227,7 @@ export class ZimoTuiApp {
     this.makePrivilegedClient = options.makePrivilegedClient;
     this.workspace = path.resolve(options.workspace);
     this.terminal = options.terminal ?? new ProcessTerminal();
-    this.tui = new TuiMainScreen(this.terminal, true);
+    this.tui = new ResizeCoalescingTui(this.terminal, true);
 
     this.exitPromise = new Promise<void>((resolve) => {
       this.resolveExit = resolve;
@@ -128,6 +238,7 @@ export class ZimoTuiApp {
       config: options.loadedConfig,
       zimoHome: options.loadedConfig.zimoHome,
       workspace: this.workspace,
+      ...(options.continueLatest ? { continueLatest: true } : {}),
       ...(options.startNew ? { startNew: true } : {}),
       ...(options.conversationId ? { conversationId: options.conversationId } : {}),
       ...(options.env ? { env: options.env } : {}),
@@ -138,20 +249,33 @@ export class ZimoTuiApp {
       },
       onAssistantEnd: (text) => {
         // Pi emits this before tool execution, even when there were no text deltas.
-        if (text) this.setStreamText(text);
+        this.finishStream(text);
         this.endSegment();
         this.assistantEnded = true;
       },
       onToolStart: (toolName, _args, id) => {
         this.endSegment();
-        this.toolRow(id).setText(style.dim(style.cyan(`▸ ${toolName} …`)));
+        const row = new ToolRow(style.dim(style.cyan(`▸ ${toolName} …`)), BODY_PADDING, 0);
+        this.toolRows.set(id, row);
+        this.transcript.addChild(row);
         this.tui.requestRender();
       },
       onToolEnd: (toolName, isError, durationMs, id) => {
         const dur =
           durationMs !== undefined ? ` (${(durationMs / 1000).toFixed(1)}s)` : "";
         const icon = isError ? style.red("✖") : style.green("✔");
-        this.toolRow(id).setText(`${icon} ${style.gray(`${toolName}${dur}`)}`);
+        const row = this.toolRows.get(id);
+        if (row === null) return;
+        const text = `${icon} ${style.gray(`${toolName}${dur}`)}`;
+        const start = row?.renderedStart;
+        if (row && (start === undefined || start >= this.tui.captureRenderState().previousViewportTop)) {
+          row.setText(text);
+        } else {
+          // Rewriting native scrollback would force a full clear.
+          this.splitStream();
+          this.transcript.addChild(new Text(text, BODY_PADDING, 0));
+        }
+        this.toolRows.set(id, null);
         this.tui.requestRender();
       },
       onL1Status: (_msg, workers) => {
@@ -191,42 +315,51 @@ export class ZimoTuiApp {
       void this.handleSubmit(rawText);
     };
 
-    const history = new Container();
-    history.addChild(this.headerBox);
-    history.addChild(this.transcript);
-    const bottom = new Container();
-    bottom.addChild(this.workerPanel);
-    bottom.addChild(this.loaderContainer);
-    bottom.addChild(this.editor);
-    bottom.addChild({
-      render: (width) => [truncateToWidth(` ${this.footerText}`, width)],
-      invalidate() {},
-    });
-    let bottomTop = 0;
+    let editorTop = 0;
     this.tui.addChild({
       invalidate: () => {
-        history.invalidate();
-        bottom.invalidate();
+        this.headerBox.invalidate();
+        this.transcript.invalidate();
+        this.loaderContainer.invalidate();
+        this.editor.invalidate();
       },
-      handleMouse: (event) => bottom.handleMouse({
-        ...event,
-        y: event.y - bottomTop,
-        height: event.height - bottomTop,
+      handleMouse: (event) => this.editor.handleMouse({
+        ...event, y: event.y - editorTop, height: event.height - editorTop - 1,
       }),
       render: (width) => {
-        const lines = history.render(width);
-        const controls = bottom.render(width);
-        const size = `${width}x${this.terminal.rows}`;
-        if (this.pageSize !== size) {
+        const rows = this.terminal.rows;
+        const lines = [...this.headerBox.render(width)];
+        for (const child of this.transcript.children) {
+          if (child instanceof ToolRow) child.renderedStart = lines.length;
+          for (const line of child.render(width)) lines.push(line);
+        }
+
+        // Only history, the single-line editor and footer advance native scrollback.
+        // Keep every row above the viewport intact, even while new messages arrive.
+        const size = `${width}x${rows}`;
+        if (size !== this.pageSize) {
           this.pageSize = size;
           this.pageHeight = 0;
         }
-        // Native scrollback keeps its viewport origin when controls shrink.
-        // Measure unpadded content so repeated expansions reuse the same gap.
-        this.pageHeight = Math.max(this.pageHeight, this.terminal.rows, lines.length + controls.length);
-        bottomTop = this.pageHeight - controls.length;
-        const gap = bottomTop - lines.length;
-        return [...lines, ...Array<string>(gap).fill(""), ...controls];
+        this.pageHeight = Math.max(this.pageHeight, rows, lines.length + IDLE_CONTROLS);
+        const top = this.pageHeight - rows;
+        const loader = this.loaderContainer.render(width);
+        // Reserve three worker rows and one menu scroll indicator.
+        const menuBudget = rows - IDLE_CONTROLS - MIN_BODY_ROWS - 3 - 1 - loader.length;
+        const menuRows = Math.max(3, Math.min(8, menuBudget));
+        this.editor.setAutocompleteMaxVisible(menuRows);
+        // Pi snapshots the limit when opening a list. Resize the live list too.
+        const list = this.editor["autocompleteList"];
+        if (list) list["maxVisible"] = menuRows;
+        const editor = this.editor.render(width);
+        const available = rows - editor.length - 1;
+        const loading = loader.slice(0, Math.max(0, available - MIN_BODY_ROWS));
+        const panel = this.workerPanel.render(width, available - loading.length - MIN_BODY_ROWS);
+        const body = Math.max(0, available - loading.length - panel.length);
+        if (lines.length > top + body) lines.splice(top, lines.length - top - body);
+        while (lines.length < top + body) lines.push("");
+        editorTop = lines.length + panel.length + loading.length;
+        return [...lines, ...panel, ...loading, ...editor, truncateToWidth(` ${this.footerText}`, width)];
       },
     });
     this.tui.setFocus(this.editor);
@@ -235,7 +368,8 @@ export class ZimoTuiApp {
   private streamMd: Markdown | null = null;
   private streamText = "";
   private assistantEnded = false;
-  private readonly toolRows = new Map<string, Text>();
+  private displayedPrefix = "";
+  private readonly toolRows = new Map<string, ToolRow | null>();
 
   private setStreamText(text: string): void {
     if (!this.streamMd) {
@@ -247,19 +381,22 @@ export class ZimoTuiApp {
     this.tui.requestRender();
   }
 
-  private endSegment(): void {
+  private splitStream(): void {
+    this.displayedPrefix += this.streamText;
     this.streamMd = null;
     this.streamText = "";
   }
 
-  private toolRow(id: string): Text {
-    let row = this.toolRows.get(id);
-    if (!row) {
-      row = new Text("", BODY_PADDING, 0);
-      this.toolRows.set(id, row);
-      this.transcript.addChild(row);
-    }
-    return row;
+  private finishStream(text: string): void {
+    // PiRunner trims finalText, while message_end preserves whitespace.
+    const prefix = text.startsWith(this.displayedPrefix) ? this.displayedPrefix : this.displayedPrefix.trim();
+    const suffix = text.startsWith(prefix) ? text.slice(prefix.length) : text;
+    if (suffix) this.setStreamText(suffix);
+  }
+
+  private endSegment(): void {
+    this.splitStream();
+    this.displayedPrefix = "";
   }
 
   async start(): Promise<void> {
@@ -317,11 +454,33 @@ export class ZimoTuiApp {
 
   async sendUserPrompt(input: string): Promise<void> {
     if (this.busy) {
-      this.appendSystemNotice("Agent is currently streaming — press Esc to abort first.");
+      this.promptQueue.push(input);
+      this.updateChrome();
+      this.tui.requestRender();
       return;
     }
 
     this.busy = true;
+    try {
+      let next: string | undefined = input;
+      while (next !== undefined) {
+        await this.runUserPrompt(next);
+        next = this.promptQueue.shift();
+      }
+    } finally {
+      this.busy = false;
+      this.updateChrome();
+      this.tui.requestRender();
+    }
+  }
+
+  private abortCurrentTurn(): void {
+    this.promptQueue.length = 0;
+    this.superagent.abort();
+    this.updateChrome();
+  }
+
+  private async runUserPrompt(input: string): Promise<void> {
     this.endSegment();
     this.toolRows.clear();
     this.assistantEnded = false;
@@ -334,7 +493,7 @@ export class ZimoTuiApp {
       this.stopLoader();
 
       if (!this.assistantEnded && result.finalText) {
-        this.setStreamText(result.finalText);
+        this.finishStream(result.finalText);
       }
       if (result.errorMessage) {
         this.appendSystemNotice(style.red(`Error: ${result.errorMessage}`));
@@ -357,10 +516,6 @@ export class ZimoTuiApp {
       this.appendSystemNotice(
         style.red(`Runner error: ${err instanceof Error ? err.message : String(err)}`),
       );
-    } finally {
-      this.busy = false;
-      this.updateChrome();
-      this.tui.requestRender();
     }
   }
 
@@ -992,7 +1147,7 @@ export class ZimoTuiApp {
         return { consume: true };
       }
       if (matchesKey(data, "escape") && !this.tui.hasOverlay() && this.busy) {
-        this.superagent.abort();
+        this.abortCurrentTurn();
         this.appendSystemNotice(style.yellow("Aborting current turn..."));
         return { consume: true };
       }
@@ -1001,7 +1156,7 @@ export class ZimoTuiApp {
           return undefined;
         }
         if (this.busy) {
-          this.superagent.abort();
+          this.abortCurrentTurn();
           this.appendSystemNotice(style.yellow("Aborting current turn..."));
           return { consume: true };
         }
@@ -1037,6 +1192,7 @@ export class ZimoTuiApp {
 
   private replayActiveTranscript(): void {
     this.pageHeight = 0;
+    this.toolRows.clear();
     this.transcript.clear();
     const turns = this.superagent.getActiveTurns();
     const conv = this.superagent.getConversation();
@@ -1079,6 +1235,7 @@ export class ZimoTuiApp {
   }
 
   private appendL2Card(ev: StoredOutboxEvent): void {
+    this.splitStream();
     const box = new Box(BODY_PADDING, 0, style.bgWarn);
     box.addChild(new Text(style.bold(style.brightYellow("[L2]")), 0, 0));
     box.addChild(new Text(ev.summary, 0, 0));
@@ -1173,7 +1330,9 @@ export class ZimoTuiApp {
     const footerRaw = style.dim(
       `${model.provider}/${model.model} │ ${fillLabel} (0.6E) │ workers:${activeWorkers}${pendingApprovals > 0 ? style.brightYellow(` │ approvals:${pendingApprovals}`) : ""} │ Ctrl+P model · Alt+F fork · Ctrl+S sessions · Ctrl+O approve · Esc abort`,
     );
-    this.footerText = footerRaw;
+    this.footerText = this.promptQueue.length
+      ? `queued:${this.promptQueue.length} │ ${footerRaw}`
+      : footerRaw;
   }
 }
 

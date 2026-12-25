@@ -1193,6 +1193,7 @@ export class AcpRunner {
     const transcriptLines: string[] = [];
     let outputText = "";
     let observedUsage: Usage | null = null;
+    let loadingHistory = !!req.nativeSessionId;
     let sessionId: string | null = req.nativeSessionId ?? null;
     let agentVersion: string | null = null;
     let model: string | null = null;
@@ -1335,6 +1336,8 @@ export class AcpRunner {
           .onRequest(
             acp.methods.client.fs.writeTextFile,
             async ({ params }) => {
+              if (loadingHistory)
+                throw acp.RequestError.invalidRequest(undefined, "No writes during session restore");
               if (req.mode !== "workspace-write") {
                 hooks.onPermissionDecision?.({
                   kind: "edit", title: "fs/write_text_file", allowed: false,
@@ -1373,6 +1376,8 @@ export class AcpRunner {
           .onNotification(
             acp.methods.client.session.update,
             async ({ params }) => {
+              // session/load may replay old messages, usage and tool events.
+              if (loadingHistory) return;
               const update = params.update;
               recordTranscript({
                 type: "session_update",
@@ -1489,39 +1494,57 @@ export class AcpRunner {
           | null
           | undefined;
 
+        const selectedModel = (options?: acp.SessionConfigOption[] | null) => {
+          const option = options?.find(opt =>
+            opt.category === "model" || opt.id.toLowerCase().includes("model"));
+          return option && "currentValue" in option && typeof option.currentValue === "string"
+            ? option.currentValue : null;
+        };
+        let prompt = req.prompt;
         if (req.nativeSessionId) {
-          if (initResp.agentCapabilities?.sessionCapabilities?.resume) {
-            const resumed = await connection.agent.request(
-              acp.methods.agent.session.resume,
-              {
-                sessionId: req.nativeSessionId,
-                cwd: realWorkspace,
-                mcpServers: [],
-              },
-            );
-            sessionId = req.nativeSessionId;
-            sessionModes = resumed.modes;
-            sessionConfigOptions = resumed.configOptions;
-          } else if (initResp.agentCapabilities?.loadSession) {
-            const loaded = await connection.agent.request(
-              acp.methods.agent.session.load,
-              {
-                sessionId: req.nativeSessionId,
-                cwd: realWorkspace,
-                mcpServers: [],
-              },
-            );
-            sessionId = req.nativeSessionId;
-            if (loaded) {
-              sessionModes = loaded.modes;
-              sessionConfigOptions = loaded.configOptions;
+          try {
+            if (initResp.agentCapabilities?.sessionCapabilities?.resume) {
+              const resumed = await connection.agent.request(
+                acp.methods.agent.session.resume,
+                {
+                  sessionId: req.nativeSessionId,
+                  cwd: realWorkspace,
+                  mcpServers: [],
+                },
+              );
+              sessionId = req.nativeSessionId;
+              sessionModes = resumed.modes;
+              sessionConfigOptions = resumed.configOptions;
+            } else if (initResp.agentCapabilities?.loadSession) {
+              const loaded = await connection.agent.request(
+                acp.methods.agent.session.load,
+                {
+                  sessionId: req.nativeSessionId,
+                  cwd: realWorkspace,
+                  mcpServers: [],
+                },
+              );
+              sessionId = req.nativeSessionId;
+              if (loaded) {
+                sessionModes = loaded.modes;
+                sessionConfigOptions = loaded.configOptions;
+              }
+            } else {
+              throw new Error(
+                `ACP agent "${config.worker}" does not advertise session/resume or session/load`,
+              );
             }
-          } else {
-            throw new Error(
-              `ACP agent "${config.worker}" does not advertise session/resume or session/load`,
-            );
+            const restoredModel = selectedModel(sessionConfigOptions);
+            if (req.expectedSessionModel && restoredModel && restoredModel !== req.expectedSessionModel)
+              throw new Error("Restored ACP model differs from the recorded session model");
+          } catch (err) {
+            if (!hooks.onResumeFailed || cancelled || timedOut) throw err;
+            prompt = hooks.onResumeFailed();
+            sessionId = null;
           }
-        } else {
+        }
+        loadingHistory = false;
+        if (!sessionId) {
           const created = await connection.agent.request(
             acp.methods.agent.session.new,
             {
@@ -1534,21 +1557,7 @@ export class AcpRunner {
           sessionConfigOptions = created.configOptions;
         }
 
-        if (sessionConfigOptions) {
-          const modelOpt = sessionConfigOptions.find(
-            (opt) =>
-              opt.category === "model" ||
-              opt.id.toLowerCase().includes("model"),
-          );
-          if (
-            modelOpt &&
-            "currentValue" in modelOpt &&
-            typeof modelOpt.currentValue === "string"
-          ) {
-            model = modelOpt.currentValue;
-          }
-        }
-
+        model = selectedModel(sessionConfigOptions) ?? model;
         if (sessionModes) {
           recordTranscript({
             type: "session_modes",
@@ -1585,7 +1594,7 @@ export class AcpRunner {
           acp.methods.agent.session.prompt,
           {
             sessionId,
-            prompt: [{ type: "text", text: req.prompt }],
+            prompt: [{ type: "text", text: prompt }],
           },
         );
 

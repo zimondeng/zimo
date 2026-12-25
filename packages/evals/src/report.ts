@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
-  EvalReportSchema,
+  EvalReportSchema, normalizeUsageMetrics, type CacheBreakdown,
   SCHEMA_VERSION,
   TraceEventSchema,
   UsageCoverageSchema,
@@ -53,7 +53,46 @@ export interface TracePermissionDecision {
   sourceChannel: string | null;
 }
 
+export interface CacheSample {
+  usage: Usage;
+  worker?: WorkerName;
+  sessionReused?: boolean;
+  prefixHash?: string;
+  compacted?: boolean;
+}
+
+export function summarizeCache(samples: readonly CacheSample[]): CacheBreakdown {
+  function summarize(rows: readonly CacheSample[]) {
+    const metrics = rows.map(row => normalizeUsageMetrics(row.usage));
+    const sum = (key: keyof typeof metrics[number]) =>
+      metrics.reduce<number | null>((n, m) => m[key] == null ? n : (n ?? 0) + m[key], null);
+    const rate = (n: number, d = rows.length) => d ? n / d : null;
+    const reuse = rows.filter(row => row.sessionReused != null);
+    const prefixes = rows.filter(row => !row.worker && row.prefixHash);
+    const comparisons = prefixes.slice(1).flatMap((row, i) => row.compacted ? [] :
+      [row.prefixHash === prefixes[i]?.prefixHash]);
+    const hits = metrics.filter(m => m.cacheHitRate != null);
+    return {
+      normalizedTotalInputTokens: sum("normalizedTotalInputTokens"),
+      uncachedInputTokens: sum("uncachedInputTokens"), cacheReadTokens: sum("cacheReadTokens"),
+      cacheCreationTokens: sum("cacheCreationTokens"),
+      cacheHitRate: rate(hits.reduce((n,m) => n + m.cacheReadTokens!, 0),
+        hits.reduce((n,m) => n + m.normalizedTotalInputTokens!, 0)),
+      sessionReuseRate: rate(reuse.filter(r => r.sessionReused).length, reuse.length),
+      prefixStabilityRate: rate(comparisons.filter(Boolean).length, comparisons.length),
+      measuredCostUsd: sum("measuredCostUsd"), estimatedCostUsd: sum("estimatedCostUsd"),
+      tokenCoverageRate: rate(rows.filter(r => r.usage.inputTokens != null || r.usage.outputTokens != null).length),
+      cacheCoverageRate: rate(metrics.filter(m => m.cacheReadTokens != null || m.cacheCreationTokens != null).length),
+      costCoverageRate: rate(rows.filter(r => r.usage.costUsd != null).length),
+    };
+  }
+  const workers = [...new Set(samples.map(s => s.worker).filter(Boolean))];
+  return { pi_ai: summarize(samples.filter(s => !s.worker)), team: summarize(samples),
+    workers: Object.fromEntries(workers.map(w => [w, summarize(samples.filter(s => s.worker === w))])) };
+}
+
 export interface TraceSummary {
+  cacheMetrics: CacheBreakdown;
   permissionAllowedCount: number;
   permissionDeniedCount: number;
   permissionDecisions: TracePermissionDecision[];
@@ -150,7 +189,8 @@ export function readTraceEvents(tracePath: string): TraceEvent[] {
  * missing usage into `0`. Distinguishes human approval `waitMs` from active
  * worker execution `activeMs`.
  */
-export function summarizeTraceFile(tracePath: string): TraceSummary {
+export function summarizeTraceFile(tracePath: string, runner: readonly CacheSample[] = []): TraceSummary {
+  const samples = [...runner];
   const events = readTraceEvents(tracePath);
   const permissionDecisions: TracePermissionDecision[] = [];
   let humanInterventionCount = 0;
@@ -307,6 +347,8 @@ export function summarizeTraceFile(tracePath: string): TraceSummary {
       activeMs += execDuration;
 
       const usage = event.usage ?? createUnavailableUsage("usage_not_recorded_in_trace");
+      if (worker) samples.push({ usage, worker,
+        sessionReused: typeof payload.sessionReused === "boolean" ? payload.sessionReused : undefined });
       const tokensReported = hasReportedTokens(usage);
       const costReported = hasReportedCost(usage);
 
@@ -441,6 +483,7 @@ export function summarizeTraceFile(tracePath: string): TraceSummary {
 
   return {
     tracePath,
+    cacheMetrics: summarizeCache(samples),
     eventCount: events.length,
     permissionDecisions,
     permissionAllowedCount: permissionDecisions.filter(d => d.allowed).length,
@@ -619,7 +662,7 @@ export function formatEvalReportMarkdown(
 
   const s = validated.summary;
   const cost = validated.cases.reduce<number | null>((sum, c) => addNullable(sum, c.usage?.costUsd ?? null), null);
-  const pct = (v?: number) => v === undefined ? "null" : formatPct(v);
+  const pct = (v?: number | null) => v == null ? "null" : formatPct(v);
   lines.push("", "## Six-Dimension Scorecard", "",
     "| Pass rate | Stability | Reported cost / coverage | Active / wait | Violations / denied | Human interventions |",
     "| --- | --- | --- | --- | --- | --- |",
@@ -781,6 +824,24 @@ export function formatEvalReportMarkdown(
     if (c.tracePath) {
       lines.push(`- **Trace**: \`${c.tracePath}\``);
     }
+    const cache = c.cacheMetrics ?? options.traceSummaries?.find(t => t.tracePath === c.tracePath)?.cacheMetrics;
+    if (cache) {
+      lines.push("", "| Source | Total input | Uncached | Read | Created | Hit | Reuse | Stable | Measured USD | Estimated USD | Token coverage | Cache coverage | Cost coverage |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+      for (const [label, m] of Object.entries({ pi_ai: cache.pi_ai, ...cache.workers, "Team Total": cache.team })) {
+        lines.push("| " + [label, m.normalizedTotalInputTokens, m.uncachedInputTokens, m.cacheReadTokens,
+          m.cacheCreationTokens, pct(m.cacheHitRate), pct(m.sessionReuseRate), pct(m.prefixStabilityRate),
+          formatCost(m.measuredCostUsd), formatCost(m.estimatedCostUsd), pct(m.tokenCoverageRate),
+          pct(m.cacheCoverageRate), pct(m.costCoverageRate)].map(v => v ?? "null").join(" | ") + " |");
+      }
+      lines.push("");
+    }
+    if (c.rounds?.length) {
+      lines.push("| Round | Phase | Inter-turn gap (ms) | Prefix SHA-256 |", "|---:|---|---:|---|");
+      c.rounds.forEach((round, i) => lines.push(
+        `| ${i + 1} | ${round.phase} | ${round.interTurnGapMs ?? "null"} | ${round.prefixHash} |`));
+      lines.push("");
+    }
     if (c.usage) {
       lines.push(
         `- **Usage**: input=${formatNullableNum(c.usage.inputTokens)}, output=${formatNullableNum(c.usage.outputTokens)}, cache=${formatNullableNum(c.usage.cacheTokens)}, cost=${formatCost(c.usage.costUsd)}, source=\`${c.usage.source}\`${c.usage.reason ? `, reason=\`${c.usage.reason}\`` : ""}`,
@@ -833,6 +894,9 @@ export function writeEvalReport(
   const jsonPath = path.join(resolvedDir, `${baseName}.json`);
   const markdownPath = path.join(resolvedDir, `${baseName}.md`);
 
+  for (const c of validated.cases) {
+    if (c.tracePath) c.cacheMetrics ??= options.traceSummaries?.find(t => t.tracePath === c.tracePath)?.cacheMetrics;
+  }
   const json = `${JSON.stringify(validated, null, 2)}\n`;
   fs.writeFileSync(jsonPath, json, "utf8");
   const markdown = formatEvalReportMarkdown(validated, options);

@@ -59,6 +59,7 @@ export interface BuildRunnerToolsOptions {
    * explicitly passes `wait: false`. Prevents tight LLM polling loops.
    */
   awaitDispatch?: boolean;
+  allowWaitOverride?: boolean;
   /** Default workspace applied if the model omits it on create_task / dispatch_task. */
   defaultWorkspace?: string;
 }
@@ -77,13 +78,19 @@ function toJsonValue(value: unknown): JsonValue {
   return JSON.parse(JSON.stringify(value)) as JsonValue;
 }
 
+function boundedOutput(result: ReadResultResult) {
+  if (!result.outputText || result.outputText.length <= 1500) return result;
+  return { ...result, outputText: result.outputText.slice(0, 1500),
+    outputTruncated: true, readFullOutput: "Use read_result with dispatchId for the complete output." };
+}
+
 function okResult<T>(
   details: T,
   note?: string,
 ): AgentToolResult<T> {
   const body = note
-    ? `${note}\n\n${JSON.stringify(details, null, 2)}`
-    : JSON.stringify(details, null, 2);
+    ? `${note}\n\n${JSON.stringify(details)}`
+    : JSON.stringify(details);
   return {
     content: [{ type: "text", text: body }],
     details,
@@ -199,6 +206,9 @@ const handoffSchema = obj({
 });
 
 const dispatchTaskParams = obj({
+  sessionPolicy: opt(oneOf(["auto", "force_new", "require_resume"] as const, { description: "Session reuse policy" })),
+  preferredSessionId: opt(str({ minLength: 1 })),
+  deltaPrompt: opt(str({ minLength: 1, description: "Incremental instructions and evidence refs for rework" })),
   idempotencyKey: opt(
     str({
       minLength: 1,
@@ -221,7 +231,7 @@ const dispatchTaskParams = obj({
   prompt: opt(
     str({
       minLength: 1,
-      description: "Prompt text for the worker (required if handoff omitted).",
+      description: "Full worker instructions for a new session. On rework prefer deltaPrompt.",
     }),
   ),
   handoff: opt(handoffSchema),
@@ -256,7 +266,7 @@ const dispatchTaskParams = obj({
   wait: opt(
     bool({
       description:
-        "Wait for worker completion via Host event notifications before returning (default true).",
+        "Wait for worker completion via Host events (default true in zimo run, disabled in 1-on-1 chat).",
     }),
   ),
 });
@@ -296,7 +306,7 @@ const messageWorkerParams = obj({
   wait: opt(
     bool({
       description:
-        "Wait for worker completion via Host events before returning (default true).",
+        "Wait for worker completion via Host events (default true in zimo run, disabled in 1-on-1 chat).",
     }),
   ),
 });
@@ -370,7 +380,7 @@ function recallTools(client: HostRpcClient): AgentTool<any>[] {
       fromSeq: opt(int()), toSeq: opt(int()), order: opt(oneOf(["asc", "desc"])), maxChars: opt(int()),
     }), p => client.memoryRead(RPC_METHOD_SCHEMAS.memory_read.params.parse(p))),
     recall("memory_get_brief", "Recall L0 context. Supply scopeId for non-global scopes.", obj({
-      ...context, ...scope, maxChars: opt(int()), includeGlobalRules: opt(bool()),
+      ...context, ...scope, maxChars: opt(int()), includeGlobalRules: opt(bool()), includeRecentEntries: opt(bool()),
     }), p => client.memoryGetBrief(RPC_METHOD_SCHEMAS.memory_get_brief.params.parse(p))),
     recall("memory_query_sql", "Run one read-only SELECT over memory_entries, memory_notes or memory_profiles.", obj({
       sql: str(), params: opt(arr(union([str(), num(), nul()]))),
@@ -387,7 +397,8 @@ export function buildRunnerTools(
   client: HostRpcClient,
   options: BuildRunnerToolsOptions = {},
 ): AgentTool<any>[] {
-  const awaitDispatchDefault = options.awaitDispatch !== false;
+  const resolveWait = (wait?: boolean) =>
+    (options.allowWaitOverride === false ? undefined : wait) ?? (options.awaitDispatch !== false);
 
   const listWorkersTool: AgentTool<typeof listWorkersParams, ListWorkersResult | JsonValue> = {
     name: "list_workers",
@@ -482,6 +493,9 @@ export function buildRunnerTools(
           role: params.role,
           workspace,
           ...(params.prompt !== undefined ? { prompt: params.prompt } : {}),
+          sessionPolicy: params.sessionPolicy,
+          preferredSessionId: params.preferredSessionId,
+          deltaPrompt: params.deltaPrompt,
           ...(params.handoff !== undefined ? { handoff: params.handoff } : {}),
           mode: params.mode,
           ...(params.approvalId ? { approvalId: params.approvalId } : {}),
@@ -497,7 +511,7 @@ export function buildRunnerTools(
         });
 
         const shouldWait =
-          (params.wait ?? awaitDispatchDefault) &&
+          resolveWait(params.wait) &&
           NON_TERMINAL_STATUSES.has(dispatch.status);
 
         if (shouldWait) {
@@ -508,7 +522,7 @@ export function buildRunnerTools(
               DEFAULT_WAIT_GRACE_BUFFER_MS,
             ...(signal ? { signal } : {}),
           });
-          return okResult<DispatchToolDetails>({ dispatch, result });
+          return okResult<DispatchToolDetails>({ dispatch, result: boundedOutput(result) });
         }
 
         return okResult<DispatchToolDetails>({ dispatch });
@@ -567,7 +581,7 @@ export function buildRunnerTools(
         });
 
         const shouldWait =
-          (params.wait ?? awaitDispatchDefault) &&
+          resolveWait(params.wait) &&
           NON_TERMINAL_STATUSES.has(dispatch.status);
 
         if (shouldWait) {
@@ -578,7 +592,7 @@ export function buildRunnerTools(
               DEFAULT_WAIT_GRACE_BUFFER_MS,
             ...(signal ? { signal } : {}),
           });
-          return okResult<MessageWorkerToolDetails>({ dispatch, result });
+          return okResult<MessageWorkerToolDetails>({ dispatch, result: boundedOutput(result) });
         }
 
         return okResult<MessageWorkerToolDetails>({ dispatch });

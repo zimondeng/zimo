@@ -177,12 +177,12 @@ function printHelp(write: (s: string) => void): void {
       "zimo — Local CLI for Zimo Agent Orchestration",
       "",
       "Usage:",
-      "  zimo [--workspace <dir>] [--new] [--session <conversationId>] [--plain]   Launch streaming Pi-TUI (default)",
+      "  zimo [--workspace <dir>] [--new | --continue | --session <conversationId>] [--plain]   Start a new conversation by default. --continue resumes the latest workspace conversation.",
       "  zimo init [--interactive] [--workspace <dir>] [--provider <name>] [--model <id>] [--api <openai-completions|openai-responses|anthropic-messages>] [--context-window <n>] [--base-url <url>] [--api-key-env <ENV>] [--overwrite] [--json]",
       "  zimo init --list-ccswitch [--ccswitch-app <pi|claude|codex>] [--ccswitch-db <path>] [--json]",
       "  zimo init --from-ccswitch [--ccswitch-app <pi|claude|codex>] [--ccswitch-provider <id>] [--model <id>] [--ccswitch-db <path>] [--sync-all | --sync <mcp,skills,plugins,prompt,sessions,profiles>] [--workspace <dir>] [--overwrite] [--json]",
       "  zimo doctor [--zimo-home <dir>] [--json]",
-      "  zimo chat|superagent|tui [--workspace <dir>] [--new] [--session <conversationId>] [--plain] [--zimo-home <dir>]",
+      "  zimo chat|superagent|tui [--workspace <dir>] [--new | --continue | --session <conversationId>] [--plain] [--zimo-home <dir>]",
       '  zimo run "<prompt>" --workspace <dir> [--no-plan] [--worker <agy|codex|claude|grok>] [--role <role>] [--workflow <plan-then-code|single|parallel>] [--prompt-file <path>] [--plan-file <spec.json>] [--direct] [--json]',
       "  zimo run --direct --continue-task <taskId> --approval <approvalId> --workspace <dir>",
       "  zimo status [taskId] [--run <runId>] [--limit <n>] [--json]",
@@ -1655,6 +1655,11 @@ async function handleChat(
 ): Promise<number> {
   const workspace = path.resolve(getFlag(parsed, "workspace") ?? cwd());
   const startNew = parsed.booleans.has("new");
+  const continueLatest = parsed.booleans.has("continue");
+  if (continueLatest && (startNew || parsed.flags.has("session"))) {
+    writeErr("--continue cannot be combined with --session or --new.\n");
+    return 1;
+  }
   const resumeSessionId = getFlag(parsed, "session")?.trim();
   const forcePlain = parsed.booleans.has("plain");
   const ccSwitchDbPath = getFlag(parsed, "ccswitch-db")?.trim();
@@ -1739,6 +1744,7 @@ async function handleChat(
         loadedConfig: sessionConfig,
         workspace,
         startNew,
+        continueLatest,
         ...(resumeSessionId ? { conversationId: resumeSessionId } : {}),
         env: effectiveEnv,
         ...(ccSwitchDbPath ? { runnerOverrides: { ccSwitchDbPath } } : {}),
@@ -1759,6 +1765,7 @@ async function handleChat(
       zimoHome: sessionConfig.zimoHome,
       workspace,
       startNew,
+      continueLatest,
       ...(resumeSessionId ? { conversationId: resumeSessionId } : {}),
       ...(ccSwitchDbPath ? { ccSwitchDbPath } : {}),
       env: effectiveEnv,
@@ -1803,6 +1810,10 @@ async function handleChat(
       "  Runner LLM: not configured (run `zimo init` to configure; slash commands are still available).",
     );
   }
+  bannerLines.push(
+    "Plain REPL accepts new input after background dispatch. No live multi-worker panel or input queue during LLM streaming.",
+    "Use /tasks and /inbox for updates, or launch the default TUI for live status and queued input.",
+  );
   bannerLines.push("Type /help for slash commands, /quit to exit.");
   writeOut(`${bannerLines.join("\n")}\n`);
 

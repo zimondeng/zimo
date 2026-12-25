@@ -287,6 +287,7 @@ function recordOfflineCase(
     workersUsed: output.workersDispatched,
     assertions: extraAssertions,
     usage: trace?.aggregatedUsage ?? null,
+    cacheMetrics: trace?.cacheMetrics,
     usageCoverage: trace?.usageCoverage,
     humanInterventionCount: trace?.humanInterventionCount,
     permissionAllowedCount: trace?.permissionAllowedCount,

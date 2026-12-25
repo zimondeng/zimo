@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { selectReusableSession, buildFallbackHandoffPrompt, executionDelta, workerUsage } from "./session-affinity.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -8,7 +9,7 @@ import {
   PROTOCOL_VERSION,
   RPC_METHOD_SCHEMAS,
   ZimoRpcError,
-  createUnavailableUsage,
+  createUnavailableUsage, normalizeUsageMetrics, UsageSchema,
   type ApprovalRecord,
   type ArtifactKind,
   type ArtifactRef,
@@ -310,6 +311,7 @@ export class HostService {
 
       const task = this.db.getTask(exec.taskId);
       this.db.transaction(() => {
+        if (exec.sessionId) this.db.updateSession(exec.sessionId, { status: "CLOSED" }, now);
         this.db.markExecutionUnknown(
           exec.dispatchId,
           "host_restarted_before_completion",
@@ -913,6 +915,8 @@ export class HostService {
         dispatchId: existingByKey.dispatchId,
         taskId: existingByKey.taskId,
         sessionId: existingByKey.sessionId ?? "",
+        sessionReused: existingByKey.sessionReused,
+        sessionReuseReason: existingByKey.sessionReuseReason,
         attempt: existingByKey.attempt,
         worker: existingByKey.worker,
         status: existingByKey.status,
@@ -951,6 +955,8 @@ export class HostService {
       params.workspace,
     );
 
+    this.assertWorkspaceAvailable(params.mode, canonicalWorkspace);
+
     // Gate 4: Approval gate for workspace-write when planVersion > 0 or requireApproval === true
     const validatedApproval = this.enforceApprovalGate({
       task,
@@ -966,16 +972,45 @@ export class HostService {
       ? formatHandoffPrompt(params.handoff, params.prompt, task.originalPrompt)
       : (params.prompt ?? "");
 
-    const sessionId = generateId("sess");
+    const probe = await this.probeWorker(adapter, false);
+    const requestedPolicy = params.sessionPolicy ?? "auto";
+    const policy = process.env.ZIMO_SESSION_AFFINITY === "off" && requestedPolicy === "auto"
+      ? "force_new" : requestedPolicy;
+    const { session, reason } = selectReusableSession(this.db.listSessionsByTask(task.taskId), {
+      ...params, workspace: canonicalWorkspace, sessionPolicy: policy, transport: probe.transport,
+      supportsResume: probe.supportsResume && !!adapter.resume && probe.transport !== "native-cli",
+      model: adapter.defaultModel ?? null,
+    });
+    if (!session && policy === "require_resume")
+      throw new ZimoRpcError("UNSUPPORTED_CAPABILITY", reason);
+    const sessionId = session?.sessionId ?? generateId("sess");
+    const fallback = () => {
+      const artifacts = this.db.listArtifactsByTask(task.taskId);
+      const plan = artifacts.find(a => a.kind === "plan" && a.version === task.planVersion);
+      let summary = params.handoff?.planSummary ?? "";
+      if (plan) {
+        const content = fs.readFileSync(plan.locator);
+        if (sha256Hex(content) !== plan.sha256)
+          throw new ZimoRpcError("APPROVAL_MISMATCH", "Frozen plan content changed");
+        summary = content.toString("utf8");
+      }
+      return buildFallbackHandoffPrompt(task.originalPrompt ?? task.goal, task.planVersion,
+        summary, [...(params.handoff?.artifactRefs ?? []), ...artifacts.reverse().map(a => a.artifactId)],
+        params.deltaPrompt ?? promptText);
+    };
     const launched = await this.launchExecution({
       task,
       adapter,
       sessionId,
-      createSession: true,
+      createSession: !session,
+      sessionReuseReason: reason,
+      nativeSessionId: session?.nativeSessionId ?? undefined,
+      fallback: session && policy === "auto" ? fallback : undefined,
       role: params.role,
       mode: params.mode,
       workspace: canonicalWorkspace,
-      prompt: promptText,
+      prompt: session ? params.deltaPrompt ?? promptText :
+        promptText || fallback(),
       idempotencyKey: params.idempotencyKey,
       planVersion:
         params.planVersion ??
@@ -987,7 +1022,9 @@ export class HostService {
     return {
       dispatchId: launched.dispatchId,
       taskId: task.taskId,
-      sessionId,
+      sessionId: launched.sessionId,
+      sessionReused: launched.sessionReused,
+      sessionReuseReason: launched.sessionReuseReason,
       attempt: launched.attempt,
       worker: adapter.name,
       status: launched.status,
@@ -1023,6 +1060,12 @@ export class HostService {
       return {
         task,
         executions,
+        sessions: this.db.listSessionsByTask(task.taskId).map(s => ({
+          sessionId: s.sessionId, worker: s.worker, role: s.role, mode: s.mode, model: s.model,
+          status: s.status, reuseCount: s.reuseCount, lastUsedAt: s.lastUsedAt,
+          resumable: s.status === "ACTIVE" && !!s.nativeSessionId && !!s.workspace &&
+            !!this.probeCache.get(s.worker)?.supportsResume,
+        })),
         approvals,
         latestApproval,
         artifacts,
@@ -1128,7 +1171,7 @@ export class HostService {
     }
 
     const canonicalWorkspace = this.workspaceGuard.assertAllowed(
-      task.workspace,
+      session.workspace ?? task.workspace,
     );
 
     const priorExecs = this.db.listExecutionsByTask(task.taskId);
@@ -1138,6 +1181,11 @@ export class HostService {
 
     const mode: ExecutionMode =
       params.mode ?? priorForSession?.mode ?? "read-only";
+    this.assertWorkspaceAvailable(mode, canonicalWorkspace);
+    if (session.status !== "ACTIVE" || session.mode !== mode || session.role !== priorForSession?.role ||
+        session.workspace !== canonicalWorkspace || session.transport !== probe.transport ||
+        (adapter.defaultModel && adapter.defaultModel !== session.model))
+      throw new ZimoRpcError("UNSUPPORTED_CAPABILITY", "Incompatible session scope");
     const role: WorkerRole =
       priorForSession?.role ?? adapter.defaultRoles[0] ?? "developer";
 
@@ -1476,6 +1524,9 @@ export class HostService {
         (row) =>
           row.transport === "acp" &&
           Boolean(row.nativeSessionId) &&
+          // A current cumulative snapshot cannot reconstruct individual historical turns.
+          !this.db.listSessionsByTask(row.taskId).some(s =>
+            s.nativeSessionId === row.nativeSessionId && s.reuseCount > 0) &&
           row.status !== "STARTING" &&
           row.status !== "RUNNING" &&
           (!row.usage ||
@@ -1498,7 +1549,17 @@ export class HostService {
             if (!metrics || !metrics.ok) {
               continue;
             }
-            const merged = mergeEnrichedUsage(row.usage, metrics, row.model);
+            const cumulative = mergeEnrichedUsage(null, metrics, row.model);
+            const base = row.usage ?? createUnavailableUsage("no_base_usage");
+            const merged = workerUsage(row.worker, executionDelta(cumulative, null, base, false));
+            const execution = this.db.getExecution(row.dispatchId);
+            if (!execution?.sessionId || this.db.getActiveExecutionByTask(row.taskId)) continue;
+            const session = this.db.getSession(execution.sessionId);
+            if (!session || session.reuseCount || session.nativeSessionId !== row.nativeSessionId) continue;
+            this.db.updateSession(session.sessionId, {
+              lastUsageSnapshotJson: JSON.stringify({ ...cumulative, usageScope: "session_cumulative" }),
+            }, session.updatedAt);
+            merged.usageScope = "execution_delta";
             this.db.updateExecutionUsage(row.dispatchId, merged);
             row.usage = merged;
             if (!row.model && merged.model) {
@@ -1520,6 +1581,8 @@ export class HostService {
       let withMeasuredCost = 0;
       let withEstimatedCost = 0;
       let withQuality = 0;
+      let normalizedTotalInputTokens: number | null = null;
+      let uncachedInputTokens: number | null = null;
       let inputSum = 0;
       let outputSum = 0;
       let cacheReadSum = 0;
@@ -1545,6 +1608,11 @@ export class HostService {
         }
         const u = row.usage;
         if (!u) continue;
+        const metrics = normalizeUsageMetrics(workerUsage(row.worker, u));
+        if (metrics.normalizedTotalInputTokens != null)
+          normalizedTotalInputTokens = (normalizedTotalInputTokens ?? 0) + metrics.normalizedTotalInputTokens;
+        if (metrics.uncachedInputTokens != null)
+          uncachedInputTokens = (uncachedInputTokens ?? 0) + metrics.uncachedInputTokens;
         if (u.inputTokens !== null || u.outputTokens !== null) {
           withTokens += 1;
           inputSum += u.inputTokens ?? 0;
@@ -1560,18 +1628,9 @@ export class HostService {
         if (u.cacheReadTokens != null) {
           hasCacheRead = true;
           cacheReadSum += u.cacheReadTokens;
-          if (u.inputTokens !== null) {
-            const isFullInput =
-              row.worker === "grok" ||
-              u.costSource === "grok_cost_usd_ticks" ||
-              u.source === "token_optimizer";
-            const denom = isFullInput
-              ? Math.max(u.inputTokens, u.cacheReadTokens)
-              : u.inputTokens + u.cacheReadTokens;
-            if (denom > 0) {
-              cacheHitNum += u.cacheReadTokens;
-              cacheHitDen += denom;
-            }
+          if (metrics.cacheHitRate != null) {
+            cacheHitNum += u.cacheReadTokens;
+            cacheHitDen += metrics.normalizedTotalInputTokens!;
           }
         }
         if (u.cacheCreationTokens != null) {
@@ -1585,12 +1644,13 @@ export class HostService {
         if (u.costUsd !== null) {
           withCost += 1;
           costSum += u.costUsd;
-          if (u.costEstimated === true) {
+          if (metrics.estimatedCostUsd !== null) {
             withEstimatedCost += 1;
-            estimatedCostSum += u.costUsd;
-          } else {
+            estimatedCostSum += metrics.estimatedCostUsd;
+          }
+          if (metrics.measuredCostUsd !== null) {
             withMeasuredCost += 1;
-            measuredCostSum += u.costUsd;
+            measuredCostSum += metrics.measuredCostUsd;
           }
         }
         if (typeof u.qualityScore === "number" && Number.isFinite(u.qualityScore)) {
@@ -1610,8 +1670,9 @@ export class HostService {
         withMeasuredCost,
         withEstimatedCost,
         withQuality,
-        inputTokens: withTokens > 0 ? inputSum : null,
-        outputTokens: withTokens > 0 ? outputSum : null,
+        normalizedTotalInputTokens, uncachedInputTokens,
+        inputTokens: items.some(r => r.usage?.inputTokens != null) ? inputSum : null,
+        outputTokens: items.some(r => r.usage?.outputTokens != null) ? outputSum : null,
         cacheReadTokens: hasCacheRead ? cacheReadSum : null,
         cacheCreationTokens: hasCacheCreate ? cacheCreateSum : null,
         reasoningTokens: hasReasoning ? reasoningSum : null,
@@ -1856,11 +1917,28 @@ export class HostService {
     return approval;
   }
 
+  private assertWorkspaceAvailable(mode: ExecutionMode, workspace: string): void {
+    if (mode !== "workspace-write") return;
+    const conflict = this.db.listActiveWorkspaceWrites().find((active) =>
+      this.workspaceGuard.overlaps(active.workspace, workspace),
+    );
+    if (conflict) {
+      const { taskId, dispatchId, worker, workspace: locked } = conflict;
+      throw new ZimoRpcError(
+        "WORKSPACE_WRITE_CONFLICT",
+        `Active workspace-write taskId=${taskId} dispatchId=${dispatchId} worker=${worker} workspace=${locked}. Wait, use /cancel ${taskId}, or switch to read-only.`,
+        conflict,
+      );
+    }
+  }
+
   private async launchExecution(input: {
     task: TaskRecord;
     adapter: WorkerAdapter;
     sessionId: string;
     createSession: boolean;
+    sessionReuseReason?: string;
+    fallback?: () => string;
     nativeSessionId?: string;
     role: WorkerRole;
     mode: ExecutionMode;
@@ -1871,6 +1949,9 @@ export class HostService {
     approvalId: string | null;
     timeoutMs: number;
   }): Promise<{
+    sessionId: string;
+    sessionReused: boolean;
+    sessionReuseReason: string;
     dispatchId: string;
     attempt: number;
     status: "STARTING" | "RUNNING";
@@ -1890,21 +1971,23 @@ export class HostService {
     );
     fs.mkdirSync(artifactDir, { recursive: true });
 
+    let reason = input.sessionReuseReason ?? "explicit_message";
+    const insertSession = () => this.db.insertSession({
+      sessionId: input.sessionId, taskId: input.task.taskId, worker: input.adapter.name,
+      nativeSessionId: null, status: "ACTIVE", createdAt: startedAt, updatedAt: startedAt,
+      role: input.role, mode: input.mode, workspace: input.workspace,
+      transport: input.adapter.transport, model: input.adapter.defaultModel ?? null, lastUsedAt: startedAt,
+    });
+    const link = () => this.db.linkSession(dispatchId, input.sessionId, !input.createSession, reason);
     this.db.transaction(() => {
-      if (input.createSession) {
-        this.db.insertSession({
-          sessionId: input.sessionId,
-          taskId: input.task.taskId,
-          worker: input.adapter.name,
-          nativeSessionId: input.nativeSessionId ?? null,
-          status: "ACTIVE",
-          createdAt: startedAt,
-          updatedAt: startedAt,
-        });
-      }
+      if (this.db.getActiveExecutionByTask(input.task.taskId))
+        throw new ZimoRpcError("TASK_ALREADY_RUNNING", "Task already running");
+      this.assertWorkspaceAvailable(input.mode, input.workspace);
+      if (input.createSession) insertSession();
 
       this.db.insertExecution({
         dispatchId,
+        workspace: input.workspace,
         taskId: input.task.taskId,
         sessionId: input.sessionId,
         attempt,
@@ -1927,6 +2010,7 @@ export class HostService {
         endedAt: null,
       });
 
+      link();
       if (input.approvalId) {
         this.db.updateApprovalStatus(input.approvalId, "CONSUMED");
       }
@@ -1947,12 +2031,48 @@ export class HostService {
       title: `${input.adapter.name} ${kind}`, content: input.prompt, createdAt: startedAt,
     });
     let context = "";
+    let watermark: string | undefined;
     try {
-      context = this.memoryStore.promptContext(input.task.workspace);
+      context = this.memoryStore.promptContext(input.workspace);
+      watermark = crypto.createHash("sha256").update(context).digest("hex");
     } catch {
       // Optional memory must never prevent dispatch.
     }
 
+    const prior = this.db.getSession(input.sessionId)!;
+    let sideEffects = false;
+    const fallback = input.fallback ? () => {
+      const running = this.activeExecutions.get(dispatchId);
+      if (sideEffects || input.createSession || this.closing || this.closed ||
+          running?.cancelRequested || running?.settled || running?.timedOutByHost)
+        throw new Error("Unsafe session fallback");
+      const prompt = input.fallback!();
+      this.db.transaction(() => {
+        if (this.db.getExecution(dispatchId)?.status !== "RUNNING" &&
+            this.db.getExecution(dispatchId)?.status !== "STARTING") throw new Error("Inactive dispatch");
+        this.db.updateSession(input.sessionId, { status: "CLOSED" }, startedAt);
+        input.sessionId = generateId("sess");
+        input.createSession = true;
+        input.nativeSessionId = undefined;
+        reason = "resume_failed_fallback";
+        insertSession();
+        link();
+      });
+      this.db.updateSession(input.sessionId, { memoryWatermark: watermark }, startedAt);
+      if (running) running.sessionId = input.sessionId;
+      this.recordMemoryEntrySafe({
+        kind: "dispatch.prompt", idempotencyKey: `l2:fallback:${dispatchId}`, sourceRef: dispatchId,
+        runId: input.task.runId, taskId: input.task.taskId, workspace: input.workspace,
+        dispatchId, sessionId: input.sessionId, worker: input.adapter.name, role: input.role,
+        title: "Session fallback", content: prompt, createdAt: startedAt,
+      });
+      this.traceWriter.emit({
+        runId: input.task.runId, taskId: input.task.taskId, dispatchId, sessionId: input.sessionId,
+        eventType: "worker.progress", source: "host", status: "RUNNING",
+        payload: { sessionReused: false, sessionReuseReason: reason },
+      });
+      return context + prompt;
+    } : undefined;
     let startedEmitted = false;
     let currentStatus: "STARTING" | "RUNNING" = "STARTING";
     let progressBuffer = "";
@@ -1987,7 +2107,9 @@ export class HostService {
     };
 
     const hooks: import("@zimo/protocol").WorkerHooks = {
+      onResumeFailed: fallback,
       onPermissionDecision: (event) => {
+        if (event.allowed && event.sourceChannel !== "fs_read") sideEffects = true;
         if (this.closed) return;
         flushProgress();
         this.traceWriter.emit({
@@ -2015,6 +2137,7 @@ export class HostService {
         });
       },
       onActivity: (event) => {
+        if (event.kind !== "thought") sideEffects = true;
         if (this.closed || this.closing) return;
         flushProgress();
         this.traceWriter.emit({
@@ -2059,11 +2182,13 @@ export class HostService {
               pid,
               attempt,
               resumed: input.nativeSessionId !== undefined,
+              sessionReuseReason: reason, sessionReused: !input.createSession,
             },
           });
         }
       },
       onProgress: (chunk: string): void => {
+        if (chunk.length) sideEffects = true;
         if (this.closed || this.closing || chunk.length === 0) {
           return;
         }
@@ -2086,9 +2211,9 @@ export class HostService {
       role: input.role,
       mode: input.mode,
       workspace: input.workspace,
-      prompt: context + input.prompt,
+      prompt: (!input.createSession && prior.memoryWatermark === watermark ? "" : context) + input.prompt,
       ...(input.nativeSessionId !== undefined
-        ? { nativeSessionId: input.nativeSessionId }
+        ? { nativeSessionId: input.nativeSessionId, expectedSessionModel: prior.model ?? undefined }
         : {}),
       timeoutMs: input.timeoutMs,
       artifactDir,
@@ -2097,10 +2222,16 @@ export class HostService {
     let handle: WorkerRunHandle;
     try {
       if (input.nativeSessionId !== undefined && input.adapter.resume) {
-        handle = await input.adapter.resume(
-          { ...dispatchReq, nativeSessionId: input.nativeSessionId },
-          hooks,
-        );
+        try {
+          handle = await input.adapter.resume(
+            { ...dispatchReq, nativeSessionId: input.nativeSessionId }, hooks);
+        } catch (error) {
+          if (!fallback || startedEmitted || sideEffects) throw error;
+          const prompt = fallback();
+          delete dispatchReq.nativeSessionId;
+          delete dispatchReq.expectedSessionModel;
+          handle = await input.adapter.dispatch({ ...dispatchReq, prompt }, hooks);
+        }
       } else {
         handle = await input.adapter.dispatch(dispatchReq, hooks);
       }
@@ -2108,6 +2239,7 @@ export class HostService {
       const msg = err instanceof Error ? err.message : String(err);
       const endedAt = new Date().toISOString();
       this.db.transaction(() => {
+        this.db.updateSession(input.sessionId, { status: "FAILED" }, endedAt);
         this.db.updateExecutionFinished(dispatchId, {
           status: "FAILED",
           exitCode: null,
@@ -2171,6 +2303,7 @@ export class HostService {
       resolveFinalize,
     };
 
+    this.db.updateSession(input.sessionId, { memoryWatermark: watermark }, startedAt);
     this.activeExecutions.set(dispatchId, active);
 
     // Host-side timeout safety net in case an adapter does not enforce timeoutMs itself.
@@ -2250,7 +2383,7 @@ export class HostService {
       });
 
     return {
-      dispatchId,
+      dispatchId, sessionId: input.sessionId, sessionReused: !input.createSession, sessionReuseReason: reason,
       attempt,
       status: currentStatus,
       startedAt,
@@ -2313,7 +2446,8 @@ export class HostService {
         dispatchId: active.dispatchId,
         worker: active.worker,
         nativeSessionId: result.nativeSessionId,
-        baseUsage: result.usage,
+        // Preserve raw cumulative counters until after differencing.
+        baseUsage: null,
         model: effectiveModel,
         timeoutMs: 4_000,
       });
@@ -2427,16 +2561,35 @@ export class HostService {
         this.db.insertArtifact(art);
       }
 
+      const session = this.db.getSession(active.sessionId)!;
+      const reused = this.db.getExecution(active.dispatchId)?.sessionReused === true;
+      let snapshot: string | null = null;
+      if (effectiveUsage.enrichedBy === "token_optimizer" && result.nativeSessionId) {
+        const same = result.nativeSessionId === session.nativeSessionId;
+        let previous: Usage | null = null;
+        if (same && session.lastUsageSnapshotJson) {
+          try {
+            previous = UsageSchema.parse(JSON.parse(session.lastUsageSnapshotJson));
+          } catch {
+            // A corrupt baseline cannot safely be subtracted.
+          }
+        }
+        snapshot = JSON.stringify({ ...effectiveUsage, usageScope: "session_cumulative" });
+        effectiveUsage = executionDelta(effectiveUsage, previous, result.usage, reused && same);
+      }
+      effectiveUsage = workerUsage(active.worker, effectiveUsage);
       this.db.updateSession(
         active.sessionId,
         {
+          lastUsageSnapshotJson: snapshot, model: effectiveModel, transport: effectiveTransport,
+          lastUsedAt: endedAt, reuseCount: session.reuseCount + Number(reused),
           ...(result.nativeSessionId !== null
             ? { nativeSessionId: result.nativeSessionId }
             : {}),
           status:
             finalStatus === "FAILED"
               ? "FAILED"
-              : result.nativeSessionId
+              : finalStatus === "SUCCEEDED" && result.nativeSessionId
                 ? "ACTIVE"
                 : "CLOSED",
         },
@@ -2592,6 +2745,8 @@ export class HostService {
         timedOut,
         cancelled,
         taskStatus: nextTaskStatus,
+        sessionReused: this.db.getExecution(active.dispatchId)?.sessionReused,
+        sessionReuseReason: this.db.getExecution(active.dispatchId)?.sessionReuseReason,
         nativeSessionId: result.nativeSessionId,
         errorMessage: finalErrorMessage,
         verification,

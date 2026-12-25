@@ -66,6 +66,10 @@ export class WorkspaceGuard {
     this.canonicalRoots = roots;
   }
 
+  overlaps(a: string, b: string): boolean {
+    return isPathWithinRoot(a, b, this.platform) || isPathWithinRoot(b, a, this.platform);
+  }
+
   getAllowedWorkspaces(): string[] {
     return [...this.canonicalRoots];
   }

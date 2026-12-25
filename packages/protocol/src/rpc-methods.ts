@@ -10,7 +10,7 @@ import {
   ArtifactKindSchema,
   ExecutionModeSchema,
   ExecutionStatusSchema,
-  HostImplSchema,
+  HostImplSchema, SessionStatusSchema,
   TaskStatusSchema,
   WorkerNameSchema,
   WorkerRoleSchema,
@@ -49,6 +49,8 @@ export const ApprovalRecordSchema = z.object({
 export type ApprovalRecord = z.infer<typeof ApprovalRecordSchema>;
 
 export const ExecutionSummarySchema = z.object({
+  sessionReused: z.boolean().optional(),
+  sessionReuseReason: z.string().optional(),
   dispatchId: z.string().min(1),
   taskId: z.string().min(1),
   sessionId: z.string().min(1).nullable(),
@@ -208,6 +210,9 @@ export const DispatchTaskParamsSchema = z
     workspace: z.string().min(1),
     prompt: z.string().min(1).optional(),
     handoff: HandoffSchema.optional(),
+    sessionPolicy: z.enum(["auto", "force_new", "require_resume"]).default("auto").optional(),
+    preferredSessionId: z.string().min(1).optional(),
+    deltaPrompt: z.string().min(1).optional(),
     mode: ExecutionModeSchema,
     approvalId: z.string().min(1).optional(),
     planVersion: z.number().int().positive().optional(),
@@ -215,15 +220,17 @@ export const DispatchTaskParamsSchema = z
     timeoutMs: z.number().int().positive().default(DEFAULT_DISPATCH_TIMEOUT_MS),
   })
   .refine(
-    (value) => value.prompt !== undefined || value.handoff !== undefined,
+    (value) => value.prompt !== undefined || value.handoff !== undefined || value.deltaPrompt !== undefined,
     {
-      message: "Either prompt or handoff must be provided",
+      message: "Provide prompt, handoff or deltaPrompt",
       path: ["prompt"],
     },
   );
 export type DispatchTaskParams = z.infer<typeof DispatchTaskParamsSchema>;
 
 export const DispatchTaskResultSchema = z.object({
+  sessionReused: z.boolean().optional(),
+  sessionReuseReason: z.string().optional(),
   dispatchId: z.string().min(1),
   taskId: z.string().min(1),
   sessionId: z.string().min(1),
@@ -244,7 +251,15 @@ export const QueryTaskParamsSchema = z.object({
 });
 export type QueryTaskParams = z.infer<typeof QueryTaskParamsSchema>;
 
+export const SessionSummarySchema = z.object({
+  sessionId: z.string(), worker: WorkerNameSchema, role: WorkerRoleSchema.nullable(),
+  mode: ExecutionModeSchema.nullable(), model: z.string().nullable(), status: SessionStatusSchema,
+  resumable: z.boolean(), reuseCount: z.number().int().nonnegative(), lastUsedAt: z.string().nullable(),
+});
+export type SessionSummary = z.infer<typeof SessionSummarySchema>;
+
 export const QueryTaskResultSchema = z.object({
+  sessions: z.array(SessionSummarySchema).optional(),
   task: TaskRecordSchema.nullable(),
   tasks: z.array(TaskRecordSchema).optional(),
   executions: z.array(ExecutionSummarySchema),
@@ -381,6 +396,8 @@ export const UsageAggregateMetricsSchema = z.object({
   cacheReadTokens: z.number().int().nonnegative().nullable(),
   cacheCreationTokens: z.number().int().nonnegative().nullable(),
   reasoningTokens: z.number().int().nonnegative().nullable(),
+  normalizedTotalInputTokens: z.number().nullable().optional(),
+  uncachedInputTokens: z.number().nullable().optional(),
   cacheHitRate: z.number().min(0).max(1).nullable(),
   costUsd: z.number().nonnegative().nullable(),
   measuredCostUsd: z.number().nonnegative().nullable(),

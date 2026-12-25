@@ -173,6 +173,7 @@ export const MemoryReadResultSchema = z.object({
 export type MemoryReadResult = z.infer<typeof MemoryReadResultSchema>;
 
 export const MemoryGetBriefParamsSchema = z.object({
+  includeRecentEntries: z.boolean().default(true).optional(),
   ...base,
   scopeType: MemoryScopeTypeSchema.default("global"),
   scopeId: z.string().optional(),

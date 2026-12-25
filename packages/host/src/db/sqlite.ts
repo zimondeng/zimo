@@ -33,6 +33,15 @@ export interface RunRecord {
 }
 
 export interface SessionRecord {
+  workspace: string | null;
+  role: WorkerRole | null;
+  mode: ExecutionMode | null;
+  model: string | null;
+  transport: WorkerTransport | null;
+  memoryWatermark: string | null;
+  lastUsedAt: string | null;
+  reuseCount: number;
+  lastUsageSnapshotJson: string | null;
   sessionId: string;
   taskId: string;
   worker: WorkerName;
@@ -122,6 +131,13 @@ export interface InsertEventInput {
   payloadJson: string;
   createdAt: string;
 }
+
+type ActiveWorkspaceWrite = {
+  taskId: string;
+  dispatchId: string;
+  worker: string;
+  workspace: string;
+};
 
 type RawRow = Record<string, unknown>;
 
@@ -217,6 +233,15 @@ function mapSessionRow(row: RawRow): SessionRecord {
     taskId: asString(row.task_id, "task_id"),
     worker: asString(row.worker, "worker") as WorkerName,
     nativeSessionId: asNullableString(row.native_session_id),
+    workspace: asNullableString(row.workspace),
+    role: asNullableString(row.role) as WorkerRole | null,
+    mode: asNullableString(row.mode) as ExecutionMode | null,
+    model: asNullableString(row.model),
+    transport: asNullableString(row.transport) as WorkerTransport | null,
+    memoryWatermark: asNullableString(row.memory_watermark),
+    lastUsedAt: asNullableString(row.last_used_at),
+    reuseCount: Number(row.reuse_count),
+    lastUsageSnapshotJson: asNullableString(row.last_usage_snapshot_json),
     status: asString(row.status, "status") as SessionStatus,
     createdAt: asString(row.created_at, "created_at"),
     updatedAt: asString(row.updated_at, "updated_at"),
@@ -259,6 +284,8 @@ function mapExecutionRow(row: RawRow): ExecutionRecord {
     dispatchId: asString(row.dispatch_id, "dispatch_id"),
     taskId: asString(row.task_id, "task_id"),
     sessionId: asNullableString(row.session_id),
+    sessionReused: row.session_reused == null ? undefined : Boolean(row.session_reused),
+    sessionReuseReason: asNullableString(row.session_reuse_reason) ?? undefined,
     attempt: asNumber(row.attempt, "attempt"),
     worker: asString(row.worker, "worker") as WorkerName,
     transport: asString(row.transport, "transport") as WorkerTransport,
@@ -302,6 +329,8 @@ export function toExecutionSummary(record: ExecutionRecord): ExecutionSummary {
     dispatchId: record.dispatchId,
     taskId: record.taskId,
     sessionId: record.sessionId,
+    sessionReused: record.sessionReused,
+    sessionReuseReason: record.sessionReuseReason,
     attempt: record.attempt,
     worker: record.worker,
     role: record.role,
@@ -555,12 +584,13 @@ export class HostDatabase {
 
   // ---- Sessions ----
 
-  insertSession(session: SessionRecord): void {
+  insertSession(session: Partial<SessionRecord> & Pick<SessionRecord, "sessionId" | "taskId" | "worker" | "nativeSessionId" | "status" | "createdAt" | "updatedAt">): void {
     this.db
       .prepare(
         `INSERT INTO sessions (
-           session_id, task_id, worker, native_session_id, status, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+           session_id, task_id, worker, native_session_id, status, created_at, updated_at,
+           workspace, role, mode, model, transport, memory_watermark, last_used_at, reuse_count, last_usage_snapshot_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         session.sessionId,
@@ -570,7 +600,20 @@ export class HostDatabase {
         session.status,
         session.createdAt,
         session.updatedAt,
+        session.workspace ?? null, session.role ?? null, session.mode ?? null,
+        session.model ?? null, session.transport ?? null, session.memoryWatermark ?? null,
+        session.lastUsedAt ?? null, session.reuseCount ?? 0, session.lastUsageSnapshotJson ?? null,
       );
+  }
+
+  listSessionsByTask(taskId: string): SessionRecord[] {
+    return this.db.prepare("SELECT * FROM sessions WHERE task_id=? ORDER BY last_used_at DESC, rowid DESC")
+      .all(taskId).map(mapSessionRow);
+  }
+
+  linkSession(dispatchId: string, sessionId: string, reused: boolean, reason: string) {
+    this.db.prepare("UPDATE executions SET session_id=?, session_reused=?, session_reuse_reason=? WHERE dispatch_id=?")
+      .run(sessionId, Number(reused), reason, dispatchId);
   }
 
   getSession(sessionId: string): SessionRecord | null {
@@ -582,7 +625,7 @@ export class HostDatabase {
 
   updateSession(
     sessionId: string,
-    updates: { nativeSessionId?: string | null; status?: SessionStatus },
+    updates: Partial<Pick<SessionRecord, "nativeSessionId" | "status" | "model" | "transport" | "memoryWatermark" | "lastUsedAt" | "reuseCount" | "lastUsageSnapshotJson">>,
     updatedAt: string,
   ): void {
     const existing = this.getSession(sessionId);
@@ -597,10 +640,15 @@ export class HostDatabase {
     this.db
       .prepare(
         `UPDATE sessions
-         SET native_session_id = ?, status = ?, updated_at = ?
+         SET native_session_id = ?, status = ?, updated_at = ?, model=?, transport=?,
+             memory_watermark=?, last_used_at=?, reuse_count=?, last_usage_snapshot_json=?
          WHERE session_id = ?`,
       )
-      .run(nativeSessionId, status, updatedAt, sessionId);
+      .run(nativeSessionId, status, updatedAt, updates.model ?? existing.model,
+        updates.transport ?? existing.transport, updates.memoryWatermark ?? existing.memoryWatermark,
+        updates.lastUsedAt ?? existing.lastUsedAt, updates.reuseCount ?? existing.reuseCount,
+        updates.lastUsageSnapshotJson === undefined ? existing.lastUsageSnapshotJson : updates.lastUsageSnapshotJson,
+        sessionId);
   }
 
   // ---- Artifacts ----
@@ -729,14 +777,14 @@ export class HostDatabase {
 
   // ---- Executions ----
 
-  insertExecution(execution: ExecutionRecord): void {
+  insertExecution(execution: ExecutionRecord & { workspace?: string }): void {
     this.db
       .prepare(
         `INSERT INTO executions (
            dispatch_id, task_id, session_id, attempt, worker, transport, role, mode,
            plan_version, approval_id, idempotency_key, pid, host_pid, status, exit_code, outcome,
-           output_artifact_id, usage_json, error_message, started_at, ended_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           output_artifact_id, usage_json, error_message, started_at, ended_at, workspace
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         execution.dispatchId,
@@ -760,6 +808,7 @@ export class HostDatabase {
         execution.errorMessage,
         execution.startedAt,
         execution.endedAt,
+        execution.workspace ?? null,
       );
   }
 
@@ -804,6 +853,15 @@ export class HostDatabase {
       )
       .get(taskId) as RawRow | undefined;
     return row ? mapExecutionRow(row) : null;
+  }
+
+  listActiveWorkspaceWrites(): ActiveWorkspaceWrite[] {
+    return this.db.prepare(
+      `SELECT e.task_id AS taskId, e.dispatch_id AS dispatchId, e.worker,
+              COALESCE(e.workspace, t.workspace) AS workspace
+         FROM executions e JOIN tasks t ON t.task_id = e.task_id
+        WHERE e.mode = 'workspace-write' AND e.status IN ('STARTING', 'RUNNING')`,
+    ).all() as ActiveWorkspaceWrite[];
   }
 
   listInFlightExecutions(): ExecutionRecord[] {

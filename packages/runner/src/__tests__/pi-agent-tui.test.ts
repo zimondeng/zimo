@@ -261,7 +261,7 @@ describe("Pi-like Agent core: fork, model switch, skills, extensions", () => {
     expect(latestFork.parentConversationId).toBe(conv.conversationId);
     expect(latestFork.modelProvider).toBe("pi-main");
     expect(latestFork.summaryCheckpoint).not.toBeNull();
-    expect(store.getActiveTurns(latestFork.conversationId)).toHaveLength(4);
+    expect(store.getActiveTurns(latestFork.conversationId)).toHaveLength(2);
     expect(store.getAllTurns(latestFork.conversationId)).toHaveLength(8);
 
     // Fork from earlier turn (before checkpoint) -> clears checkpoint and keeps only turns <= target.
@@ -609,6 +609,379 @@ function visibleFrame(app: ZimoTuiApp): string[] {
   expect(lines.at(-1)?.trim()).toBe(stripVTControlCharacters(footer).trim());
   return lines;
 }
+
+describe("v4 native transcript", () => {
+  async function fixture() {
+    const dir = makeTempDir("zimo-v4-");
+    const term = createMemoryTerminal();
+    term.resize(60, 16);
+    const app = new ZimoTuiApp({
+      hostClient: createMockHost(),
+      makePrivilegedClient: () => createMockHost({ privileged: true }),
+      loadedConfig: loadZimoConfig({ zimoHome: dir, env: {} }),
+      workspace: dir, terminal: term,
+      runnerOverrides: { streamFn: createScriptedRunnerStreamFn([]) },
+    });
+    await app.start();
+    const events = app.superagent["options"];
+    const history = () => app["appendSystemNotice"](
+      Array.from({ length: 25 }, (_, i) => `history ${i}`).join("\n"),
+    );
+    const transcript = () => app["transcript"].render(term.columns)
+      .map(line => stripVTControlCharacters(line).trim()).filter(Boolean);
+    return { app, term, events, history, transcript };
+  }
+
+  it.each([false, true])("queues independent FIFO prompts, abort=%s", async abort => {
+    const { app, term } = await fixture();
+    try {
+      const send = vi.spyOn(app.superagent, "sendMessage");
+      const first = app.handleSubmit("one");
+      await app.handleSubmit("two");
+      await app.handleSubmit("three");
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(app["footerText"]).toContain("queued:2");
+      if (abort) term.sendInput("\x1b");
+      await first;
+      expect(send.mock.calls.map(([input]) => input)).toEqual(abort ? ["one"] : ["one", "two", "three"]);
+      expect(app["footerText"]).not.toContain("queued:");
+    } finally {
+      await app.stop();
+    }
+  });
+
+  it("distinguishes two active workers of the same type by short task ID", async () => {
+    const { app } = await fixture();
+    try {
+      const workers = ["12345678", "87654321"].map(id => ({
+        dispatchId: id, taskId: `task_${id}abcdef`, worker: "codex", role: null, mode: null,
+        startedAt: "", lastActivityAt: "", status: "running", progressBytes: 0, progressChunks: 0,
+      }));
+      app["workerPanel"].setState(workers, []);
+      const panel = app["workerPanel"].render(60).join("\n");
+      expect(panel).toContain("task_12345678");
+      expect(panel).toContain("task_87654321");
+    } finally {
+      await app.stop();
+    }
+  });
+
+  it.each([true, false])("restores history across repeated controls, workers first %s", async workersFirst => {
+    const { app, term, history } = await fixture();
+    try {
+      history();
+      const workers = Array.from({ length: 4 }, (_, i) => ({
+        dispatchId: String(i), taskId: null, worker: "worker" + i, role: null, mode: null,
+        startedAt: "", lastActivityAt: "", status: "running", progressBytes: 0, progressChunks: 0,
+      }));
+      const panel = (open: boolean) => app["workerPanel"].setState(open ? workers : [], []);
+      const menu = async (open: boolean) => {
+        app["editor"].setText("");
+        if (open) {
+          term.sendInput("/");
+          await vi.waitFor(() => expect(app["editor"].isShowingAutocomplete()).toBe(true));
+        } else {
+          term.sendInput("\x1b");
+          app["editor"].setText("");
+        }
+      };
+      const first = workersFirst ? panel : menu;
+      const second = workersFirst ? menu : panel;
+      let latest = "history 24";
+      const check = () => {
+        const lines = visibleFrame(app);
+        const state = app.tui.captureRenderState();
+        expect(lines.join("\n")).toContain(latest);
+        expect(state.hardwareCursorRow - state.previousViewportTop).toBe(
+          app["editor"].isShowingAutocomplete() ? lines.findIndex(l => l.trim() === "/") : term.rows - 3,
+        );
+        const length = app["headerBox"].render(term.columns).length +
+          app["transcript"].render(term.columns).length;
+        expect(state.previousViewportTop).toBe(Math.max(0, length + 4 - term.rows));
+        return lines;
+      };
+      for (let i = 0; i < 3; i++) {
+        const idle = check();
+        await first(true);
+        check();
+        await second(true);
+        expect(check().join("\n")).toMatch(/worker0|Active ACP Workers/);
+        expect(check().join("\n")).toContain("Show commands");
+        if (i === 1) {
+          latest = "new message";
+          app["appendSystemNotice"](latest);
+          check();
+          term.resize(90, 24);
+          check();
+          term.resize(60, 16);
+          check();
+        }
+        await second(false);
+        check();
+        await first(false);
+        const restored = check();
+        if (i !== 1) expect(restored).toEqual(idle);
+        const historyLines = app.tui.captureRenderState().previousLines
+          .filter(l => l.includes("history ")).map(l => stripVTControlCharacters(l).trim());
+        expect(historyLines).toEqual(Array.from({ length: 25 }, (_, n) => `history ${n}`));
+      }
+    } finally {
+      await app.stop();
+    }
+  });
+
+  it.each([true, false])("appends a scrolled completion once, error %s", async failed => {
+    const { app, term, events, history, transcript } = await fixture();
+    try {
+      events.onToolStart!("read", {}, "old");
+      visibleFrame(app);
+      history();
+      events.onToolStart!("read", {}, "new");
+      events.onTextDelta!("AAA");
+      expect(visibleFrame(app).join("\n")).toContain("▸ read");
+      const offset = term.output.length;
+      events.onToolEnd!("read", !failed, 1000, "new");
+      visibleFrame(app);
+      events.onToolEnd!("read", failed, 2000, "old");
+      visibleFrame(app);
+      events.onToolEnd!("read", failed, 2000, "old");
+      events.onTextDelta!("BBB");
+      events.onAssistantEnd!("AAABBBCCC");
+      visibleFrame(app);
+      expect(term.output.slice(offset)).not.toContain("\x1b[3J");
+      expect(transcript().filter(l => l.includes("read"))).toEqual([
+        "▸ read …", `${failed ? "✔" : "✖"} read (1.0s)`, `${failed ? "✖" : "✔"} read (2.0s)`,
+      ]);
+      expect(transcript().slice(-3)).toEqual(["AAA", expect.stringContaining("2.0s"), "BBBCCC"]);
+    } finally {
+      await app.stop();
+    }
+  });
+
+  it.each(["end", "fallback", "missing", "multiple", "trimmed"])("splits L2 during streaming with %s", async mode => {
+    const { app, events, transcript } = await fixture();
+    try {
+      const card = (id: number) => events.onL2Event!({
+        id, conversationId: "test", level: "L2", kind: "test", taskId: null, dispatchId: null,
+        summary: "card" + id, payloadJson: null, delivered: true, createdAt: "",
+      });
+      vi.spyOn(app.superagent, "sendMessage").mockImplementationOnce(async () => {
+        events.onTextDelta!(mode === "trimmed" ? "\nAAA" : "AAA");
+        card(1);
+        if (mode !== "missing") events.onTextDelta!("BBB");
+        if (mode === "multiple") card(2);
+        const finalText = mode === "end" ? "AAABBB" : "AAABBBCCC";
+        if (mode !== "fallback" && mode !== "trimmed") events.onAssistantEnd!(finalText);
+        return { finalText } as Awaited<ReturnType<typeof app.superagent.sendMessage>>;
+      });
+      await app.sendUserPrompt("prompt");
+      const lines = transcript();
+      expect(lines.slice(lines.indexOf("prompt") + 1)).toEqual(["AAA", "[L2]", "card1",
+        ...(mode === "multiple" ? ["BBB", "[L2]", "card2", "CCC"] : [mode === "end" ? "BBB" : "BBBCCC"]),
+      ]);
+    } finally {
+      await app.stop();
+    }
+  });
+});
+
+describe("v5 resize redraw scheduling", () => {
+  async function setup(columns = 100, rows = 28) {
+    const dir = makeTempDir("zimo-v5-");
+    const term = createMemoryTerminal();
+    term.resize(columns, rows);
+    const app = new ZimoTuiApp({
+      hostClient: createMockHost(),
+      makePrivilegedClient: () => createMockHost({ privileged: true }),
+      loadedConfig: loadZimoConfig({ zimoHome: dir, env: {} }),
+      workspace: dir,
+      terminal: term,
+      runnerOverrides: { streamFn: createScriptedRunnerStreamFn([]) },
+    });
+    await app.start();
+    app["appendSystemNotice"](
+      Array.from({ length: 25 }, (_, i) => `history ${i}`).join("\n"),
+    );
+    app.tui.renderNow();
+    return { app, term, events: app.superagent["options"] };
+  }
+
+  function renderedViewport(app: ZimoTuiApp): string[] {
+    const { previousLines, previousViewportTop, previousHeight } = app.tui.captureRenderState();
+    return Array.from({ length: previousHeight }, (_, row) =>
+      stripVTControlCharacters(previousLines[previousViewportTop + row] ?? ""),
+    );
+  }
+
+  function assertSettledChrome(app: ZimoTuiApp, rows: number, draft: string) {
+    const lines = renderedViewport(app);
+    expect(lines).toHaveLength(rows);
+    const borderRows = lines
+      .map((line, index) => (/─{10,}/.test(line) ? index : -1))
+      .filter((index) => index >= 0);
+    expect(borderRows).toEqual([rows - 4, rows - 2]);
+    expect(lines[rows - 3]?.trim()).toBe(draft);
+    const expectedFooter = stripVTControlCharacters(
+      truncateToWidth(` ${app["footerText"]}`, app.terminal.columns),
+    ).trim();
+    expect(lines.at(-1)?.trim()).toBe(expectedFooter);
+    const state = app.tui.captureRenderState();
+    expect(state.hardwareCursorRow - state.previousViewportTop).toBe(rows - 3);
+    const historyLines = state.previousLines
+      .filter((line) => line.includes("history "))
+      .map((line) => stripVTControlCharacters(line).trim());
+    expect(historyLines).toEqual(Array.from({ length: 25 }, (_, n) => `history ${n}`));
+  }
+
+  it("coalesces consecutive resizes into one settled redraw without intermediate frames", async () => {
+    vi.useFakeTimers();
+    const { app, term } = await setup(100, 28);
+    try {
+      app["editor"].setText("draft-consecutive");
+      app.tui.renderNow();
+      assertSettledChrome(app, 28, "draft-consecutive");
+
+      const redrawsBefore = app.tui.fullRedraws;
+      const offset = term.output.length;
+
+      term.resize(140, 36);
+      await vi.advanceTimersByTimeAsync(30);
+      term.resize(209, 56);
+      await vi.advanceTimersByTimeAsync(30);
+      term.resize(80, 24);
+      await vi.advanceTimersByTimeAsync(30);
+
+      expect(app.tui.fullRedraws).toBe(redrawsBefore);
+      expect(term.output.slice(offset)).toBe("");
+
+      await vi.advanceTimersByTimeAsync(80);
+
+      expect(app.tui.fullRedraws).toBe(redrawsBefore + 1);
+      const state = app.tui.captureRenderState();
+      expect(state.previousWidth).toBe(80);
+      expect(state.previousHeight).toBe(24);
+      assertSettledChrome(app, 24, "draft-consecutive");
+    } finally {
+      await app.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("repaints once after a same-size round-trip while skipping clears on no-op resize", async () => {
+    vi.useFakeTimers();
+    const { app, term } = await setup(100, 28);
+    try {
+      app["editor"].setText("roundtrip-draft");
+      app.tui.renderNow();
+      assertSettledChrome(app, 28, "roundtrip-draft");
+
+      // Spurious resize with no actual dimension change must not add a history-clearing redraw.
+      const noopRedraws = app.tui.fullRedraws;
+      const noopOffset = term.output.length;
+      term.resize(100, 28);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(app.tui.fullRedraws).toBe(noopRedraws);
+      expect(term.output.slice(noopOffset)).not.toContain("\x1b[3J");
+
+      // Fast same-size round-trip (100x28 -> 209x56 -> 100x28) must coalesce and repaint once.
+      const rtRedraws = app.tui.fullRedraws;
+      const rtOffset = term.output.length;
+      term.resize(209, 56);
+      await vi.advanceTimersByTimeAsync(30);
+      term.resize(100, 28);
+      await vi.advanceTimersByTimeAsync(30);
+
+      expect(app.tui.fullRedraws).toBe(rtRedraws);
+      expect(term.output.slice(rtOffset)).toBe("");
+
+      await vi.advanceTimersByTimeAsync(80);
+
+      expect(app.tui.fullRedraws).toBe(rtRedraws + 1);
+      const state = app.tui.captureRenderState();
+      expect(state.previousWidth).toBe(100);
+      expect(state.previousHeight).toBe(28);
+      assertSettledChrome(app, 28, "roundtrip-draft");
+    } finally {
+      await app.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("defers output renders during resize settle and resumes differential output without clearing history", async () => {
+    vi.useFakeTimers();
+    const { app, term, events } = await setup(100, 28);
+    try {
+      app["editor"].setText("stream-draft");
+      app.tui.renderNow();
+      assertSettledChrome(app, 28, "stream-draft");
+
+      // Queue an output render just before resize starts to verify pre-scheduled render timers are held too.
+      events.onTextDelta!("chunk-1 ");
+      const redrawsBefore = app.tui.fullRedraws;
+      const offset = term.output.length;
+
+      term.resize(209, 56);
+      await vi.advanceTimersByTimeAsync(25);
+      events.onTextDelta!("chunk-2 ");
+      events.onToolStart!("read", {}, "tool-1");
+      app["startLoader"]("Working...");
+      await vi.advanceTimersByTimeAsync(25);
+      term.resize(100, 28);
+      events.onToolEnd!("read", false, 500, "tool-1");
+      events.onTextDelta!("chunk-3");
+      await vi.advanceTimersByTimeAsync(40);
+
+      expect(app.tui.fullRedraws).toBe(redrawsBefore);
+      expect(term.output.slice(offset)).toBe("");
+
+      await vi.advanceTimersByTimeAsync(60);
+
+      expect(app.tui.fullRedraws).toBe(redrawsBefore + 1);
+      const settledText = renderedViewport(app).join("\n");
+      expect(settledText).toContain("chunk-1 chunk-2");
+      expect(settledText).toContain("read (0.5s)");
+      expect(settledText).toContain("chunk-3");
+      app["stopLoader"]();
+      app.tui.renderNow();
+      assertSettledChrome(app, 28, "stream-draft");
+
+      // Subsequent streaming output must stay differential (no \x1b[3J history clear).
+      const postRedraws = app.tui.fullRedraws;
+      const postOffset = term.output.length;
+      events.onTextDelta!(" post-settle");
+      await vi.advanceTimersByTimeAsync(150);
+      expect(app.tui.fullRedraws).toBe(postRedraws);
+      expect(term.output.slice(postOffset)).not.toContain("\x1b[3J");
+      expect(renderedViewport(app).join("\n")).toContain("chunk-3 post-settle");
+    } finally {
+      app["stopLoader"]();
+      await app.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels pending resize redraw cleanly on stop() with no post-exit writes", async () => {
+    vi.useFakeTimers();
+    const { app, term } = await setup(100, 28);
+    try {
+      term.resize(209, 56);
+      await vi.advanceTimersByTimeAsync(20);
+      await app.stop();
+
+      const redrawsAtStop = app.tui.fullRedraws;
+      const outputAtStop = term.output.length;
+
+      await vi.advanceTimersByTimeAsync(500);
+      term.resize(80, 24);
+      await vi.advanceTimersByTimeAsync(500);
+
+      expect(app.tui.fullRedraws).toBe(redrawsAtStop);
+      expect(term.output.length).toBe(outputAtStop);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("Streaming Pi-TUI & bare `zimo` CLI entrypoint", () => {
   it.each(["multiline", "autocomplete"])("restores input after %s shrinks in native scrollback", async mode => {

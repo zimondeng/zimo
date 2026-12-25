@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TraceEvent } from "@zimo/protocol";
 import {
   AttentionGate,
@@ -11,7 +11,12 @@ import {
   SuperagentRunner,
   SuperagentSessionStore,
   classifyHostEvent,
+  buildCompactionCheckpoint,
   compactConversationIfNeeded,
+  estimateContextFill,
+  estimateToolsTokens,
+  estimateTurnTokens,
+  restoreLastReportedInputTokens,
   createScriptedRunnerStreamFn,
   formatPyramidSummary,
   listCcSwitchProviders,
@@ -326,14 +331,14 @@ describe("Superagent store, 0.6E compaction, and L0/L1/L2 attention gate", () =>
       keepRecentTurns: 4,
     });
     expect(res.compacted).toBe(true);
-    expect(res.compactedTurnCount).toBe(6);
-    expect(res.remainingTurnCount).toBe(4);
+    expect(res.compactedTurnCount).toBe(8);
+    expect(res.remainingTurnCount).toBe(2);
     expect(res.checkpoint).toContain("task_abcdef123456");
     expect(res.checkpoint).toContain("memory_search");
 
     // Verbatim turns remain in SQLite even after compaction.
     expect(store.getAllTurns(first.conversation.conversationId)).toHaveLength(10);
-    expect(store.getActiveTurns(first.conversation.conversationId)).toHaveLength(4);
+    expect(store.getActiveTurns(first.conversation.conversationId)).toHaveLength(2);
 
     // Reopen store -> resumes same default conversation.
     store.close();
@@ -403,6 +408,312 @@ describe("Superagent store, 0.6E compaction, and L0/L1/L2 attention gate", () =>
     store.close();
   });
 
+  it("starts fresh by default and drops only newly created empty conversations", async () => {
+    const workspace = makeTempDir("zimo-empty-");
+    const dbPath = path.join(workspace, "runner.sqlite");
+    const options = { workspace, dbPath, hostClient: createMockHostClient(),
+      streamFn: createScriptedRunnerStreamFn([{ text: "saved" }]) };
+    const first = new SuperagentRunner({ ...options, continueLatest: true });
+    expect(first.resumed).toBe(false);
+    await first.sendMessage("keep");
+    const saved = first.getConversation().conversationId;
+    first.close();
+    const fresh = new SuperagentRunner(options);
+    const id = fresh.getConversation().conversationId;
+    expect(id).not.toBe(saved);
+    fresh.store.enqueueOutbox({ conversationId: id, level: "L2", kind: "test", summary: "pending" });
+    const next = fresh.startNewConversation();
+    expect(fresh.store.getConversation(id)).toBeNull();
+    fresh.resumeConversation(saved);
+    expect(fresh.store.getConversation(next.conversationId)).toBeNull();
+    expect(fresh.store.deleteConversationIfEmpty(saved)).toBe(false);
+    const existing = fresh.store.createConversation(workspace, "existing");
+    const empty = fresh.startNewConversation();
+    fresh.close();
+    const opened = new SuperagentRunner({ ...options, conversationId: existing.conversationId });
+    opened.close();
+    const store = new SuperagentSessionStore(dbPath);
+    expect(store.getConversation(empty.conversationId)).toBeNull();
+    expect(store.getConversation(existing.conversationId)).toBeTruthy();
+    store.close();
+  });
+
+  it.each([["--new"], ["--session", "abc"]])("rejects --continue with %s", async (...args) => {
+    const dir = makeTempDir("zimo-invalid-");
+    const write = vi.fn(() => true);
+    expect(await runZimoCli(["--zimo-home", dir, "--continue", ...args], {
+      stderr: { write }, env: {},
+    })).toBe(1);
+    expect(write).toHaveBeenCalledWith(expect.stringContaining("--continue"));
+  });
+
+  it("counts cached input, tool schemas, thinking and tool arguments in legacy turns", () => {
+    const turn = { conversationId: "c", id: 1, createdAt: "", role: "assistant", content: "", estTokens: 2,
+      messageJson: JSON.stringify({ usage: { input: 4, cacheRead: 20, cacheWrite: 7 }, content: [
+        { type: "thinking", thinking: "x".repeat(1000) },
+        { type: "toolCall", name: "read", arguments: { file: "y".repeat(1000) } },
+      ] }) };
+    expect(restoreLastReportedInputTokens([turn, { ...turn, messageJson: "{}" }])).toBe(31);
+    expect(estimateTurnTokens(turn)).toBeGreaterThan(560);
+    const checkpoint = buildCompactionCheckpoint(null, [{
+      ...turn, messageJson: JSON.stringify({ content: [
+        { type: "toolCall", name: "read", arguments: { taskId: "task_abc123", path: "src/file.ts" } },
+      ] }),
+    }]);
+    expect(checkpoint).toContain("task_abc123");
+    expect(checkpoint).toContain("src/file.ts");
+    const toolsTokens = estimateToolsTokens([{ name: "read", description: "", parameters: { text: "a".repeat(500) } }]);
+    expect(toolsTokens).toBeGreaterThan(140);
+    expect(estimateContextFill({ toolsTokens, turns: [turn], systemPromptTokens: 0,
+      checkpointTokens: 0, contextWindow: 1024 }).shouldSoftCompact).toBe(true);
+  });
+
+  it.each([60, 95])("checks pending input at %i%% before persisting a third prompt", async percent => {
+    const workspace = makeTempDir("zimo-pre-");
+    const options = { workspace, zimoHome: workspace, hostClient: createMockHostClient(), contextWindow: 100000 };
+    const seed = new SuperagentRunner({ ...options, streamFn: createScriptedRunnerStreamFn([
+      { text: "one" }, { text: "two", usage: { input: 1000, cacheRead: 50000, cacheWrite: 8000 } },
+    ]) });
+    await seed.sendMessage("first");
+    await seed.sendMessage("second");
+    seed.close();
+    const counts: number[] = [];
+    const runner = new SuperagentRunner({ ...options, continueLatest: true,
+      onCompaction: () => counts.push(runner.getActiveTurns().length),
+      streamFn: createScriptedRunnerStreamFn([{ text: "three" }]),
+    });
+    expect(runner.getContextStatus().usedTokens).toBe(59001); // Includes the reply "two".
+    await runner.sendMessage("a".repeat(Math.ceil((percent * 1000 - 59000) / 0.28)));
+    expect(counts[0]).toBe(2);
+    expect(runner.getActiveTurns()[0]?.content).toBe("second");
+    runner.close();
+  });
+
+  it.each(["new", "resume"])("keeps a streaming turn in its original session during /%s", async command => {
+    const workspace = makeTempDir("zimo-switch-");
+    const hostClient = createMockHostClient();
+    const runner = new SuperagentRunner({
+      workspace, zimoHome: workspace, hostClient,
+      streamFn: createScriptedRunnerStreamFn([
+        { toolCalls: [{ name: "list_workers", arguments: {} }] },
+        { text: "finished", usage: { input: 123 } },
+      ]),
+    });
+    const original = runner.getConversation().conversationId;
+    const saved = runner.store.createConversation(workspace, "saved");
+    vi.spyOn(hostClient, "listWorkers").mockImplementationOnce(async () => {
+      if (command === "new") runner.startNewConversation();
+      else runner.resumeConversation(saved.conversationId);
+      return { workers: [] };
+    });
+    const result = await runner.sendMessage("inspect");
+    expect(runner.getConversation().conversationId).not.toBe(original);
+    expect(runner.getActiveTurns()).toEqual([]);
+    expect(runner.getConversation().totalInputTokens).toBe(0);
+    expect(result.conversationId).toBe(original);
+    expect(runner.store.getConversation(original)?.totalInputTokens).toBeGreaterThanOrEqual(123);
+    expect(runner.store.getAllTurns(original).map(t => t.role)).toEqual([
+      "user", "assistant", "toolResult", "assistant",
+    ]);
+    runner.close();
+  });
+
+  it.each(["self", "switch back"])("resumes a running conversation without losing tool history (%s)", async mode => {
+    const workspace = makeTempDir("zimo-resume-running-");
+    const hostClient = createMockHostClient();
+    let roles: string[] = [];
+    const runner = new SuperagentRunner({
+      workspace, zimoHome: workspace, hostClient,
+      streamFn: createScriptedRunnerStreamFn([
+        { toolCalls: [{ name: "list_workers", arguments: {} }] },
+        { text: "finished" },
+        context => {
+          roles = context.messages.map(message => message.role);
+          return { text: "ok" };
+        },
+      ]),
+    });
+    const original = runner.getConversation().conversationId;
+    vi.spyOn(hostClient, "listWorkers").mockImplementationOnce(async () => {
+      if (mode === "switch back") runner.startNewConversation();
+      runner.resumeConversation(original);
+      return { workers: [] };
+    });
+    await runner.sendMessage("inspect");
+    await runner.sendMessage("next");
+    runner.close();
+    expect(roles).toEqual(["system", "user", "assistant", "toolResult", "assistant", "user"]);
+  });
+
+  it("rejects an oversized prompt before sending or persisting it", async () => {
+    const workspace = makeTempDir("zimo-pre-overflow-");
+    const streamFn = vi.fn(createScriptedRunnerStreamFn([]));
+    const runner = new SuperagentRunner({
+      workspace, zimoHome: workspace, hostClient: createMockHostClient(), contextWindow: 24000, streamFn,
+    });
+    await expect(runner.sendMessage("x".repeat(100000))).rejects.toThrow(/context window/i);
+    expect(streamFn).not.toHaveBeenCalled();
+    expect(runner.getActiveTurns()).toEqual([]);
+    runner.close();
+  });
+
+  it.each([1, 2])("stops before another request when tool batch %i exceeds the window", async batch => {
+    const workspace = makeTempDir("zimo-overflow-");
+    const hostClient = createMockHostClient();
+    const list = vi.spyOn(hostClient, "listWorkers");
+    if (batch === 2) list.mockResolvedValueOnce({ workers: [] });
+    list.mockRejectedValueOnce(new Error("x".repeat(100000)));
+    const step = { toolCalls: [{ name: "list_workers", arguments: {} }] };
+    const streamFn = vi.fn(createScriptedRunnerStreamFn(Array(batch).fill(step)));
+    const runner = new SuperagentRunner({
+      workspace, zimoHome: workspace, hostClient, contextWindow: 24000, streamFn,
+    });
+    const result = await runner.sendMessage("inspect");
+    expect(streamFn).toHaveBeenCalledTimes(batch);
+    expect(result.errorMessage).toMatch(/context window/i);
+    const results = runner.store.getAllTurns(result.conversationId).filter(t => t.role === "toolResult");
+    expect(results).toHaveLength(batch);
+    expect(results.at(-1)?.content.length).toBeGreaterThanOrEqual(100000);
+    runner.close();
+  });
+
+  it("adds the assistant and tool result to reported input before the next request", async () => {
+    const workspace = makeTempDir("zimo-reported-");
+    const hostClient = createMockHostClient();
+    vi.spyOn(hostClient, "listWorkers").mockRejectedValueOnce(new Error("x".repeat(2000)));
+    const fills: number[] = [];
+    const runner: SuperagentRunner = new SuperagentRunner({
+      workspace, zimoHome: workspace, hostClient, contextWindow: 100000,
+      onCompaction: result => fills.push(result.fillRatioBefore),
+      streamFn: createScriptedRunnerStreamFn([
+        { text: "prior" },
+        { text: "a".repeat(2000), usage: { input: 59000 },
+          toolCalls: [{ name: "list_workers", arguments: {} }] },
+        () => ({ text: String(runner.getContextStatus().usedTokens) }),
+      ]),
+    });
+    await runner.sendMessage("first");
+    const result = await runner.sendMessage("inspect");
+    expect(fills).toHaveLength(1);
+    expect(fills[0]).toBeGreaterThanOrEqual(0.6);
+    expect(Number(result.finalText)).toBeLessThan(59000);
+    runner.close();
+    const reopened = new SuperagentRunner({
+      workspace, zimoHome: workspace, hostClient, contextWindow: 100000,
+      conversationId: result.conversationId,
+      streamFn: createScriptedRunnerStreamFn([{ text: "ok", usage: { input: 45000 } }]),
+    });
+    expect(reopened.getContextStatus().usedTokens).toBeLessThan(59000);
+    reopened.forkConversation();
+    expect(reopened.getContextStatus().usedTokens).toBeLessThan(59000);
+    reopened.resumeConversation(result.conversationId);
+    await reopened.sendMessage("next");
+    reopened.resumeConversation(result.conversationId);
+    expect(reopened.getContextStatus().usedTokens).toBe(45001);
+    reopened.close();
+  });
+
+  it("discards ambiguous usage when reopening a legacy checkpoint", async () => {
+    const workspace = makeTempDir("zimo-legacy-");
+    const dbPath = path.join(workspace, "runner.sqlite");
+    const options = { workspace, dbPath, zimoHome: workspace, hostClient: createMockHostClient(), contextWindow: 100000 };
+    const seed = new SuperagentRunner({ ...options, streamFn: createScriptedRunnerStreamFn([
+      { text: "one" }, { text: "two", usage: { input: 59000 } }, { text: "other reply" },
+    ]) });
+    const { conversationId } = await seed.sendMessage("first");
+    await seed.sendMessage("second");
+    const turns = seed.getActiveTurns();
+    seed.store.saveCheckpoint(conversationId, "summary", turns[1]!.id);
+    seed.startNewConversation();
+    await seed.sendMessage("other");
+    seed.close();
+
+    const db = new DatabaseSync(dbPath);
+    db.exec("ALTER TABLE conversations DROP COLUMN checkpoint_last_turn_id");
+    db.close();
+    const reopened = new SuperagentRunner({ ...options, conversationId,
+      streamFn: createScriptedRunnerStreamFn([{ text: "ok", usage: { input: 45000 } }]),
+    });
+    const watermark = reopened.getConversation().checkpointLastTurnId;
+    const used = reopened.getContextStatus().usedTokens;
+    await reopened.sendMessage("next");
+    reopened.close();
+    expect(watermark).toBe(turns.at(-1)!.id);
+    expect(used).toBeLessThan(59000);
+    const again = new SuperagentRunner({ ...options, conversationId, streamFn: createScriptedRunnerStreamFn([]) });
+    expect(again.getContextStatus().usedTokens).toBe(45001);
+    again.close();
+  });
+
+  it("compacts between tools, preserves the last complete batch and never stores the user anchor", async () => {
+    const workspace = makeTempDir("zimo-steps-");
+    const hostClient = createMockHostClient();
+    const list = vi.spyOn(hostClient, "listWorkers");
+    list.mockResolvedValueOnce({ workers: [] });
+    list.mockRejectedValueOnce(new Error("x".repeat(60000)));
+    const roles: string[][] = [];
+    const step = { toolCalls: [{ name: "list_workers", arguments: {} }] };
+    const runner = new SuperagentRunner({
+      workspace, zimoHome: workspace, hostClient, contextWindow: 24000,
+      streamFn: createScriptedRunnerStreamFn([step, step, context => {
+        roles.push(context.messages.map(m => m.role));
+        return { text: "done" };
+      }]),
+    });
+    const result = await runner.sendMessage("inspect");
+    expect(result.compaction.compacted).toBe(true);
+    expect(roles).toEqual([["system", "user", "assistant", "toolResult"]]);
+    expect(runner.store.getAllTurns(result.conversationId).map(t => t.role)).toEqual([
+      "user", "assistant", "toolResult", "assistant", "toolResult", "assistant",
+    ]);
+    runner.close();
+  });
+
+  it("dispatches separate tasks without waiting even with wait:true and includes active workers", async () => {
+    const workspace = makeTempDir("zimo-dispatch-");
+    const onEventRef: { fn: ((e: TraceEvent) => void) | null } = { fn: null };
+    const hostClient = createMockHostClient({ onEventRef });
+    const create = vi.spyOn(hostClient, "createTask").mockImplementation(async ({ goal }) => ({
+      runId: "run_test", taskId: "task_" + goal, status: "PENDING", workspace,
+      version: 1, createdAt: new Date().toISOString(),
+    }));
+    const wait = vi.spyOn(hostClient, "waitForDispatch");
+    const message = vi.spyOn(hostClient, "messageWorker");
+    const dispatch = vi.spyOn(hostClient, "dispatchTask").mockImplementation(async ({ taskId }) => ({
+      taskId, dispatchId: "disp_" + taskId, sessionId: "sess_" + taskId, attempt: 1,
+      status: "RUNNING", worker: "codex", startedAt: new Date().toISOString(), idempotentHit: false,
+    }));
+    const step = (taskId: string) => ({ toolCalls: [{ name: "dispatch_task", arguments: {
+      workspace, taskId, role: "developer", worker: "codex", mode: "read-only", prompt: taskId, wait: true,
+    } }] });
+    const createStep = (goal: string) => ({
+      toolCalls: [{ name: "create_task", arguments: { workspace, goal } }],
+    });
+    let second = "";
+    const runner = new SuperagentRunner({
+      workspace, zimoHome: workspace, hostClient,
+      streamFn: createScriptedRunnerStreamFn([
+        createStep("first"), step("task_first"), { text: "running" },
+        context => {
+          second = JSON.stringify(context.messages.at(-1));
+          return createStep("second");
+        },
+        step("task_second"), { text: "also running" },
+      ]),
+    });
+    await runner.sendMessage("one");
+    onEventRef.fn?.({ schemaVersion: 1, eventId: "evt_one", eventType: "worker.started",
+      source: "host", timestamp: new Date().toISOString(), dispatchId: "disp_task_first",
+      taskId: "task_first", payload: { worker: "codex", mode: "read-only" } });
+    await runner.sendMessage("two");
+    expect(second).toMatch(/Active Workers.*task_first.*User Message.*two/);
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(dispatch.mock.calls.map(([params]) => params.taskId)).toEqual(["task_first", "task_second"]);
+    expect(wait).not.toHaveBeenCalled();
+    expect(message).not.toHaveBeenCalled();
+    runner.close();
+  });
+
   it("enables 12 tools (8 core + 4 read-only memory), excludes decide_approval, and persists turns across restart", async () => {
     const dir = makeTempDir("zimo-superagent-");
     const dbPath = path.join(dir, "runner.sqlite");
@@ -433,6 +744,7 @@ describe("Superagent store, 0.6E compaction, and L0/L1/L2 attention gate", () =>
     sa1.close();
 
     const sa2 = new SuperagentRunner({
+      continueLatest: true,
       hostClient,
       workspace: dir,
       dbPath,
@@ -481,6 +793,7 @@ describe("Superagent store, 0.6E compaction, and L0/L1/L2 attention gate", () =>
     expect(code).toBe(0);
     const output = out.join("");
     expect(output).toContain("Zimo 1-on-1 Superagent");
+    expect(output).toContain("No live multi-worker panel");
     expect(output).toContain("Gates:   soft=60% (0.6E)");
     expect(output).toContain("Nothing to compact");
     expect(output).toContain("Started new 1-on-1 conversation:");

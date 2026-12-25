@@ -47,40 +47,47 @@ export class WorkerStatusPanel implements Component {
     // Dynamic live timestamps; no stale cache to clear.
   }
 
-  render(width: number): readonly string[] {
+  render(width: number, maxRows = Infinity): readonly string[] {
     if (this.workers.length === 0 && this.approvals.length === 0) {
       return [];
     }
 
     const lines: string[] = [];
-    if (width <= 0) return [];
+    if (width <= 0 || maxRows <= 0) return [];
     const framed = width >= 5;
     const innerWidth = framed ? width - 4 : width;
 
-    if (this.workers.length > 0) {
-      if (framed) {
+    const workerRows = maxRows - this.approvals.length;
+    if (this.workers.length > 0 && workerRows > 0) {
+      const compact = workerRows < this.workers.length + (framed ? 2 : 0);
+      if (compact) {
+        lines.push(style.cyan(truncateToWidth(`Active ACP Workers (${this.workers.length})`, width)));
+      } else if (framed) {
         const header = truncateToWidth(`Active ACP Workers (${this.workers.length})`, width - 5, "…");
         const topFill = width - visibleWidth(header) - 5;
         lines.push(style.cyan(`┌─ ${header} ${"─".repeat(topFill)}┐`));
       }
 
       for (const w of this.workers) {
+        if (lines.length >= workerRows) break;
         const rolePart = w.role ? `/${w.role}` : "";
         const modePart = w.mode ? ` [${w.mode}]` : "";
         const elapsed = formatElapsed(w.startedAt);
         const activity = w.lastActivity ? ` · ${w.lastActivity}` : "";
         const perm = w.lastPermission ? ` · perm:${w.lastPermission}` : "";
         const bytes = w.progressBytes > 0 ? ` · ${formatBytes(w.progressBytes)}` : "";
-        const raw = `● ${w.worker}${rolePart}${modePart} ${elapsed}${activity}${perm}${bytes}`;
+        const task = w.taskId ? `${w.taskId.slice(0, 13)} ` : "";
+        const raw = `● ${task}${w.worker}${rolePart}${modePart} ${elapsed}${activity}${perm}${bytes}`;
         const body = truncateToWidth(raw.replace(/[\r\n\t]/g, " "), innerWidth, "…", true);
         lines.push(framed ? `${style.cyan("│")} ${body} ${style.cyan("│")}` : body);
       }
 
-      if (framed) lines.push(style.cyan(`└${"─".repeat(width - 2)}┘`));
+      if (framed && !compact) lines.push(style.cyan(`└${"─".repeat(width - 2)}┘`));
     }
 
     if (this.approvals.length > 0) {
       for (const apr of this.approvals) {
+        if (lines.length >= maxRows) break;
         const margin = width >= 3 ? " " : "";
         const msg = truncateToWidth(
           `! Approval waiting: ${apr.approvalId} (plan v${apr.planVersion ?? "?"}${apr.taskId ? `, task ${apr.taskId}` : ""}) — press Ctrl+O to review`,

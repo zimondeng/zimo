@@ -4,7 +4,8 @@ import type { StoredTurn, SuperagentSessionStore } from "./session-store.js";
 export const SOFT_COMPACT_RATIO = 0.6;
 /** Hard trim guard threshold. */
 export const HARD_GUARD_RATIO = 0.95;
-/** Number of newest turns kept verbatim after compaction. */
+export const TARGET_POST_COMPACT_RATIO = 0.35;
+/** Legacy export. Automatic retention now follows group boundaries and token budget. */
 export const DEFAULT_KEEP_RECENT_TURNS = 6;
 const MAX_CHECKPOINT_CHARS = 3_200;
 
@@ -50,30 +51,102 @@ export function estimateTextTokens(text: string): number {
   return Math.max(1, Math.ceil(cjkCount * 1.5 + otherCount * 0.28));
 }
 
+export function extractReportedInputTokens(message: {
+  usage?: { input?: number; cacheRead?: number; cacheWrite?: number };
+}): number | null {
+  const usage = message?.usage;
+  const total = (usage?.input ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
+  return Number.isFinite(total) && total > 0 ? total : null;
+}
+
+export function restoreLastReportedInputTokens(turns: readonly StoredTurn[]): number | null {
+  return restoreReportedInput(turns)?.tokens ?? null;
+}
+
+export interface ReportedInput {
+  tokens: number;
+  assistantTurnId: number;
+}
+
+export function restoreReportedInput(turns: readonly StoredTurn[], afterTurnId = 0): ReportedInput | null {
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const turn = turns[i]!;
+    if (turn.id <= afterTurnId) break;
+    if (turn.role !== "assistant") continue;
+    try {
+      const tokens = extractReportedInputTokens(JSON.parse(turn.messageJson));
+      if (tokens !== null) return { tokens, assistantTurnId: turn.id };
+    } catch {
+      // Older imports may lack a valid usage record.
+    }
+  }
+  return null;
+}
+
+export function estimateMessageTokens(message: { content?: unknown }): number {
+  if (typeof message.content === "string") return estimateTextTokens(message.content);
+  if (!Array.isArray(message.content)) return 0;
+  return message.content.reduce((sum, block) => {
+    if (block?.type === "toolCall") {
+      return sum + estimateTextTokens(block.name) + estimateTextTokens(JSON.stringify(block.arguments ?? {}));
+    }
+    return sum + estimateTextTokens(block?.thinking ?? block?.text ?? "");
+  }, 0);
+}
+
+export function estimateTurnTokens(turn: StoredTurn): number {
+  const stored = Math.max(turn.estTokens, estimateTextTokens(turn.content));
+  try {
+    return Math.max(stored, estimateMessageTokens(JSON.parse(turn.messageJson)));
+  } catch {
+    return stored;
+  }
+}
+
+export function estimateToolsTokens(tools: readonly {
+  name: string; description: string; parameters: unknown;
+}[]): number {
+  return tools.reduce((sum, { name, description, parameters }) =>
+    sum + estimateTextTokens(JSON.stringify({ name, description, parameters })), 0);
+}
+
 export function estimateContextFill(input: {
+  softCompactRatio?: number;
+  toolsTokens?: number;
+  pendingInputTokens?: number;
   systemPromptTokens: number;
   checkpointTokens: number;
   turns: readonly StoredTurn[];
   lastReportedInputTokens?: number | null;
+  reportedAssistantTurnId?: number;
   contextWindow: number;
 }): ContextFillStatus {
   const safeWindow = Math.max(1_024, Math.round(input.contextWindow));
-  const turnTokens = input.turns.reduce((acc, t) => acc + t.estTokens, 0);
+  let turnTokens = 0;
+  let addedTokens = 0;
+  for (const turn of input.turns) {
+    const tokens = estimateTurnTokens(turn);
+    turnTokens += tokens;
+    // Usage covers the request up to, but excluding, this assistant reply.
+    if (input.reportedAssistantTurnId !== undefined && turn.id >= input.reportedAssistantTurnId) {
+      addedTokens += tokens;
+    }
+  }
   const estimated = Math.max(
     0,
-    input.systemPromptTokens + input.checkpointTokens + turnTokens,
+    input.systemPromptTokens + input.checkpointTokens + (input.toolsTokens ?? 0) + turnTokens,
   );
   const reported =
     input.lastReportedInputTokens && input.lastReportedInputTokens > 0
-      ? input.lastReportedInputTokens
+      ? input.lastReportedInputTokens + addedTokens
       : 0;
-  const usedTokens = Math.max(estimated, reported);
+  const usedTokens = Math.max(estimated, reported) + (input.pendingInputTokens ?? 0);
   const fillRatio = usedTokens / safeWindow;
   return {
     usedTokens,
     contextWindow: safeWindow,
     fillRatio,
-    shouldSoftCompact: fillRatio >= SOFT_COMPACT_RATIO,
+    shouldSoftCompact: fillRatio >= (input.softCompactRatio ?? SOFT_COMPACT_RATIO),
     shouldHardTrim: fillRatio >= HARD_GUARD_RATIO,
   };
 }
@@ -112,21 +185,22 @@ export function buildCompactionCheckpoint(
 
   for (const turn of evictedTurns) {
     const content = turn.content.trim();
-    if (!content) {
-      continue;
-    }
+    const references = turn.role === "assistant"
+      ? content + " " + turn.messageJson.replaceAll("\\\\", "/")
+      : content;
     for (const id of extractMatches(
-      content,
-      /\b(?:run|task|disp|appr|sess)_[a-f0-9]{6,}\b/gi,
+      references,
+      /\b(?:run|task|disp|apr|appr|sess|call)_[\w-]+\b/gi,
     )) {
       refs.add(id);
     }
     for (const p of extractMatches(
-      content,
-      /(?:packages|docs|fixtures)\/[A-Za-z0-9._/-]+/g,
+      references,
+      /(?<![\w.-])(?:[A-Za-z]:|[\w.-]+)?\/[A-Za-z0-9._/-]+/g,
     )) {
       refs.add(p);
     }
+    if (!content) continue;
     if (turn.role === "user") {
       userPoints.push(`- ${truncateLine(content, 160)}`);
     } else if (turn.role === "assistant") {
@@ -152,7 +226,7 @@ export function buildCompactionCheckpoint(
     sections.push(`Earlier Outcomes:\n${assistantPoints.slice(-8).join("\n")}`);
   }
   if (refs.size > 0) {
-    sections.push(`Referenced IDs/Paths: ${Array.from(refs).slice(-20).join(", ")}`);
+    sections.unshift(`Referenced IDs/Paths: ${Array.from(refs).slice(-20).join(", ")}`);
   }
   sections.push(
     "Note: Full verbatim history is preserved in SQLite; use memory_search / memory_read if exact details are needed.",
@@ -174,7 +248,13 @@ export function compactConversationIfNeeded(
     systemPromptTokens: number;
     contextWindow: number;
     lastReportedInputTokens?: number | null;
+    reportedAssistantTurnId?: number;
+    softCompactRatio?: number;
+    turnNumber?: number;
+    lastCompactTurn?: number;
     keepRecentTurns?: number;
+    toolsTokens?: number;
+    pendingInputTokens?: number;
     force?: boolean;
   },
 ): CompactionResult {
@@ -191,68 +271,63 @@ export function compactConversationIfNeeded(
   }
 
   const activeTurns = store.getActiveTurns(conversationId);
-  const keepRecent = Math.max(0, options.keepRecentTurns ?? DEFAULT_KEEP_RECENT_TURNS);
-  const checkpointTokens = conv.summaryCheckpoint
-    ? estimateTextTokens(conv.summaryCheckpoint)
-    : 0;
-
   const before = estimateContextFill({
-    systemPromptTokens: options.systemPromptTokens,
-    checkpointTokens,
+    ...options,
+    checkpointTokens: estimateTextTokens(conv.summaryCheckpoint ?? ""),
     turns: activeTurns,
-    ...(options.lastReportedInputTokens !== undefined
-      ? { lastReportedInputTokens: options.lastReportedInputTokens }
-      : {}),
-    contextWindow: options.contextWindow,
   });
 
-  if (
-    (!options.force && !before.shouldSoftCompact) ||
-    activeTurns.length <= (options.force ? Math.min(2, keepRecent) : keepRecent)
-  ) {
-    return {
-      compacted: false,
-      compactedTurnCount: 0,
-      remainingTurnCount: activeTurns.length,
-      checkpoint: conv.summaryCheckpoint,
-      fillRatioBefore: before.fillRatio,
-      fillRatioAfter: before.fillRatio,
-    };
+  // Keep a user and its response together. Within a tool loop only split
+  // after the entire batch of results has arrived.
+  const starts: number[] = [];
+  for (const [index, turn] of activeTurns.entries()) {
+    if (index === 0 || turn.role === "user" ||
+        (turn.role === "assistant" && activeTurns[index - 1]?.role === "toolResult")) {
+      starts.push(index);
+    }
+  }
+  const unchanged = (): CompactionResult => ({
+    compacted: false,
+    compactedTurnCount: 0,
+    remainingTurnCount: activeTurns.length,
+    checkpoint: conv.summaryCheckpoint,
+    fillRatioBefore: before.fillRatio,
+    fillRatioAfter: before.fillRatio,
+  });
+  if (!options.force && before.fillRatio < 0.8 && options.turnNumber != null &&
+      options.lastCompactTurn != null && options.turnNumber - options.lastCompactTurn < 3) return unchanged();
+  if ((!options.force && !before.shouldSoftCompact) || starts.length < 2) {
+    return unchanged();
   }
 
-  const effectiveKeep = options.force
-    ? Math.min(keepRecent, Math.max(0, activeTurns.length - 1))
-    : keepRecent;
-  const splitIndex = activeTurns.length - effectiveKeep;
-  if (splitIndex <= 0) {
-    return {
-      compacted: false,
-      compactedTurnCount: 0,
-      remainingTurnCount: activeTurns.length,
-      checkpoint: conv.summaryCheckpoint,
-      fillRatioBefore: before.fillRatio,
-      fillRatioAfter: before.fillRatio,
-    };
-  }
+  let splitIndex = starts.at(-1)!;
 
-  const evicted = activeTurns.slice(0, splitIndex);
-  const retained = activeTurns.slice(splitIndex);
-  const beforeTurnId = evicted[evicted.length - 1]!.id;
-  const checkpoint = buildCompactionCheckpoint(conv.summaryCheckpoint, evicted);
-
-  store.saveCheckpoint(conversationId, checkpoint, beforeTurnId);
-
-  const after = estimateContextFill({
-    systemPromptTokens: options.systemPromptTokens,
+  const checkpointAt = (index: number) =>
+    buildCompactionCheckpoint(conv.summaryCheckpoint, activeTurns.slice(0, index));
+  const fillAfter = (index: number, checkpoint: string) => estimateContextFill({
+    ...options,
+    lastReportedInputTokens: null,
     checkpointTokens: estimateTextTokens(checkpoint),
-    turns: retained,
-    contextWindow: options.contextWindow,
+    turns: activeTurns.slice(index),
   });
+  // Keep at least the latest complete exchange (two messages), never split a tool batch.
+  for (let i = starts.length - 2; i > 0; i--) {
+    const candidate = starts[i]!;
+    if (options.keepRecentTurns != null && activeTurns.length - candidate > options.keepRecentTurns) break;
+    if (fillAfter(candidate, checkpointAt(candidate)).fillRatio > TARGET_POST_COMPACT_RATIO) break;
+    splitIndex = candidate;
+  }
+  const beforeTurnId = activeTurns[splitIndex - 1]!.id;
+  const checkpoint = checkpointAt(splitIndex);
+
+  const after = fillAfter(splitIndex, checkpoint);
+  if (after.fillRatio >= 1) return unchanged();
+  store.saveCheckpoint(conversationId, checkpoint, beforeTurnId);
 
   return {
     compacted: true,
-    compactedTurnCount: evicted.length,
-    remainingTurnCount: retained.length,
+    compactedTurnCount: splitIndex,
+    remainingTurnCount: activeTurns.length - splitIndex,
     checkpoint,
     fillRatioBefore: before.fillRatio,
     fillRatioAfter: after.fillRatio,

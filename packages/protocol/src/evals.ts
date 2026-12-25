@@ -63,7 +63,23 @@ const evalCounters = {
   baseline: SingleAgentBaselineSchema.optional(),
 };
 
+const metric = z.number().nonnegative().nullable();
+export const CacheMetricsSchema = z.object({
+  normalizedTotalInputTokens: metric, uncachedInputTokens: metric,
+  cacheReadTokens: metric, cacheCreationTokens: metric, cacheHitRate: metric,
+  sessionReuseRate: metric, prefixStabilityRate: metric,
+  measuredCostUsd: metric, estimatedCostUsd: metric,
+  tokenCoverageRate: metric, cacheCoverageRate: metric, costCoverageRate: metric,
+});
+export const CacheBreakdownSchema = z.object({
+  pi_ai: CacheMetricsSchema, workers: z.record(z.string(), CacheMetricsSchema), team: CacheMetricsSchema,
+});
+export type CacheBreakdown = z.infer<typeof CacheBreakdownSchema>;
+
 export const EvalCaseResultSchema = z.object({
+  cacheMetrics: CacheBreakdownSchema.optional(),
+  rounds: z.array(z.object({ phase: z.enum(["cold", "warm"]), interTurnGapMs: metric,
+    usage: UsageSchema, prefixHash: z.string() })).optional(),
   ...evalCounters,
   violationCount: z.number().int().nonnegative().optional(),
   violations: z.array(z.string()).optional(),

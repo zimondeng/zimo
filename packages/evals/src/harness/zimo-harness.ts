@@ -591,7 +591,7 @@ export function createZimoHarness(
           : null;
         const traceSummary =
           tracePath && fs.existsSync(tracePath)
-            ? summarizeTraceFile(tracePath)
+            ? summarizeTraceFile(tracePath, runnerResults.map(({ usage }) => ({ usage })))
             : null;
 
         const dispatches = extractDispatchesFromToolCalls(

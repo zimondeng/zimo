@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS executions (
   idempotency_key     TEXT NOT NULL UNIQUE,
   pid                 INTEGER,
   host_pid            INTEGER,
+  workspace           TEXT,
   status              TEXT NOT NULL,
   exit_code           INTEGER,
   outcome             TEXT,
@@ -244,6 +245,18 @@ export function initializeHostSchema(db: DatabaseSync): void {
   const columns = db.prepare("PRAGMA table_info(executions)").all() as Array<{
     name?: unknown;
   }>;
+  for (const [table, additions] of Object.entries({
+    sessions: ["workspace TEXT", "role TEXT", "mode TEXT", "model TEXT", "transport TEXT",
+      "memory_watermark TEXT", "last_used_at TEXT", "reuse_count INTEGER NOT NULL DEFAULT 0",
+      "last_usage_snapshot_json TEXT"],
+    executions: ["session_reused INTEGER", "session_reuse_reason TEXT"],
+  })) {
+    const existing = db.prepare(`PRAGMA table_info(${table})`).all();
+    for (const column of additions) {
+      if (!existing.some(row => row.name === column.split(" ")[0]))
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
+    }
+  }
   const hasTransport = columns.some((col) => col.name === "transport");
   if (!hasTransport) {
     db.exec(
@@ -253,6 +266,9 @@ export function initializeHostSchema(db: DatabaseSync): void {
   const hasHostPid = columns.some((col) => col.name === "host_pid");
   if (!hasHostPid) {
     db.exec("ALTER TABLE executions ADD COLUMN host_pid INTEGER");
+  }
+  if (!columns.some((col) => col.name === "workspace")) {
+    db.exec("ALTER TABLE executions ADD COLUMN workspace TEXT");
   }
   const taskColumns = db.prepare("PRAGMA table_info(tasks)").all() as Array<{
     name?: unknown;

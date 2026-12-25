@@ -29,6 +29,9 @@ export interface ResolvedRunnerLlmConfig {
   api?: RunnerLlmApi;
   baseUrl?: string;
   apiKeyEnv: string;
+  cacheRetention?: "short" | "long" | "none";
+  promptCacheKeyMode?: "auto" | "enabled" | "disabled";
+  softCompactRatio?: number;
   contextWindow?: number;
   maxTurns?: number;
   apiKeyConfigured: boolean;
@@ -543,6 +546,9 @@ function resolveRunnerLlmConfig(
     ...(baseUrl ? { baseUrl } : {}),
     apiKeyEnv,
     ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(fileRunner?.cacheRetention && { cacheRetention: fileRunner.cacheRetention }),
+    ...(fileRunner?.promptCacheKeyMode && { promptCacheKeyMode: fileRunner.promptCacheKeyMode }),
+    ...(fileRunner?.softCompactRatio && { softCompactRatio: fileRunner.softCompactRatio }),
     ...(fileRunner?.maxTurns !== undefined
       ? { maxTurns: fileRunner.maxTurns }
       : {}),

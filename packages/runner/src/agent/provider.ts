@@ -147,6 +147,7 @@ export function resolvePiProvider(
   runnerConfig: ResolvedRunnerLlmConfig,
   env: NodeJS.ProcessEnv = process.env,
 ): ResolvedPiRuntime {
+  const { cacheRetention, promptCacheKeyMode } = runnerConfig;
   const getApiKey = (_provider: string): string | undefined =>
     resolveRunnerApiKey(runnerConfig, env);
 
@@ -164,7 +165,7 @@ export function resolvePiProvider(
           ? { ...builtinModel, contextWindow: runnerConfig.contextWindow }
           : builtinModel;
       const streamFn: StreamFn = (m, context, options) =>
-        builtin.streamSimple(m, context, options);
+        builtin.streamSimple(m, context, cacheRetention ? { ...options, cacheRetention } : options);
       return {
         model,
         streamFn,
@@ -202,6 +203,8 @@ export function resolvePiProvider(
     id: runnerConfig.model,
     name: runnerConfig.model,
     api: resolvedApi,
+    ...(promptCacheKeyMode && resolvedApi !== "anthropic-messages"
+      ? { compat: { promptCacheKeyMode } } : {}),
     provider: runnerConfig.provider,
     baseUrl: resolvedBaseUrl,
     reasoning: false,
@@ -236,7 +239,7 @@ export function resolvePiProvider(
   models.setProvider(provider);
 
   const streamFn: StreamFn = (model, context, options) =>
-    models.streamSimple(model, context, options);
+    models.streamSimple(model, context, cacheRetention ? { ...options, cacheRetention } : options);
 
   return {
     model: customModel,

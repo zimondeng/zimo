@@ -15,6 +15,7 @@ export interface StoredConversation {
   externalSessionId: string | null;
   summaryCheckpoint: string | null;
   checkpointBeforeTurnId: number;
+  checkpointLastTurnId: number;
   totalInputTokens: number;
   totalOutputTokens: number;
   createdAt: string;
@@ -146,6 +147,7 @@ function mapConversation(row: RawRow): StoredConversation {
     externalSessionId: asNullableString(row.external_session_id),
     summaryCheckpoint: asNullableString(row.summary_checkpoint),
     checkpointBeforeTurnId: asNumber(row.checkpoint_before_turn_id),
+    checkpointLastTurnId: asNumber(row.checkpoint_last_turn_id),
     totalInputTokens: asNumber(row.total_input_tokens),
     totalOutputTokens: asNumber(row.total_output_tokens),
     createdAt: asString(row.created_at),
@@ -230,6 +232,18 @@ export class SuperagentSessionStore {
         this.db.exec(`ALTER TABLE conversations ADD COLUMN ${col} ${type};`);
       }
     }
+    if (!existing.has("checkpoint_last_turn_id")) {
+      // Legacy checkpoints cannot distinguish pre-compaction usage from later replies.
+      this.db.exec(`
+        BEGIN IMMEDIATE;
+        ALTER TABLE conversations ADD COLUMN checkpoint_last_turn_id INTEGER NOT NULL DEFAULT 0;
+        UPDATE conversations SET checkpoint_last_turn_id = (
+          SELECT COALESCE(MAX(id), 0) FROM conversation_turns
+          WHERE conversation_id = conversations.conversation_id
+        ) WHERE summary_checkpoint IS NOT NULL;
+        COMMIT;
+      `);
+    }
     this.db.exec(
       `CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_external
        ON conversations(external_source, external_session_id)
@@ -237,10 +251,7 @@ export class SuperagentSessionStore {
     );
   }
 
-  getOrCreateDefaultConversation(workspace: string): {
-    conversation: StoredConversation;
-    resumed: boolean;
-  } {
+  getLatestConversation(workspace: string): StoredConversation | null {
     const wsKey = normalizeWorkspaceKey(workspace);
     const existing = this.db
       .prepare(
@@ -250,11 +261,39 @@ export class SuperagentSessionStore {
          LIMIT 1`,
       )
       .get(wsKey) as RawRow | undefined;
+    return existing ? mapConversation(existing) : null;
+  }
+
+  deleteConversationIfEmpty(conversationId: string): boolean {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const hasTurns = this.db.prepare(
+        "SELECT 1 FROM conversation_turns WHERE conversation_id = ? LIMIT 1",
+      ).get(conversationId);
+      let deleted = false;
+      if (!hasTurns) {
+        this.db.prepare("DELETE FROM outbox_events WHERE conversation_id = ?").run(conversationId);
+        deleted = this.db.prepare("DELETE FROM conversations WHERE conversation_id = ?")
+          .run(conversationId).changes === 1;
+      }
+      this.db.exec("COMMIT");
+      return deleted;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  getOrCreateDefaultConversation(workspace: string): {
+    conversation: StoredConversation;
+    resumed: boolean;
+  } {
+    const existing = this.getLatestConversation(workspace);
     if (existing) {
-      return { conversation: mapConversation(existing), resumed: true };
+      return { conversation: existing, resumed: true };
     }
     return {
-      conversation: this.createConversation(wsKey, "1-on-1 Superagent"),
+      conversation: this.createConversation(workspace, "1-on-1 Superagent"),
       resumed: false,
     };
   }
@@ -495,6 +534,7 @@ export class SuperagentSessionStore {
       );
 
       let remappedCheckpointBeforeId = 0;
+      let remappedCheckpointLastId = 0;
       const shouldKeepCheckpoint =
         source.summaryCheckpoint !== null &&
         source.checkpointBeforeTurnId > 0 &&
@@ -513,16 +553,19 @@ export class SuperagentSessionStore {
         if (shouldKeepCheckpoint && turn.id <= source.checkpointBeforeTurnId) {
           remappedCheckpointBeforeId = Number(info.lastInsertRowid);
         }
+        if (shouldKeepCheckpoint && turn.id <= source.checkpointLastTurnId) {
+          remappedCheckpointLastId = Number(info.lastInsertRowid);
+        }
       }
 
       if (shouldKeepCheckpoint && remappedCheckpointBeforeId > 0 && source.summaryCheckpoint) {
         this.db
           .prepare(
             `UPDATE conversations
-             SET summary_checkpoint = ?, checkpoint_before_turn_id = ?, updated_at = ?
+             SET summary_checkpoint = ?, checkpoint_before_turn_id = ?, checkpoint_last_turn_id = ?, updated_at = ?
              WHERE conversation_id = ?`,
           )
-          .run(source.summaryCheckpoint, remappedCheckpointBeforeId, now, forkId);
+          .run(source.summaryCheckpoint, remappedCheckpointBeforeId, remappedCheckpointLastId, now, forkId);
       }
 
       this.db.exec("COMMIT;");
@@ -673,10 +716,12 @@ export class SuperagentSessionStore {
     this.db
       .prepare(
         `UPDATE conversations
-         SET summary_checkpoint = ?, checkpoint_before_turn_id = ?, updated_at = ?
+         SET summary_checkpoint = ?, checkpoint_before_turn_id = ?,
+             checkpoint_last_turn_id = (SELECT COALESCE(MAX(id), 0) FROM conversation_turns WHERE conversation_id = ?),
+             updated_at = ?
          WHERE conversation_id = ?`,
       )
-      .run(summaryCheckpoint, Math.max(0, Math.round(beforeTurnId)), now, conversationId);
+      .run(summaryCheckpoint, Math.max(0, Math.round(beforeTurnId)), conversationId, now, conversationId);
     const updated = this.getConversation(conversationId);
     if (!updated) {
       throw new Error(`Conversation not found: ${conversationId}`);

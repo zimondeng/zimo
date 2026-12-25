@@ -66,6 +66,7 @@ export interface WorkerDispatchRequest {
   workspace: string;
   prompt: string;
   nativeSessionId?: string;
+  expectedSessionModel?: string;
   timeoutMs: number;
   artifactDir: string;
 }
@@ -97,6 +98,9 @@ export interface WorkerActivityEvent {
 }
 
 export interface WorkerHooks {
+  /** Only invoked by ACP before prompting, on rejected resume/load. */
+  onResumeFailed?: () => string;
+
   onPermissionDecision?: (event: WorkerPermissionDecisionEvent) => void;
   onActivity?: (event: WorkerActivityEvent) => void;
   onStarted: (pid: number | null) => void;
@@ -104,6 +108,7 @@ export interface WorkerHooks {
 }
 
 export interface WorkerAdapter {
+  readonly defaultModel?: string;
   readonly name: WorkerName;
   readonly defaultRoles: WorkerRole[];
   readonly transport: WorkerTransport;

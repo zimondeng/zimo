@@ -102,7 +102,7 @@ export class AgyWorkerAdapter implements WorkerAdapter {
 
   private readonly preferAcp: boolean;
   private readonly binaryOverride?: string;
-  private readonly defaultModel?: string;
+  readonly defaultModel?: string;
   private readonly env?: NodeJS.ProcessEnv;
   private readonly acpRunner = new AcpRunner();
   private readonly nativeRunner = new NativeCliRunner();

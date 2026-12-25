@@ -638,7 +638,8 @@ export function extractUsageFromObject(
     asNonNegativeInt(nested["cache_read_input_tokens"]) ??
     asNonNegativeInt(nested["cached_input_tokens"]) ??
     asNonNegativeInt(nested["cachedReadTokens"]) ??
-    asNonNegativeInt(nested["cacheReadTokens"]) ??
+    asNonNegativeInt(nested["cacheReadTokens"]);
+  const combinedCache =
     asNonNegativeInt(nested["cache_tokens"]) ??
     asNonNegativeInt(nested["cacheTokens"]);
   const cacheCreate =
@@ -656,7 +657,7 @@ export function extractUsageFromObject(
   const cacheTokens =
     cacheRead !== null || cacheCreate !== null
       ? (cacheRead ?? 0) + (cacheCreate ?? 0)
-      : null;
+      : combinedCache;
 
   const incomplete =
     nested["usageIsIncomplete"] === true ||
@@ -715,6 +716,7 @@ export function mergeUsage(
   if (!incoming) return current;
   if (!current) return incoming;
   return {
+    ...((incoming.inputSemantics ?? current.inputSemantics) && { inputSemantics: incoming.inputSemantics ?? current.inputSemantics }),
     inputTokens: incoming.inputTokens ?? current.inputTokens,
     outputTokens: incoming.outputTokens ?? current.outputTokens,
     cacheTokens: incoming.cacheTokens ?? current.cacheTokens,

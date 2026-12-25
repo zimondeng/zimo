@@ -11,17 +11,21 @@ Zimo separates the **control plane** from the **interactive 1-on-1 coordinator**
 
 1. **Single Persistent 1-on-1 Thread** (`packages/runner/src/superagent/session-store.ts`):
    - Stored in `~/.zimo/runner.sqlite` (`conversations`, `conversation_turns`, `outbox_events`).
-   - Reopening `zimo chat` (or `zimo superagent`) resumes the workspace's default 1-on-1 thread automatically. Use `/new` to start fresh or `/resume <id>` to switch.
+   - `zimo`, `zimo chat` and `zimo superagent` start a new conversation by default. `--new` makes that explicit. `--continue` opens the latest local conversation in this workspace or starts one if none exists. Combining it with `--new` or `--session <id>` exits with code 1.
+   - Use `--session <id>` to open a specific conversation, `/sessions` to list conversations, `/resume <id>` to switch, and `/new` to start fresh. Switching or exiting discards only empty conversations created during this launch.
 2. **Strict 1-Layer Delegation & Verbatim Intent** (`packages/host/src/control/host-service.ts`):
+   - Independent work gets a fresh task. Rework on the same task can resume an active ACP session in a fresh process when worker, workspace, role, mode and model are compatible. Send only the change and evidence references in `deltaPrompt`. Use `sessionPolicy: force_new` or `ZIMO_SESSION_AFFINITY=off` to disable automatic reuse. The Host rejects concurrent writes in the same workspace or nested directories with `WORKSPACE_WRITE_CONFLICT` before consuming approval. Wait, use `/cancel <taskId>`, or dispatch read-only. Independent directories and read-only tasks can run concurrently.
+   - In the TUI, the panel shows short task IDs. Prompts submitted while the main model streams run in order as separate turns. Esc aborts the current turn and clears the queue. `--plain` accepts input after background dispatch but has no live multi-worker panel or queue during streaming. Use `/tasks` and `/inbox`. `zimo run` still waits by default.
    - `create_task` rejects `parentTaskId` depth > 1 with `INVALID_STATE_TRANSITION`.
    - `tasks.original_prompt` persists the immutable original request and `formatHandoffPrompt` prepends it verbatim whenever it differs from the handoff summary.
 3. **3-Tier Attention Gate & Outbox** (`packages/runner/src/superagent/attention-gate.ts`):
    - `L0` (silent): `worker.progress` chunks & activity updates update counters only; zero transcript spam.
    - `L1` (ambient): `worker.started` and tool lifecycle updates emit compact `[L1]` status lines.
    - `L2` (interrupt, `<= 450` chars pyramid summary): `approval.requested`, terminal `worker.finished`, and Host errors are persisted in `outbox_events` (deduped) and delivered cleanly between turns without stealing keyboard input.
-4. **0.6E Soft Compaction + Prefix-Cache-Friendly 4-Block Prompt** (`packages/runner/src/superagent/compaction.ts` & `superagent-runner.ts`):
-   - Fixed prompt prefix: (1) stable Superagent rules -> (2) read-only memory guidance -> (3) pinned L0 memory brief -> (4) compaction checkpoint.
-   - At `>= 60%` (`0.6E`) of `contextWindow` (hard guard at `0.95E`), older turns compact into a structured checkpoint preserving user goals, IDs/paths, and recent turns verbatim, while raw turns remain in SQLite searchable via `memory_search` / `memory_read`.
+4. **Soft Compaction and Stable Prompt Prefix** (`packages/runner/src/superagent/compaction.ts` & `superagent-runner.ts`):
+   - The prefix contains stable rules, synced instructions, extensions, workspace and tool indexes, then a pinned L0 profile and rules snapshot. The checkpoint starts the message history. Activated skills enter the next user message.
+   - Before sending, the estimate includes the pending input, tool schemas, thinking and tool arguments. Reported input includes cache reads and writes. The runner rechecks after each tool batch and keeps tool calls with their results, aiming for 35% after compaction. Soft compaction waits three turns between passes unless context reaches 80%.
+   - At `>= 60%` by default (configurable with `runner.softCompactRatio`) (`0.6E`) of `contextWindow` (hard guard at `0.95E`), older turns compact into a structured checkpoint preserving user goals, IDs/paths, and recent turns verbatim, while raw turns remain in SQLite searchable via `memory_search` / `memory_read`.
 5. **Security Boundary**:
    - `SuperagentRunner` uses a non-privileged `HostClient(false)` with **12 tools** (8 orchestration + 4 read-only memory recall).
    - Human approval (`/approve` / `/reject` in chat or `zimo approve` / `zimo reject`) always runs via a separate one-shot privileged CLI `HostClient(true)`.

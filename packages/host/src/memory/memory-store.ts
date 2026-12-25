@@ -495,7 +495,7 @@ export class MemoryStore {
       p.scopeType,
       p.scopeId,
       p.includeGlobalRules,
-      false,
+      p.includeRecentEntries === false,
     );
     const field = {
       global: null,
@@ -503,7 +503,7 @@ export class MemoryStore {
       run: "run_id",
       task: "task_id",
     }[p.scopeType];
-    const entries = this.sql
+    const entries = p.includeRecentEntries === false ? [] : this.sql
       .prepare(
         `SELECT entry_id,kind,title,substr(content,1,500) AS content FROM memory_entries
  WHERE kind IN ('plan.frozen','approval.decided','execution.result','event.error')

@@ -85,6 +85,7 @@ describe("@zimo/protocol schemas and framing", () => {
       "INVALID_STATE_TRANSITION",
       "EXECUTION_TIMEOUT",
       "UNSUPPORTED_CAPABILITY",
+      "WORKSPACE_WRITE_CONFLICT",
       "INTERNAL_ERROR",
     ] as const;
 
