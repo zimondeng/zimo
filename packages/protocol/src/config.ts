@@ -29,6 +29,21 @@ export const RunnerLlmConfigSchema = z
 
 export type RunnerLlmConfig = z.infer<typeof RunnerLlmConfigSchema>;
 
+export const ModelProfileConfigSchema = z
+  .object({
+    id: z.string().min(1),
+    label: z.string().min(1).optional(),
+    provider: z.string().min(1),
+    model: z.string().min(1),
+    api: RunnerLlmApiSchema.optional(),
+    baseUrl: z.url().optional(),
+    apiKeyEnv: z.string().min(1),
+    contextWindow: z.number().int().positive().optional(),
+  })
+  .strict();
+
+export type ModelProfileConfig = z.infer<typeof ModelProfileConfigSchema>;
+
 export const WorkerConfigOverrideSchema = z
   .object({
     enabled: z.boolean().default(true),
@@ -72,6 +87,9 @@ export const ZimoConfigSchema = z
     schemaVersion: SchemaVersionSchema.default(SCHEMA_VERSION),
     allowedWorkspaces: z.array(z.string().min(1)).default([]),
     runner: RunnerLlmConfigSchema.optional(),
+    modelProfiles: z.array(ModelProfileConfigSchema).optional(),
+    skillsDirs: z.array(z.string().min(1)).optional(),
+    extensions: z.array(z.string().min(1)).optional(),
     workers: z
       .partialRecord(WorkerNameSchema, WorkerConfigOverrideSchema)
       .optional(),

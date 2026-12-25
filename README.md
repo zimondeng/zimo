@@ -1,2 +1,62 @@
-# zimo
-zimo is me
+# Zimo
+
+Zimo is an open-source, Pi-like 1-on-1 Superagent CLI that coordinates local coding-agent Worker CLIs (`agy`, `codex`, `claude`, `grok`) behind a strict local control plane (`@zimo/protocol` + `@zimo/host` + `@zimo/runner`).
+
+## Quick Start
+
+### Install globally (after publishing or linking locally)
+
+```bash
+# Option A: npm global install
+npm install -g @zimo/runner
+
+# Option B: link from this monorepo for self-iteration
+pnpm install
+pnpm run link:global
+```
+
+Requires Node.js `>= 24.0.0`.
+
+### Initialize configuration
+
+```bash
+zimo init
+```
+
+The interactive wizard automatically detects your local CC Switch database (`~/.cc-switch/cc-switch.db`), displays redacted provider summaries, and asks whether to:
+1. Reuse an existing CC Switch provider and model, or
+2. Manually enter a custom provider, Wire API (`openai-completions`, `openai-responses`, `anthropic-messages`), base URL, model ID, context window, and API key.
+
+Secrets are written exclusively to `~/.zimo/.env` (mode `0600`), never to `~/.zimo/config.json`.
+
+### Launch the streaming Pi-TUI
+
+```bash
+zimo
+```
+
+Running bare `zimo` opens the streaming `@earendil-works/pi-tui` interface (`--plain` or non-TTY input falls back to readline REPL). If no model is configured yet, `zimo` offers to launch the setup wizard right away.
+
+## Core Capabilities
+
+- **Streaming Pi-TUI** (`@earendil-works/pi-tui`): live Markdown streaming, tool execution cards, `@file` & `/command` autocomplete, loader, and compact status chrome.
+- **Persistent Sessions, Resume & Fork**: SQLite-backed threads in `~/.zimo/runner.sqlite` with `/new`, `/sessions`, `/resume <id>`, and `/fork` (branch from latest or any earlier user turn).
+- **Live Sub-ACP Worker Panel**: real-time progress, elapsed time, latest activity, and permission status for active workers.
+- **Interactive Plan Approval Overlay**: pops up on `approval.requested` (or press `Ctrl+O`), displays a preview of frozen `plan-vN.md`, and submits decisions through a separate privileged `HostClient(true)` so the Superagent LLM never receives `decide_approval`.
+- **Memory Recall & Compaction**: default-enabled read-only SQLite L0/L1/L2 memory recall (`memory_get_brief`, `memory_search`, `memory_read`, `memory_query_sql`) plus 0.6E soft / 0.95E hard compaction.
+- **Model Switching**: `/model` (`Ctrl+P` / `Alt+M`) switches between current config, `config.modelProfiles`, CC Switch models, and configured built-in models mid-session without losing history.
+- **Skills (`SKILL.md`)**: auto-discovers skills from `.zimo/skills/`, `.agents/skills/`, and `~/.zimo/skills/`; activate with `/skills` or `/skill:<name>`.
+- **Extensions**: loads ESM `.mjs`/`.js` extensions from `~/.zimo/extensions/` and `.zimo/extensions/` supporting custom commands, hooks, prompt sections, and non-privileged tools (`/extensions`, `/reload`).
+
+## Shortcuts & Commands
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+P` / `Alt+M` | Model switcher (`/model`) |
+| `Alt+F` | Fork conversation picker (`/fork`) |
+| `Ctrl+S` / `Alt+S` | Sessions switcher (`/sessions`) |
+| `Ctrl+O` / `Alt+A` | Pending approval overlay |
+| `Esc` | Abort current streaming turn (when no overlay is open) |
+| `Ctrl+C` | Abort streaming turn, or exit when idle |
+
+See [docs/superagent-runner.md](docs/superagent-runner.md) for architecture details and non-interactive CLI flags.

@@ -1,12 +1,21 @@
 import type { AgentEvent, AgentMessage, StreamFn } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import type { RequestApprovalResult, Usage } from "@zimo/protocol";
+import type { RequestApprovalResult, TraceEvent, Usage } from "@zimo/protocol";
 import { PiRunner, type RunnerToolCallRecord } from "../agent/pi-runner.js";
-import type { LoadedZimoConfig } from "../config/config.js";
+import { resolvePiProvider } from "../agent/provider.js";
+import {
+  DEFAULT_LLM_API_KEY_ENV,
+  initZimoConfig,
+  loadZimoConfig,
+  resolveEffectiveZimoEnv,
+  upsertZimoEnvValue,
+  type LoadedZimoConfig,
+} from "../config/config.js";
 import type { HostRpcClient } from "../rpc/host-client.js";
 import {
   AttentionGate,
   type ActiveWorkerSnapshot,
+  type PendingApprovalInfo,
 } from "./attention-gate.js";
 import {
   compactConversationIfNeeded,
@@ -16,12 +25,28 @@ import {
   type ContextFillStatus,
 } from "./compaction.js";
 import {
+  createEmptyExtensionsSummary,
+  loadExtensions,
+  type LoadedExtensionsSummary,
+} from "./extensions.js";
+import {
+  listAvailableModels,
+  resolveModelChoice,
+  type ModelCatalogEntry,
+} from "./model-registry.js";
+import {
   SuperagentSessionStore,
   resolveRunnerDbPath,
   type StoredConversation,
   type StoredOutboxEvent,
   type StoredTurn,
 } from "./session-store.js";
+import {
+  discoverSkills,
+  formatActivatedSkills,
+  formatSkillsIndex,
+  type LoadedSkill,
+} from "./skills.js";
 
 const MAX_MEMORY_BRIEF_CHARS = 1_200;
 
@@ -29,15 +54,19 @@ export interface SuperagentSystemPromptOptions {
   defaultWorkspace: string;
   memoryBrief?: string | null;
   summaryCheckpoint?: string | null;
+  skills?: readonly LoadedSkill[];
+  activeSkills?: readonly LoadedSkill[];
+  extensionSections?: ReadonlyArray<{ title: string; content: string }>;
 }
 
 /**
  * Prefix-cache-friendly 4-block system prompt aligned with DSH Superagent +
  * MiniMax Bunny principles:
  *   1. Stable Superagent role & strict 1-layer delegation rules
- *   2. Read-only L0/L1/L2 memory recall guidance
+ *   2. Read-only L0/L1/L2 memory recall guidance + discovered skills index
  *   3. Pinned L0 memory brief (session start snapshot)
  *   4. Pinned compaction checkpoint (updated only at 0.6E compaction)
+ * Dynamic activated skills & extension sections follow after the fixed prefix.
  */
 export function buildSuperagentSystemPrompt(
   options: SuperagentSystemPromptOptions,
@@ -57,18 +86,22 @@ export function buildSuperagentSystemPrompt(
     "",
     "## Approval Gate & Attention Hygiene",
     "- For non-trivial code edits (unless user opts out), run a read-only `planner` first and freeze the plan with `request_approval`.",
-    "- When `request_approval` sets status `WAITING_USER`, STOP immediately and reply with a concise pyramid summary (conclusion, `approvalId`, `taskId`, `planVersion`, `planPath`) asking the user to run `/approve <approvalId>` or `/reject <approvalId>` in this chat.",
+    "- When `request_approval` sets status `WAITING_USER`, STOP immediately and reply with a concise pyramid summary (conclusion, `approvalId`, `taskId`, `planVersion`, `planPath`) asking the user to approve or reject.",
     "- Never attempt to call `decide_approval` or bypass human approval.",
     "- Keep routine updates concise using pyramid style (conclusion -> key evidence/files -> next step, <= 450 chars unless deep detail is requested).",
   ].join("\n");
 
-  const block2 = [
+  const block2Parts = [
     "## Read-Only Memory Tools",
     "You have 8 orchestration tools plus 4 read-only memory recall tools (`memory_get_brief`, `memory_search`, `memory_read`, `memory_query_sql`).",
     "Use `memory_search` and `memory_read` whenever prior decisions, exact commands, or compacted turn details are needed. You have no memory-write or approval-decision tools.",
-  ].join("\n");
+  ];
+  const skillsIndex = options.skills ? formatSkillsIndex(options.skills) : "";
+  if (skillsIndex) {
+    block2Parts.push("", skillsIndex);
+  }
 
-  const blocks: string[] = [block1, block2];
+  const blocks: string[] = [block1, block2Parts.join("\n")];
 
   const brief = options.memoryBrief?.trim();
   if (brief) {
@@ -83,6 +116,19 @@ export function buildSuperagentSystemPrompt(
     blocks.push(
       `## Compaction Checkpoint (Earlier Conversation)\n${checkpoint}`,
     );
+  }
+
+  if (options.extensionSections && options.extensionSections.length > 0) {
+    for (const sec of options.extensionSections) {
+      blocks.push(`## Extension: ${sec.title}\n${sec.content}`);
+    }
+  }
+
+  const activatedText = options.activeSkills
+    ? formatActivatedSkills(options.activeSkills)
+    : "";
+  if (activatedText) {
+    blocks.push(activatedText);
   }
 
   return blocks.join("\n\n");
@@ -101,7 +147,12 @@ function extractMessageText(message: AgentMessage): string {
     return m.content
       .filter(
         (b): b is { type: "text"; text: string } =>
-          Boolean(b && typeof b === "object" && (b as { type?: unknown }).type === "text" && typeof (b as { text?: unknown }).text === "string"),
+          Boolean(
+            b &&
+              typeof b === "object" &&
+              (b as { type?: unknown }).type === "text" &&
+              typeof (b as { text?: unknown }).text === "string",
+          ),
       )
       .map((b) => b.text)
       .join("");
@@ -124,6 +175,14 @@ function deserializeStoredTurns(turns: readonly StoredTurn[]): AgentMessage[] {
   return messages;
 }
 
+export interface SuperagentModelInfo {
+  provider: string;
+  model: string;
+  api?: string;
+  baseUrl?: string;
+  contextWindow: number;
+}
+
 export interface SuperagentRunnerOptions {
   hostClient: HostRpcClient;
   workspace: string;
@@ -138,12 +197,15 @@ export interface SuperagentRunnerOptions {
   keepRecentTurns?: number;
   startNew?: boolean;
   conversationId?: string;
+  ccSwitchDbPath?: string;
   env?: NodeJS.ProcessEnv;
   onTextDelta?: (delta: string) => void;
   onToolStart?: (toolName: string, args: unknown) => void;
   onToolEnd?: (toolName: string, isError: boolean, durationMs?: number) => void;
   onL1Status?: (message: string, activeWorkers: ActiveWorkerSnapshot[]) => void;
   onL2Event?: (event: StoredOutboxEvent) => void;
+  onActivityChange?: (activeWorkers: ActiveWorkerSnapshot[]) => void;
+  onApprovalRequested?: (approval: PendingApprovalInfo) => void;
   onCompaction?: (result: CompactionResult) => void;
 }
 
@@ -166,13 +228,25 @@ export class SuperagentRunner {
   readonly store: SuperagentSessionStore;
   readonly attentionGate: AttentionGate;
   readonly workspace: string;
-  readonly contextWindow: number;
+  readonly zimoHome: string;
   readonly resumed: boolean;
+
+  contextWindow: number;
 
   private readonly hostClient: HostRpcClient;
   private readonly options: SuperagentRunnerOptions;
+  private loadedConfig: LoadedZimoConfig | undefined;
   private conversation: StoredConversation;
   private memoryBrief: string | null = null;
+  private skills: LoadedSkill[] = [];
+  private activeSkillNames = new Set<string>();
+  private extensions: LoadedExtensionsSummary = createEmptyExtensionsSummary();
+  private runtimeModel: Model<Api> | undefined;
+  private runtimeStreamFn: StreamFn | undefined;
+  private runtimeGetApiKey:
+    | ((provider: string) => Promise<string | undefined> | string | undefined)
+    | undefined;
+  private runtimeEnv: NodeJS.ProcessEnv;
   private piRunner!: PiRunner;
   private systemPromptText = "";
   private lastReportedInputTokens: number | null = null;
@@ -188,15 +262,19 @@ export class SuperagentRunner {
     this.options = options;
     this.hostClient = options.hostClient;
     this.workspace = options.workspace;
+    this.loadedConfig = options.config;
+    this.zimoHome = options.zimoHome ?? options.config?.zimoHome ?? ".";
+    this.runtimeEnv = { ...(options.env ?? process.env) };
+    this.runtimeModel = options.model;
+    this.runtimeStreamFn = options.streamFn;
+    this.runtimeGetApiKey = options.getApiKey;
     this.contextWindow =
       options.contextWindow ??
       options.model?.contextWindow ??
       options.config?.runner?.contextWindow ??
       128_000;
 
-    const dbPath =
-      options.dbPath ??
-      resolveRunnerDbPath(options.zimoHome ?? options.config?.zimoHome ?? ".");
+    const dbPath = options.dbPath ?? resolveRunnerDbPath(this.zimoHome);
     this.store = new SuperagentSessionStore(dbPath);
 
     if (options.conversationId) {
@@ -211,6 +289,10 @@ export class SuperagentRunner {
       this.conversation = this.store.createConversation(
         options.workspace,
         "1-on-1 Superagent",
+        {
+          modelProvider: options.model?.provider ?? options.config?.runner?.provider ?? null,
+          modelId: options.model?.id ?? options.config?.runner?.model ?? null,
+        },
       );
       this.resumed = false;
     } else {
@@ -224,8 +306,19 @@ export class SuperagentRunner {
       getConversationId: () => this.conversation.conversationId,
       ...(options.onL1Status ? { onL1Status: options.onL1Status } : {}),
       ...(options.onL2Event ? { onL2Event: options.onL2Event } : {}),
+      ...(options.onActivityChange ? { onActivityChange: options.onActivityChange } : {}),
+      ...(options.onApprovalRequested ? { onApprovalRequested: options.onApprovalRequested } : {}),
+      onRawEvent: (event) => {
+        void this.fireWorkerEventHooks(event);
+      },
     });
     this.attentionGate.attach(this.hostClient);
+
+    this.skills = discoverSkills({
+      workspace: this.workspace,
+      zimoHome: this.zimoHome,
+      extraDirs: this.loadedConfig?.config.skillsDirs,
+    });
 
     this.rebuildPiRunner();
   }
@@ -235,6 +328,28 @@ export class SuperagentRunner {
       return;
     }
     this.initialized = true;
+
+    await Promise.all([
+      this.refreshMemoryBrief(),
+      this.loadExtensionsInternal(),
+    ]);
+
+    this.rebuildPiRunner();
+
+    for (const handler of this.extensions.hooks.session_start) {
+      try {
+        await handler({
+          conversationId: this.conversation.conversationId,
+          workspace: this.workspace,
+          resumed: this.resumed,
+        });
+      } catch {
+        // Isolate extension hook errors.
+      }
+    }
+  }
+
+  async refreshMemoryBrief(): Promise<string | null> {
     try {
       const res = await this.hostClient.memoryGetBrief({
         scopeType: "workspace",
@@ -249,10 +364,36 @@ export class SuperagentRunner {
     } catch {
       // Non-fatal: Host may have no memory entries or run in minimal mock mode.
     }
+    return this.memoryBrief;
+  }
+
+  async reload(): Promise<{ skills: number; extensions: number; errors: number }> {
+    this.skills = discoverSkills({
+      workspace: this.workspace,
+      zimoHome: this.zimoHome,
+      extraDirs: this.loadedConfig?.config.skillsDirs,
+    });
+    const validNames = new Set(this.skills.map((s) => s.name.toLowerCase()));
+    for (const name of [...this.activeSkillNames]) {
+      if (!validNames.has(name)) {
+        this.activeSkillNames.delete(name);
+      }
+    }
+    await this.loadExtensionsInternal();
+    this.rebuildPiRunner();
+    return {
+      skills: this.skills.length,
+      extensions: this.extensions.extensions.length,
+      errors: this.extensions.errors.length,
+    };
   }
 
   getConversation(): StoredConversation {
     return this.conversation;
+  }
+
+  getActiveTurns(): StoredTurn[] {
+    return this.store.getActiveTurns(this.conversation.conversationId);
   }
 
   getToolNames(): string[] {
@@ -263,8 +404,158 @@ export class SuperagentRunner {
     return this.attentionGate.getActiveWorkers();
   }
 
+  getPendingApprovals(): PendingApprovalInfo[] {
+    return this.attentionGate.getPendingApprovals();
+  }
+
+  markApprovalResolved(approvalId: string): void {
+    this.attentionGate.resolvePendingApproval(approvalId);
+  }
+
+  getSkills(): LoadedSkill[] {
+    return [...this.skills];
+  }
+
+  getActiveSkills(): LoadedSkill[] {
+    return this.skills.filter((s) => this.activeSkillNames.has(s.name.toLowerCase()));
+  }
+
+  activateSkill(name: string): LoadedSkill | null {
+    const clean = name.trim().toLowerCase();
+    const skill = this.skills.find((s) => s.name.toLowerCase() === clean);
+    if (!skill) {
+      return null;
+    }
+    this.activeSkillNames.add(clean);
+    this.rebuildPiRunner();
+    return skill;
+  }
+
+  deactivateSkill(name: string): boolean {
+    const removed = this.activeSkillNames.delete(name.trim().toLowerCase());
+    if (removed) {
+      this.rebuildPiRunner();
+    }
+    return removed;
+  }
+
+  getExtensions(): LoadedExtensionsSummary {
+    return this.extensions;
+  }
+
+  getModelInfo(): SuperagentModelInfo {
+    const m = this.piRunner.getModel();
+    return {
+      provider: m.provider,
+      model: m.id,
+      ...(m.api ? { api: m.api } : {}),
+      ...(m.baseUrl ? { baseUrl: m.baseUrl } : {}),
+      contextWindow: this.contextWindow,
+    };
+  }
+
+  listModels(): ModelCatalogEntry[] {
+    return listAvailableModels({
+      ...(this.loadedConfig ? { loadedConfig: this.loadedConfig } : {}),
+      env: this.runtimeEnv,
+      ...(this.options.ccSwitchDbPath
+        ? { ccSwitchDbPath: this.options.ccSwitchDbPath }
+        : {}),
+    });
+  }
+
+  async switchModel(
+    target: ModelCatalogEntry | string,
+    options?: { persist?: boolean },
+  ): Promise<{
+    provider: string;
+    model: string;
+    contextWindow: number;
+    persisted: boolean;
+  }> {
+    const resolved = resolveModelChoice(target, {
+      ...(this.loadedConfig ? { loadedConfig: this.loadedConfig } : {}),
+      env: this.runtimeEnv,
+      ...(this.options.ccSwitchDbPath
+        ? { ccSwitchDbPath: this.options.ccSwitchDbPath }
+        : {}),
+    });
+
+    if (resolved.apiKey) {
+      this.runtimeEnv[resolved.rawRunner.apiKeyEnv] = resolved.apiKey;
+      this.runtimeEnv[DEFAULT_LLM_API_KEY_ENV] = resolved.apiKey;
+    }
+
+    const piRt = resolvePiProvider(resolved.runnerConfig, this.runtimeEnv);
+    this.runtimeModel = piRt.model;
+    // Keep custom injected streamFn in tests unless caller didn't supply one.
+    if (!this.options.streamFn) {
+      this.runtimeStreamFn = piRt.streamFn;
+      this.runtimeGetApiKey = piRt.getApiKey;
+    }
+    this.contextWindow =
+      resolved.rawRunner.contextWindow ?? piRt.model.contextWindow ?? 128_000;
+
+    if (this.loadedConfig) {
+      this.loadedConfig = {
+        ...this.loadedConfig,
+        runner: resolved.runnerConfig,
+        apiKeyConfigured: resolved.runnerConfig.apiKeyConfigured,
+      };
+    }
+
+    let persisted = false;
+    if (options?.persist && this.loadedConfig) {
+      initZimoConfig({
+        zimoHome: this.zimoHome,
+        env: this.runtimeEnv,
+        allowedWorkspaces: this.loadedConfig.allowedWorkspaces,
+        runner: resolved.rawRunner,
+        overwrite: true,
+      });
+      if (resolved.apiKey) {
+        upsertZimoEnvValue(this.zimoHome, DEFAULT_LLM_API_KEY_ENV, resolved.apiKey);
+      }
+      this.loadedConfig = loadZimoConfig({
+        zimoHome: this.zimoHome,
+        env: this.runtimeEnv,
+      });
+      persisted = true;
+    }
+
+    this.store.updateConversationModel(
+      this.conversation.conversationId,
+      resolved.rawRunner.provider,
+      resolved.rawRunner.model,
+    );
+    const refreshed = this.store.getConversation(this.conversation.conversationId);
+    if (refreshed) {
+      this.conversation = refreshed;
+    }
+    this.rebuildPiRunner();
+
+    return {
+      provider: resolved.rawRunner.provider,
+      model: resolved.rawRunner.model,
+      contextWindow: this.contextWindow,
+      persisted,
+    };
+  }
+
+  abort(): void {
+    this.piRunner.abort();
+  }
+
+  isStreaming(): boolean {
+    return this.piRunner.isStreaming();
+  }
+
   drainOutbox(): StoredOutboxEvent[] {
     return this.attentionGate.drainPendingL2(this.conversation.conversationId);
+  }
+
+  peekOutbox(): StoredOutboxEvent[] {
+    return this.attentionGate.peekPendingL2(this.conversation.conversationId);
   }
 
   listConversations(limit = 20): StoredConversation[] {
@@ -305,15 +596,20 @@ export class SuperagentRunner {
       }
       this.lastReportedInputTokens = null;
       this.rebuildPiRunner();
-      this.options.onCompaction?.(result);
+      this.notifyCompaction(result);
     }
     return result;
   }
 
   startNewConversation(title?: string): StoredConversation {
+    const modelInfo = this.getModelInfo();
     this.conversation = this.store.createConversation(
       this.workspace,
       title ?? "1-on-1 Superagent",
+      {
+        modelProvider: modelInfo.provider,
+        modelId: modelInfo.model,
+      },
     );
     this.lastReportedInputTokens = null;
     this.rebuildPiRunner();
@@ -331,9 +627,66 @@ export class SuperagentRunner {
     return target;
   }
 
+  forkConversation(options?: {
+    atTurnId?: number;
+    title?: string;
+  }): StoredConversation {
+    const forked = this.store.forkConversation(
+      this.conversation.conversationId,
+      options,
+    );
+    this.conversation = forked;
+    this.lastReportedInputTokens = null;
+    this.rebuildPiRunner();
+    return forked;
+  }
+
   async sendMessage(input: string): Promise<SuperagentTurnResult> {
     if (!this.initialized) {
       await this.init();
+    }
+
+    // Pre-send 0.95E hard guard so we never overflow context on long sessions.
+    const preStatus = this.getContextStatus();
+    if (preStatus.shouldHardTrim) {
+      const preCompacted = compactConversationIfNeeded(
+        this.store,
+        this.conversation.conversationId,
+        {
+          systemPromptTokens: estimateTextTokens(this.systemPromptText),
+          contextWindow: this.contextWindow,
+          lastReportedInputTokens: this.lastReportedInputTokens,
+          ...(this.options.keepRecentTurns !== undefined
+            ? { keepRecentTurns: this.options.keepRecentTurns }
+            : {}),
+          force: true,
+        },
+      );
+      if (preCompacted.compacted) {
+        const refreshed = this.store.getConversation(this.conversation.conversationId);
+        if (refreshed) {
+          this.conversation = refreshed;
+        }
+        this.lastReportedInputTokens = null;
+        this.rebuildPiRunner();
+        this.notifyCompaction(preCompacted);
+      }
+    }
+
+    // Run before_prompt extension hooks.
+    let transformedInput = input;
+    for (const handler of this.extensions.hooks.before_prompt) {
+      try {
+        const out = await handler({
+          input: transformedInput,
+          conversationId: this.conversation.conversationId,
+        });
+        if (typeof out === "string") {
+          transformedInput = out;
+        }
+      } catch {
+        // Isolate extension hook errors.
+      }
     }
 
     const drainedL2 = this.attentionGate.drainPendingL2(
@@ -346,9 +699,9 @@ export class SuperagentRunner {
             ...drainedL2.map((item) => `- ${item.summary}`),
             "",
             "[User Message]",
-            input,
+            transformedInput,
           ].join("\n")
-        : input;
+        : transformedInput;
 
     const userMessage: AgentMessage = {
       role: "user",
@@ -385,7 +738,8 @@ export class SuperagentRunner {
       });
     }
 
-    const lastAssistant = runResult.assistantMessages[runResult.assistantMessages.length - 1];
+    const lastAssistant =
+      runResult.assistantMessages[runResult.assistantMessages.length - 1];
     const reportedInput = lastAssistant?.usage?.input ?? null;
     if (reportedInput && reportedInput > 0) {
       this.lastReportedInputTokens = reportedInput;
@@ -422,7 +776,20 @@ export class SuperagentRunner {
       }
       this.lastReportedInputTokens = null;
       this.rebuildPiRunner();
-      this.options.onCompaction?.(compaction);
+      this.notifyCompaction(compaction);
+    }
+
+    for (const handler of this.extensions.hooks.after_turn) {
+      try {
+        await handler({
+          input,
+          finalText: runResult.finalText,
+          conversationId: this.conversation.conversationId,
+          durationMs: runResult.durationMs,
+        });
+      } catch {
+        // Isolate extension hook errors.
+      }
     }
 
     const contextFill = this.getContextStatus();
@@ -448,6 +815,35 @@ export class SuperagentRunner {
     this.store.close();
   }
 
+  private async loadExtensionsInternal(): Promise<void> {
+    this.extensions = await loadExtensions({
+      workspace: this.workspace,
+      zimoHome: this.zimoHome,
+      extraPaths: this.loadedConfig?.config.extensions,
+    });
+  }
+
+  private async fireWorkerEventHooks(event: TraceEvent): Promise<void> {
+    for (const handler of this.extensions.hooks.worker_event) {
+      try {
+        await handler(event);
+      } catch {
+        // Isolate extension hook errors.
+      }
+    }
+  }
+
+  private notifyCompaction(result: CompactionResult): void {
+    this.options.onCompaction?.(result);
+    for (const handler of this.extensions.hooks.compaction) {
+      try {
+        void handler(result);
+      } catch {
+        // Isolate extension hook errors.
+      }
+    }
+  }
+
   private rebuildPiRunner(): void {
     const activeTurns = this.store.getActiveTurns(this.conversation.conversationId);
     const initialMessages = deserializeStoredTurns(activeTurns);
@@ -455,18 +851,29 @@ export class SuperagentRunner {
       defaultWorkspace: this.workspace,
       memoryBrief: this.memoryBrief,
       summaryCheckpoint: this.conversation.summaryCheckpoint,
+      skills: this.skills,
+      activeSkills: this.getActiveSkills(),
+      extensionSections: this.extensions.promptSections,
     });
+
+    const { effectiveEnv } = resolveEffectiveZimoEnv(
+      this.zimoHome,
+      this.runtimeEnv,
+    );
 
     this.piRunner = new PiRunner({
       hostClient: this.hostClient,
-      ...(this.options.config ? { config: this.options.config } : {}),
-      ...(this.options.model ? { model: this.options.model } : {}),
-      ...(this.options.streamFn ? { streamFn: this.options.streamFn } : {}),
-      ...(this.options.getApiKey ? { getApiKey: this.options.getApiKey } : {}),
-      ...(this.options.env ? { env: this.options.env } : {}),
+      ...(this.loadedConfig ? { config: this.loadedConfig } : {}),
+      ...(this.runtimeModel ? { model: this.runtimeModel } : {}),
+      ...(this.runtimeStreamFn ? { streamFn: this.runtimeStreamFn } : {}),
+      ...(this.runtimeGetApiKey ? { getApiKey: this.runtimeGetApiKey } : {}),
+      env: effectiveEnv,
       defaultWorkspace: this.workspace,
       systemPrompt: this.systemPromptText,
       enableMemoryTools: true,
+      ...(this.extensions.tools.length > 0
+        ? { extraTools: this.extensions.tools }
+        : {}),
       initialMessages,
       sessionId: this.conversation.conversationId,
       ...(this.options.maxTurns !== undefined
@@ -478,9 +885,14 @@ export class SuperagentRunner {
 
   private handleAgentEvent(event: AgentEvent): void {
     if (event.type === "message_update") {
-      const ae = (event as { assistantMessageEvent?: { type?: string; delta?: string } })
-        .assistantMessageEvent;
-      if (ae?.type === "text_delta" && typeof ae.delta === "string" && ae.delta.length > 0) {
+      const ae = (
+        event as { assistantMessageEvent?: { type?: string; delta?: string } }
+      ).assistantMessageEvent;
+      if (
+        ae?.type === "text_delta" &&
+        typeof ae.delta === "string" &&
+        ae.delta.length > 0
+      ) {
         this.streamedDuringTurn = true;
         this.options.onTextDelta?.(ae.delta);
       }

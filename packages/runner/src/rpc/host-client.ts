@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -177,6 +178,20 @@ export function isHarmlessHostStderrLine(line: string): boolean {
 }
 
 export function resolveDefaultHostScriptPath(): string {
+  try {
+    const req = createRequire(import.meta.url);
+    const pkgJsonPath = req.resolve("@zimo/host/package.json");
+    const installedHostBin = path.resolve(
+      path.dirname(pkgJsonPath),
+      "dist/bin/zimo-host.js",
+    );
+    if (fs.existsSync(installedHostBin)) {
+      return installedHostBin;
+    }
+  } catch {
+    // Fall back to monorepo relative lookup when running from source/workspace.
+  }
+
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
     path.resolve(currentDir, "../../../host/dist/bin/zimo-host.js"),

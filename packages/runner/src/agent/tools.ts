@@ -49,6 +49,11 @@ const NON_TERMINAL_STATUSES: ReadonlySet<ExecutionStatus> = new Set([
 export interface BuildRunnerToolsOptions {
   enableMemoryTools?: boolean;
   /**
+   * Optional extension-registered tools. Must NOT collide with built-in tools
+   * or any CLI-only RPC method (e.g. `decide_approval`).
+   */
+  extraTools?: readonly AgentTool<any>[];
+  /**
    * When true (default), `dispatch_task` and `message_worker` wait for the
    * Host's async `worker.finished` event before returning unless the tool call
    * explicitly passes `wait: false`. Prevents tight LLM polling loops.
@@ -637,13 +642,16 @@ export function buildRunnerTools(
   ];
 
   if (options.enableMemoryTools === true) tools.push(...recallTools(client));
+  if (options.extraTools && options.extraTools.length > 0) {
+    tools.push(...options.extraTools);
+  }
   assertRunnerToolBoundary(tools, options);
   return tools;
 }
 
 export function assertRunnerToolBoundary(
   tools: readonly AgentTool<any>[],
-  options?: Pick<BuildRunnerToolsOptions, "enableMemoryTools">,
+  options?: Pick<BuildRunnerToolsOptions, "enableMemoryTools" | "extraTools">,
 ): void {
   const actualNames = tools.map((tool) => tool.name);
   const expectedSet = new Set<string>(RUNNER_TOOL_METHODS);
@@ -651,6 +659,22 @@ export function assertRunnerToolBoundary(
     for (const name of RECALL_METHODS) expectedSet.add(name);
   }
   const forbiddenSet = new Set<string>(CLI_ONLY_RPC_METHODS);
+
+  if (options?.extraTools && options.extraTools.length > 0) {
+    for (const extTool of options.extraTools) {
+      if (forbiddenSet.has(extTool.name)) {
+        throw new Error(
+          `Security boundary violation: CLI-only RPC method "${extTool.name}" MUST NOT be registered as an extension tool`,
+        );
+      }
+      if (expectedSet.has(extTool.name)) {
+        throw new Error(
+          `Security boundary violation: extension tool "${extTool.name}" collides with a built-in tool`,
+        );
+      }
+      expectedSet.add(extTool.name);
+    }
+  }
 
   for (const name of actualNames) {
     if (forbiddenSet.has(name)) {

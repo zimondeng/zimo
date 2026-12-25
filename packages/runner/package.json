@@ -1,8 +1,18 @@
 {
   "name": "@zimo/runner",
   "version": "0.1.0",
-  "private": true,
+  "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
@@ -23,6 +33,8 @@
     "@earendil-works/pi-agent-core": "^1.11.0",
     "@earendil-works/pi-ai": "^1.11.0",
     "@earendil-works/pi-schema": "^1.11.0",
+    "@earendil-works/pi-tui": "^1.11.0",
+    "@zimo/host": "workspace:*",
     "@zimo/protocol": "workspace:*",
     "zod": "^4.6.7"
   }

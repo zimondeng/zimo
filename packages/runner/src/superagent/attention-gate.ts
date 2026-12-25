@@ -23,8 +23,19 @@ export interface ActiveWorkerSnapshot {
   status: string;
   startedAt: string;
   lastActivityAt: string;
+  lastActivity?: string | null;
+  lastPermission?: string | null;
   progressChunks: number;
   progressBytes: number;
+}
+
+export interface PendingApprovalInfo {
+  approvalId: string;
+  taskId: string | null;
+  planVersion: number | null;
+  planPath: string | null;
+  summary: string | null;
+  createdAt: string;
 }
 
 export interface ClassifiedAttentionEvent {
@@ -235,6 +246,9 @@ export interface AttentionGateOptions {
   getConversationId: () => string;
   onL1Status?: (message: string, activeWorkers: ActiveWorkerSnapshot[]) => void;
   onL2Event?: (event: StoredOutboxEvent) => void;
+  onActivityChange?: (activeWorkers: ActiveWorkerSnapshot[]) => void;
+  onApprovalRequested?: (approval: PendingApprovalInfo) => void;
+  onRawEvent?: (event: TraceEvent) => void;
 }
 
 export class AttentionGate {
@@ -245,7 +259,11 @@ export class AttentionGate {
     activeWorkers: ActiveWorkerSnapshot[],
   ) => void;
   private readonly onL2Event?: (event: StoredOutboxEvent) => void;
+  private readonly onActivityChange?: (activeWorkers: ActiveWorkerSnapshot[]) => void;
+  private readonly onApprovalRequested?: (approval: PendingApprovalInfo) => void;
+  private readonly onRawEvent?: (event: TraceEvent) => void;
   private readonly activeWorkers = new Map<string, ActiveWorkerSnapshot>();
+  private readonly pendingApprovals = new Map<string, PendingApprovalInfo>();
   private unsubscribe: (() => void) | null = null;
 
   constructor(options: AttentionGateOptions) {
@@ -253,6 +271,9 @@ export class AttentionGate {
     this.getConversationId = options.getConversationId;
     this.onL1Status = options.onL1Status;
     this.onL2Event = options.onL2Event;
+    this.onActivityChange = options.onActivityChange;
+    this.onApprovalRequested = options.onApprovalRequested;
+    this.onRawEvent = options.onRawEvent;
   }
 
   attach(hostClient: HostRpcClient): void {
@@ -273,6 +294,19 @@ export class AttentionGate {
     return Array.from(this.activeWorkers.values());
   }
 
+  getPendingApprovals(): PendingApprovalInfo[] {
+    return Array.from(this.pendingApprovals.values());
+  }
+
+  resolvePendingApproval(approvalId: string): void {
+    this.pendingApprovals.delete(approvalId);
+  }
+
+  peekPendingL2(conversationId?: string): StoredOutboxEvent[] {
+    const cid = conversationId ?? this.getConversationId();
+    return this.store.listUndeliveredOutbox(cid, 20);
+  }
+
   drainPendingL2(conversationId?: string): StoredOutboxEvent[] {
     const cid = conversationId ?? this.getConversationId();
     const pending = this.store.listUndeliveredOutbox(cid, 20);
@@ -291,6 +325,7 @@ export class AttentionGate {
     const classified = classifyHostEvent(event);
     const dispatchId = classified.dispatchId;
     const payload = event.payload ?? {};
+    let activityChanged = false;
 
     if (event.eventType === "worker.started" && dispatchId) {
       this.activeWorkers.set(dispatchId, {
@@ -302,21 +337,64 @@ export class AttentionGate {
         status: event.status ?? "RUNNING",
         startedAt: event.timestamp,
         lastActivityAt: event.timestamp,
+        lastActivity: "starting",
+        lastPermission: null,
         progressChunks: 0,
         progressBytes: 0,
       });
+      activityChanged = true;
     } else if (event.eventType === "worker.progress" && dispatchId) {
       const existing = this.activeWorkers.get(dispatchId);
       const chunkBytes =
         asNumber(payload["bytes"]) ?? asString(payload["chunk"])?.length ?? 0;
+      const activityTitle =
+        asString(payload["title"]) ?? asString(payload["kind"]);
       if (existing) {
         existing.lastActivityAt = event.timestamp;
+        if (activityTitle) {
+          existing.lastActivity = activityTitle;
+        }
         existing.progressChunks += 1;
         existing.progressBytes += Math.max(0, Math.round(chunkBytes));
+        activityChanged = true;
+      }
+    } else if (event.eventType === "permission.decided" && dispatchId) {
+      const existing = this.activeWorkers.get(dispatchId);
+      if (existing) {
+        const allowed = payload["allowed"] === true;
+        const label = asString(payload["title"]) ?? asString(payload["reason"]);
+        existing.lastPermission = `${allowed ? "allow" : "deny"}${label ? `: ${label}` : ""}`;
+        existing.lastActivityAt = event.timestamp;
+        activityChanged = true;
       }
     } else if (event.eventType === "worker.finished" && dispatchId) {
       this.activeWorkers.delete(dispatchId);
+      activityChanged = true;
+    } else if (event.eventType === "approval.requested") {
+      const approvalId = asString(payload["approvalId"]);
+      if (approvalId) {
+        const info: PendingApprovalInfo = {
+          approvalId,
+          taskId: classified.taskId,
+          planVersion: asNumber(payload["planVersion"]),
+          planPath: asString(payload["planPath"]),
+          summary: asString(payload["summary"]),
+          createdAt: event.timestamp,
+        };
+        this.pendingApprovals.set(approvalId, info);
+        this.onApprovalRequested?.(info);
+      }
+    } else if (event.eventType === "approval.decided") {
+      const approvalId = asString(payload["approvalId"]);
+      if (approvalId) {
+        this.pendingApprovals.delete(approvalId);
+      }
     }
+
+    if (activityChanged) {
+      this.onActivityChange?.(this.getActiveWorkers());
+    }
+    this.onRawEvent?.(event);
 
     if (classified.level === "L1") {
       this.onL1Status?.(classified.summary, this.getActiveWorkers());

@@ -11,7 +11,9 @@
     "typecheck": "tsc -b && pnpm -r --if-present run typecheck",
     "test": "pnpm -r --filter \"./packages/protocol\" --filter \"./packages/host\" --filter \"./packages/runner\" --filter \"./fixtures/sample-ts-repo\" --if-present run test",
     "evals": "pnpm --filter @zimo/evals run evals",
-    "evals:live": "pnpm --filter @zimo/evals run evals:live"
+    "evals:live": "pnpm --filter @zimo/evals run evals:live",
+    "zimo": "node packages/runner/dist/bin/zimo.js",
+    "link:global": "pnpm build && pnpm --filter @zimo/runner link --global"
   },
   "devDependencies": {
     "@types/node": "^24.19.5",

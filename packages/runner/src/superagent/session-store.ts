@@ -7,6 +7,10 @@ export interface StoredConversation {
   conversationId: string;
   workspace: string;
   title: string | null;
+  parentConversationId: string | null;
+  forkedFromTurnId: number | null;
+  modelProvider: string | null;
+  modelId: string | null;
   summaryCheckpoint: string | null;
   checkpointBeforeTurnId: number;
   totalInputTokens: number;
@@ -128,6 +132,14 @@ function mapConversation(row: RawRow): StoredConversation {
     conversationId: asString(row.conversation_id),
     workspace: asString(row.workspace),
     title: asNullableString(row.title),
+    parentConversationId: asNullableString(row.parent_conversation_id),
+    forkedFromTurnId:
+      typeof row.forked_from_turn_id === "number" &&
+      Number.isFinite(row.forked_from_turn_id)
+        ? row.forked_from_turn_id
+        : null,
+    modelProvider: asNullableString(row.model_provider),
+    modelId: asNullableString(row.model_id),
     summaryCheckpoint: asNullableString(row.summary_checkpoint),
     checkpointBeforeTurnId: asNumber(row.checkpoint_before_turn_id),
     totalInputTokens: asNumber(row.total_input_tokens),
@@ -193,6 +205,25 @@ export class SuperagentSessionStore {
     }
     this.db.exec("PRAGMA synchronous = NORMAL;");
     this.db.exec(RUNNER_SQLITE_DDL);
+    this.runMigrations();
+  }
+
+  private runMigrations(): void {
+    const columns = this.db
+      .prepare("PRAGMA table_info(conversations)")
+      .all() as Array<{ name?: unknown }>;
+    const existing = new Set(columns.map((c) => String(c.name ?? "")));
+    const additions: Array<[string, string]> = [
+      ["parent_conversation_id", "TEXT"],
+      ["forked_from_turn_id", "INTEGER"],
+      ["model_provider", "TEXT"],
+      ["model_id", "TEXT"],
+    ];
+    for (const [col, type] of additions) {
+      if (!existing.has(col)) {
+        this.db.exec(`ALTER TABLE conversations ADD COLUMN ${col} ${type};`);
+      }
+    }
   }
 
   getOrCreateDefaultConversation(workspace: string): {
@@ -217,24 +248,198 @@ export class SuperagentSessionStore {
     };
   }
 
-  createConversation(workspace: string, title?: string): StoredConversation {
+  createConversation(
+    workspace: string,
+    title?: string,
+    options?: {
+      parentConversationId?: string | null;
+      forkedFromTurnId?: number | null;
+      modelProvider?: string | null;
+      modelId?: string | null;
+    },
+  ): StoredConversation {
     const wsKey = normalizeWorkspaceKey(workspace);
     const now = new Date().toISOString();
     const conversationId = generateConversationId();
     this.db
       .prepare(
         `INSERT INTO conversations (
-           conversation_id, workspace, title, summary_checkpoint,
-           checkpoint_before_turn_id, total_input_tokens, total_output_tokens,
+           conversation_id, workspace, title,
+           parent_conversation_id, forked_from_turn_id,
+           model_provider, model_id,
+           summary_checkpoint, checkpoint_before_turn_id,
+           total_input_tokens, total_output_tokens,
            created_at, updated_at
-         ) VALUES (?, ?, ?, NULL, 0, 0, 0, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, 0, ?, ?)`,
       )
-      .run(conversationId, wsKey, title ?? null, now, now);
+      .run(
+        conversationId,
+        wsKey,
+        title ?? null,
+        options?.parentConversationId ?? null,
+        options?.forkedFromTurnId ?? null,
+        options?.modelProvider ?? null,
+        options?.modelId ?? null,
+        now,
+        now,
+      );
     const created = this.getConversation(conversationId);
     if (!created) {
       throw new Error(`Failed to read newly created conversation ${conversationId}`);
     }
     return created;
+  }
+
+  forkConversation(
+    sourceConversationId: string,
+    options?: { atTurnId?: number; title?: string },
+  ): StoredConversation {
+    const source = this.getConversation(sourceConversationId);
+    if (!source) {
+      throw new Error(`Conversation not found: ${sourceConversationId}`);
+    }
+
+    const sourceTurns = this.db
+      .prepare(
+        options?.atTurnId !== undefined
+          ? `SELECT * FROM conversation_turns
+             WHERE conversation_id = ? AND id <= ?
+             ORDER BY id ASC`
+          : `SELECT * FROM conversation_turns
+             WHERE conversation_id = ?
+             ORDER BY id ASC`,
+      )
+      .all(
+        ...(options?.atTurnId !== undefined
+          ? [sourceConversationId, options.atTurnId]
+          : [sourceConversationId]),
+      ) as RawRow[];
+
+    const mappedTurns = sourceTurns.map(mapTurn);
+    const lastTurnId =
+      mappedTurns.length > 0
+        ? mappedTurns[mappedTurns.length - 1]!.id
+        : (options?.atTurnId ?? null);
+
+    if (options?.atTurnId !== undefined && mappedTurns.length === 0) {
+      throw new Error(
+        `Turn ${options.atTurnId} not found in conversation ${sourceConversationId}`,
+      );
+    }
+
+    const forkTitle =
+      options?.title?.trim() ||
+      `Fork of ${source.title || source.conversationId.slice(0, 12)}`;
+    const now = new Date().toISOString();
+    const forkId = generateConversationId();
+
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO conversations (
+             conversation_id, workspace, title,
+             parent_conversation_id, forked_from_turn_id,
+             model_provider, model_id,
+             summary_checkpoint, checkpoint_before_turn_id,
+             total_input_tokens, total_output_tokens,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, 0, ?, ?)`,
+        )
+        .run(
+          forkId,
+          source.workspace,
+          forkTitle,
+          source.conversationId,
+          lastTurnId,
+          source.modelProvider,
+          source.modelId,
+          now,
+          now,
+        );
+
+      const insertTurnStmt = this.db.prepare(
+        `INSERT INTO conversation_turns (
+           conversation_id, role, content, message_json, est_tokens, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+
+      let remappedCheckpointBeforeId = 0;
+      const shouldKeepCheckpoint =
+        source.summaryCheckpoint !== null &&
+        source.checkpointBeforeTurnId > 0 &&
+        lastTurnId !== null &&
+        lastTurnId >= source.checkpointBeforeTurnId;
+
+      for (const turn of mappedTurns) {
+        const info = insertTurnStmt.run(
+          forkId,
+          turn.role,
+          turn.content,
+          turn.messageJson,
+          turn.estTokens,
+          turn.createdAt,
+        );
+        if (shouldKeepCheckpoint && turn.id <= source.checkpointBeforeTurnId) {
+          remappedCheckpointBeforeId = Number(info.lastInsertRowid);
+        }
+      }
+
+      if (shouldKeepCheckpoint && remappedCheckpointBeforeId > 0 && source.summaryCheckpoint) {
+        this.db
+          .prepare(
+            `UPDATE conversations
+             SET summary_checkpoint = ?, checkpoint_before_turn_id = ?, updated_at = ?
+             WHERE conversation_id = ?`,
+          )
+          .run(source.summaryCheckpoint, remappedCheckpointBeforeId, now, forkId);
+      }
+
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {
+        // Ignore rollback failure.
+      }
+      throw err;
+    }
+
+    const created = this.getConversation(forkId);
+    if (!created) {
+      throw new Error(`Failed to read forked conversation ${forkId}`);
+    }
+    return created;
+  }
+
+  updateConversationModel(
+    conversationId: string,
+    provider: string,
+    model: string,
+  ): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE conversations
+         SET model_provider = ?, model_id = ?, updated_at = ?
+         WHERE conversation_id = ?`,
+      )
+      .run(provider, model, now, conversationId);
+  }
+
+  listUserTurns(conversationId: string, limit = 50): StoredTurn[] {
+    const safeLimit = Math.max(1, Math.min(500, Math.round(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (
+           SELECT * FROM conversation_turns
+           WHERE conversation_id = ? AND role = 'user'
+           ORDER BY id DESC
+           LIMIT ?
+         ) sub ORDER BY id ASC`,
+      )
+      .all(conversationId, safeLimit) as RawRow[];
+    return rows.map(mapTurn);
   }
 
   getConversation(conversationId: string): StoredConversation | null {

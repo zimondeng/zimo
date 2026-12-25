@@ -54,6 +54,7 @@ export interface PiRunnerOptions {
   defaultWorkspace?: string;
   systemPrompt?: string;
   enableMemoryTools?: boolean;
+  extraTools?: readonly AgentTool<any>[];
   memoryBrief?: string;
   maxTurns?: number;
   toolExecution?: "parallel" | "sequential";
@@ -168,6 +169,9 @@ export class PiRunner {
 
     this.tools = buildRunnerTools(options.hostClient, {
       enableMemoryTools: options.enableMemoryTools === true,
+      ...(options.extraTools && options.extraTools.length > 0
+        ? { extraTools: options.extraTools }
+        : {}),
       ...(options.awaitDispatch !== undefined
         ? { awaitDispatch: options.awaitDispatch }
         : {}),

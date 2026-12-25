@@ -10,5 +10,7 @@ export * from "./agent/tools.js";
 export * from "./agent/provider.js";
 export * from "./agent/pi-runner.js";
 export * from "./superagent/index.js";
+export * from "./tui/index.js";
+export * from "./cli/init-wizard.js";
 export * from "./cli/direct-orchestrator.js";
 export * from "./cli/zimo.js";

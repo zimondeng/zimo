@@ -1,8 +1,17 @@
 {
   "name": "@zimo/protocol",
   "version": "0.1.0",
-  "private": true,
+  "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {

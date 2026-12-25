@@ -26,9 +26,16 @@ Zimo separates the **control plane** from the **interactive 1-on-1 coordinator**
    - `SuperagentRunner` uses a non-privileged `HostClient(false)` with **12 tools** (8 orchestration + 4 read-only memory recall).
    - Human approval (`/approve` / `/reject` in chat or `zimo approve` / `zimo reject`) always runs via a separate one-shot privileged CLI `HostClient(true)`.
 
-## Configuring a Real LLM via CC Switch
+## Configuring a Real LLM & Launching the TUI
 
-Zimo reads `~/.cc-switch/cc-switch.db` **read-only**, displays redacted summaries only, writes non-secret provider metadata (`provider`, `model`, `api`, `baseUrl`, `contextWindow`, `apiKeyEnv`) to `~/.zimo/config.json`, and writes `ZIMO_LLM_API_KEY` exclusively to `~/.zimo/.env` (never to `config.json`, stdout, or git).
+Run the interactive setup wizard (auto-detects local `~/.cc-switch/cc-switch.db`, asks whether to reuse a CC Switch model or manually enter a provider, and saves secrets exclusively to `~/.zimo/.env`):
+
+```powershell
+zimo init
+zimo        # Launches the streaming @earendil-works/pi-tui interface
+```
+
+For non-interactive setup, Zimo reads `~/.cc-switch/cc-switch.db` **read-only**, displays redacted summaries only, writes non-secret provider metadata (`provider`, `model`, `api`, `baseUrl`, `contextWindow`, `apiKeyEnv`) to `~/.zimo/config.json`, and writes `ZIMO_LLM_API_KEY` exclusively to `~/.zimo/.env` (never to `config.json`, stdout, or git).
 
 ```powershell
 # List available providers (keys redacted)
@@ -40,10 +47,12 @@ zimo init --from-ccswitch --ccswitch-app pi --ccswitch-provider Z1m0n --model gp
 # Verify config, Host, token-optimizer, and workers
 zimo doctor
 
-# Start the persistent 1-on-1 Superagent
-zimo chat --workspace e:\work_space\zimo
+# Launch the persistent 1-on-1 Superagent TUI (bare `zimo`, `zimo chat`, `zimo tui`, or `zimo --plain`)
+zimo --workspace e:\work_space\zimo
 ```
 
-## Interactive Slash Commands
+## Interactive Slash Commands & Shortcuts
 
-`/help`, `/workers`, `/tasks [runId]`, `/status [taskId]`, `/inbox`, `/usage`, `/memory <query>`, `/context`, `/compact`, `/new [title]`, `/sessions`, `/resume <conversationId>`, `/approve <approvalId> [msg]`, `/reject <approvalId> [msg]`, `/cancel <taskId>`, `/quit`.
+Commands: `/help`, `/model [id]`, `/fork [title]`, `/sessions`, `/resume <conversationId>`, `/new [title]`, `/skills`, `/skill:<name>`, `/extensions`, `/reload`, `/workers`, `/tasks [runId]`, `/status [taskId]`, `/inbox`, `/usage`, `/memory <query>`, `/brief`, `/context`, `/compact`, `/approve <approvalId> [msg]`, `/reject <approvalId> [msg]`, `/cancel <taskId>`, `/quit`.
+
+TUI shortcuts: `Ctrl+P` / `Alt+M` (model switcher), `Alt+F` (fork picker), `Ctrl+S` / `Alt+S` (sessions switcher), `Ctrl+O` / `Alt+A` (approval overlay), `Esc` (abort streaming turn), `Ctrl+C` (abort or exit).

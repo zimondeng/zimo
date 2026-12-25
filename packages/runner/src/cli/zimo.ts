@@ -44,6 +44,8 @@ import {
   SOFT_COMPACT_RATIO,
   SuperagentRunner,
 } from "../superagent/index.js";
+import { runZimoTui } from "../tui/index.js";
+import { runInitWizard } from "./init-wizard.js";
 import {
   HostClient,
   type HostClientOptions,
@@ -105,6 +107,7 @@ const VALUE_FLAGS = new Set([
   "constraint",
   "acceptance",
   "host-cmd",
+  "session",
   "layer", "kind", "category", "status", "entry", "session", "from-seq", "to-seq",
   "order", "max-chars", "scope", "scope-id", "slug", "title", "body", "body-file",
   "source", "tag", "superseded-by", "key", "value", "expires-at", "param", "max-rows",
@@ -167,12 +170,12 @@ function printHelp(write: (s: string) => void): void {
       "zimo — Local CLI for Zimo Agent Orchestration",
       "",
       "Usage:",
-      "  zimo init [--workspace <dir>] [--provider <name>] [--model <id>] [--api <openai-completions|openai-responses|anthropic-messages>] [--context-window <n>] [--base-url <url>] [--api-key-env <ENV>] [--overwrite] [--json]",
+      "  zimo [--workspace <dir>] [--new] [--session <conversationId>] [--plain]   Launch streaming Pi-TUI (default)",
+      "  zimo init [--interactive] [--workspace <dir>] [--provider <name>] [--model <id>] [--api <openai-completions|openai-responses|anthropic-messages>] [--context-window <n>] [--base-url <url>] [--api-key-env <ENV>] [--overwrite] [--json]",
       "  zimo init --list-ccswitch [--ccswitch-app <pi|claude|codex>] [--ccswitch-db <path>] [--json]",
       "  zimo init --from-ccswitch [--ccswitch-app <pi|claude|codex>] [--ccswitch-provider <id>] [--model <id>] [--ccswitch-db <path>] [--workspace <dir>] [--overwrite] [--json]",
       "  zimo doctor [--zimo-home <dir>] [--json]",
-      "  zimo chat [--workspace <dir>] [--new] [--session <conversationId>] [--zimo-home <dir>]",
-      "  zimo superagent [--workspace <dir>] [--new] [--session <conversationId>] [--zimo-home <dir>]",
+      "  zimo chat|superagent|tui [--workspace <dir>] [--new] [--session <conversationId>] [--plain] [--zimo-home <dir>]",
       '  zimo run "<prompt>" --workspace <dir> [--no-plan] [--worker <agy|codex|claude|grok>] [--role <role>] [--workflow <plan-then-code|single|parallel>] [--prompt-file <path>] [--plan-file <spec.json>] [--direct] [--json]',
       "  zimo run --direct --continue-task <taskId> --approval <approvalId> --workspace <dir>",
       "  zimo status [taskId] [--run <runId>] [--limit <n>] [--json]",
@@ -373,7 +376,7 @@ export async function runZimoCli(
     stderr.write(text);
   };
 
-  if (argv.length === 0 || argv[0] === "-h" || argv[0] === "--help" || argv[0] === "help") {
+  if (argv[0] === "-h" || argv[0] === "--help" || argv[0] === "help") {
     printHelp(writeOut);
     return 0;
   }
@@ -386,20 +389,50 @@ export async function runZimoCli(
     return 2;
   }
 
-  const command = parsed.positionals[0];
-  const restArgs = parsed.positionals.slice(1);
-  const jsonOutput = parsed.booleans.has("json");
-
-  if (!command || parsed.booleans.has("help")) {
+  if (parsed.booleans.has("help")) {
     printHelp(writeOut);
     return 0;
   }
 
+  const command = parsed.positionals[0] ?? "chat";
+  const restArgs = parsed.positionals.slice(1);
+  const jsonOutput = parsed.booleans.has("json");
+
   const zimoHomeFlag = getFlag(parsed, "zimo-home");
   const extraAllowedWorkspaces = getFlagAll(parsed, "allowed-workspace");
 
-  // `init` writes <zimoHome>/config.json (never stores plaintext secrets) without spawning Host.
+  // `init` runs interactive CC Switch / manual wizard on TTY when no explicit non-interactive flags are passed.
   if (command === "init") {
+    const stdinStream = (deps.stdin ?? process.stdin) as NodeJS.ReadableStream & {
+      isTTY?: boolean;
+    };
+    const hasNonInteractiveFlag =
+      jsonOutput ||
+      parsed.booleans.has("list-ccswitch") ||
+      parsed.booleans.has("from-ccswitch") ||
+      parsed.flags.has("provider") ||
+      parsed.flags.has("model") ||
+      parsed.flags.has("ccswitch-provider") ||
+      parsed.flags.has("base-url");
+    const shouldWizard =
+      !hasNonInteractiveFlag &&
+      (parsed.booleans.has("interactive") || Boolean(stdinStream.isTTY));
+
+    if (shouldWizard) {
+      const zimoHome = resolveZimoHome(zimoHomeFlag, env);
+      const defaultWorkspace = path.resolve(getFlag(parsed, "workspace") ?? cwd());
+      const ccSwitchDbPath = getFlag(parsed, "ccswitch-db")?.trim();
+      await runInitWizard({
+        zimoHome,
+        defaultWorkspace,
+        ...(ccSwitchDbPath ? { ccSwitchDbPath } : {}),
+        env,
+        stdin: stdinStream,
+        stdout,
+        stderr,
+      });
+      return 0;
+    }
     return handleInit(parsed, env, cwd, jsonOutput, writeOut, writeErr);
   }
 
@@ -549,8 +582,8 @@ export async function runZimoCli(
 
       case "chat":
       case "superagent":
+      case "tui":
         return await handleChat(
-          makeHostClient,
           loadedConfig,
           parsed,
           deps,
@@ -1555,8 +1588,7 @@ function formatParallelResult(
 }
 
 async function handleChat(
-  makeHostClient: (privilegedCli: boolean) => HostRpcClient,
-  loadedConfig: LoadedZimoConfig,
+  initialConfig: LoadedZimoConfig,
   parsed: ParsedArgs,
   deps: ZimoCliDependencies,
   env: NodeJS.ProcessEnv,
@@ -1567,19 +1599,112 @@ async function handleChat(
   const workspace = path.resolve(getFlag(parsed, "workspace") ?? cwd());
   const startNew = parsed.booleans.has("new");
   const resumeSessionId = getFlag(parsed, "session")?.trim();
+  const forcePlain = parsed.booleans.has("plain");
+  const ccSwitchDbPath = getFlag(parsed, "ccswitch-db")?.trim();
+
+  const stdinStream = (deps.stdin ?? process.stdin) as NodeJS.ReadableStream & {
+    isTTY?: boolean;
+  };
+  const stdoutStream = (deps.stdout ?? process.stdout) as Pick<
+    NodeJS.WriteStream,
+    "write"
+  > & { isTTY?: boolean };
+  const isTty = Boolean(stdinStream.isTTY);
+  const canUseTui = isTty && Boolean(stdoutStream.isTTY) && !forcePlain;
+
+  let loadedConfig = initialConfig;
+  let effectiveEnv = env;
+
+  if (!loadedConfig.runner && canUseTui) {
+    const promptRl = readline.createInterface({
+      input: stdinStream,
+      output: stdoutStream as NodeJS.WritableStream,
+    });
+    let answer = "";
+    try {
+      answer = (
+        await promptRl.question(
+          "未检测到已配置的模型，是否现在运行初始化向导（支持自动检测 CC Switch）？[Y/n]: ",
+        )
+      )
+        .trim()
+        .toLowerCase();
+    } catch {
+      answer = "n";
+    } finally {
+      promptRl.close();
+    }
+    if (answer === "" || answer === "y" || answer === "yes") {
+      await runInitWizard({
+        zimoHome: loadedConfig.zimoHome,
+        defaultWorkspace: workspace,
+        ...(ccSwitchDbPath ? { ccSwitchDbPath } : {}),
+        env,
+        stdin: stdinStream,
+        stdout: stdoutStream,
+        stderr: deps.stderr ?? process.stderr,
+      });
+      loadedConfig = loadZimoConfig({
+        zimoHome: loadedConfig.zimoHome,
+        env,
+        extraAllowedWorkspaces: getFlagAll(parsed, "allowed-workspace"),
+      });
+      effectiveEnv = resolveEffectiveZimoEnv(
+        loadedConfig.zimoHome,
+        env,
+      ).effectiveEnv;
+    }
+  }
+
+  // Ensure the active workspace is authorized for this interactive session.
+  const normalizedWsKey =
+    process.platform === "win32" ? workspace.toLowerCase() : workspace;
+  const hasWs = loadedConfig.allowedWorkspaces.some(
+    (w) =>
+      (process.platform === "win32" ? path.resolve(w).toLowerCase() : path.resolve(w)) ===
+      normalizedWsKey,
+  );
+  const sessionConfig: LoadedZimoConfig = hasWs
+    ? loadedConfig
+    : {
+        ...loadedConfig,
+        allowedWorkspaces: [...loadedConfig.allowedWorkspaces, workspace],
+      };
+
+  const makeHostClient = createClientFactory(deps, sessionConfig, parsed);
   const client = makeHostClient(false);
+
+  if (canUseTui && sessionConfig.runner) {
+    try {
+      return await runZimoTui({
+        hostClient: client,
+        makePrivilegedClient: () => makeHostClient(true),
+        loadedConfig: sessionConfig,
+        workspace,
+        startNew,
+        ...(resumeSessionId ? { conversationId: resumeSessionId } : {}),
+        env: effectiveEnv,
+        ...(ccSwitchDbPath ? { runnerOverrides: { ccSwitchDbPath } } : {}),
+      });
+    } finally {
+      await client.close();
+    }
+  }
+
   let superagent: SuperagentRunner | null = null;
   let lastStreamEndedWithNewline = true;
+  const shownL2Ids = new Set<number>();
 
-  if (loadedConfig.runner) {
+  if (sessionConfig.runner) {
     superagent = new SuperagentRunner({
       hostClient: client,
-      config: loadedConfig,
-      zimoHome: loadedConfig.zimoHome,
+      config: sessionConfig,
+      zimoHome: sessionConfig.zimoHome,
       workspace,
       startNew,
       ...(resumeSessionId ? { conversationId: resumeSessionId } : {}),
-      env,
+      ...(ccSwitchDbPath ? { ccSwitchDbPath } : {}),
+      env: effectiveEnv,
       onTextDelta: (delta) => {
         writeOut(delta);
         lastStreamEndedWithNewline = delta.endsWith("\n");
@@ -1600,10 +1725,6 @@ async function handleChat(
     await superagent.init();
   }
 
-  const stdinStream = (deps.stdin ?? process.stdin) as NodeJS.ReadableStream & {
-    isTTY?: boolean;
-  };
-  const isTty = Boolean(stdinStream.isTTY);
   const rl = readline.createInterface({
     input: stdinStream,
     output: (deps.stdout ?? process.stdout) as NodeJS.WritableStream,
@@ -1614,15 +1735,15 @@ async function handleChat(
   if (superagent) {
     const conv = superagent.getConversation();
     const fill = superagent.getContextStatus();
-    const r = loadedConfig.runner!;
+    const r = sessionConfig.runner!;
     bannerLines.push(
       `  Session: ${conv.conversationId} (${superagent.resumed ? "resumed" : "new"})`,
       `  LLM:     ${r.provider}/${r.model}${r.api ? ` [${r.api}]` : ""} ctx=${fill.contextWindow} fill=${Math.round(fill.fillRatio * 100)}%`,
-      `  Tools:   12 (8 orchestration + 4 read-only memory recall)`,
+      `  Tools:   ${superagent.getToolNames().length} (8 orchestration + 4 read-only memory recall + ${superagent.getExtensions().tools.length} ext) | skills=${superagent.getSkills().length}`,
     );
   } else {
     bannerLines.push(
-      "  Runner LLM: not configured (run `zimo init --from-ccswitch --overwrite`; slash commands are still available).",
+      "  Runner LLM: not configured (run `zimo init` to configure; slash commands are still available).",
     );
   }
   bannerLines.push("Type /help for slash commands, /quit to exit.");
@@ -1632,8 +1753,12 @@ async function handleChat(
     if (!superagent) {
       return;
     }
-    const pending = superagent.drainOutbox();
+    const pending = superagent.peekOutbox();
     for (const item of pending) {
+      if (shownL2Ids.has(item.id)) {
+        continue;
+      }
+      shownL2Ids.add(item.id);
       writeOut(`[L2] ${item.summary}\n`);
     }
   };
@@ -1680,8 +1805,15 @@ async function handleChat(
             "  /context                     Show context fill vs 0.6E soft / 0.95E hard",
             "  /compact                     Compact older turns into a checkpoint now",
             "  /new [title]                 Start a fresh 1-on-1 conversation",
+            "  /fork [title]                Fork current conversation into a new branch",
             "  /sessions                    List saved 1-on-1 conversations",
             "  /resume <conversationId>     Switch to a saved conversation",
+            "  /model [id]                  List or switch active LLM model",
+            "  /skills                      List discovered SKILL.md skills",
+            "  /skill:<name>                Activate a skill",
+            "  /extensions                  List loaded extensions",
+            "  /reload                      Reload skills and extensions",
+            "  /brief                       Refresh and print L0 memory brief",
             "  /approve <approvalId> [msg]  Approve a frozen plan (privileged CLI)",
             "  /reject <approvalId> [msg]   Reject a frozen plan (privileged CLI)",
             "  /cancel <taskId>             Cancel a running task",
@@ -1827,6 +1959,102 @@ async function handleChat(
         const title = trimmed.slice("/new".length).trim() || undefined;
         const conv = superagent.startNewConversation(title);
         writeOut(`Started new 1-on-1 conversation: ${conv.conversationId}\n`);
+        continue;
+      }
+
+      if (trimmed === "/fork" || trimmed.startsWith("/fork ")) {
+        if (!superagent) {
+          writeErr("Superagent session not active (configure Runner LLM first).\n");
+          continue;
+        }
+        const title = trimmed.slice("/fork".length).trim() || undefined;
+        const conv = superagent.forkConversation(title ? { title } : undefined);
+        writeOut(`Forked conversation: ${conv.conversationId} (from ${conv.parentConversationId})\n`);
+        continue;
+      }
+
+      if (trimmed === "/model" || trimmed.startsWith("/model ")) {
+        if (!superagent) {
+          writeErr("Superagent session not active (configure Runner LLM first).\n");
+          continue;
+        }
+        const target = trimmed.slice("/model".length).trim();
+        if (!target) {
+          const models = superagent.listModels();
+          for (const m of models) {
+            writeOut(`  ${m.id}  ${m.label}  key=${m.apiKeyConfigured ? "ok" : "missing"}\n`);
+          }
+        } else {
+          try {
+            const switched = await superagent.switchModel(target, { persist: true });
+            writeOut(`Switched model to ${switched.provider}/${switched.model} (ctx=${switched.contextWindow})\n`);
+          } catch (err) {
+            writeErr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+          }
+        }
+        continue;
+      }
+
+      if (trimmed === "/skills") {
+        if (!superagent) {
+          writeErr("Superagent session not active (configure Runner LLM first).\n");
+          continue;
+        }
+        const skills = superagent.getSkills();
+        if (skills.length === 0) {
+          writeOut("No skills discovered.\n");
+        } else {
+          for (const s of skills) {
+            writeOut(`  ${s.name} [${s.source}]: ${s.description}\n`);
+          }
+        }
+        continue;
+      }
+
+      if (trimmed.startsWith("/skill:")) {
+        if (!superagent) {
+          writeErr("Superagent session not active (configure Runner LLM first).\n");
+          continue;
+        }
+        const name = trimmed.slice("/skill:".length).trim().split(/\s+/)[0] ?? "";
+        const skill = superagent.activateSkill(name);
+        writeOut(skill ? `Activated skill: ${skill.name}\n` : `Skill not found: ${name}\n`);
+        continue;
+      }
+
+      if (trimmed === "/extensions") {
+        if (!superagent) {
+          writeErr("Superagent session not active (configure Runner LLM first).\n");
+          continue;
+        }
+        const ext = superagent.getExtensions();
+        writeOut(`Extensions: ${ext.extensions.length} (errors: ${ext.errors.length})\n`);
+        for (const e of ext.extensions) {
+          writeOut(`  ${e.name} [${e.source}] cmds=[${e.commands.join(",")}] tools=[${e.tools.join(",")}]\n`);
+        }
+        for (const er of ext.errors) {
+          writeErr(`  ! ${er.filePath}: ${er.error}\n`);
+        }
+        continue;
+      }
+
+      if (trimmed === "/reload") {
+        if (!superagent) {
+          writeErr("Superagent session not active (configure Runner LLM first).\n");
+          continue;
+        }
+        const stats = await superagent.reload();
+        writeOut(`Reloaded: ${stats.skills} skills, ${stats.extensions} extensions, ${stats.errors} errors\n`);
+        continue;
+      }
+
+      if (trimmed === "/brief") {
+        if (!superagent) {
+          writeErr("Superagent session not active (configure Runner LLM first).\n");
+          continue;
+        }
+        const brief = await superagent.refreshMemoryBrief();
+        writeOut(brief ? `${brief}\n` : "No L0 memory brief yet.\n");
         continue;
       }
 
