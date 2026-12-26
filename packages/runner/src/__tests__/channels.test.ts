@@ -3,15 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  createHostService,
-  createMockWorkerAdapters,
-  type HostService,
-} from "@zimo/host";
-import { SCHEMA_VERSION } from "@zimo/protocol";
-import {
   ChannelGateway,
   ChannelStore,
   DingTalkChannelAdapter,
+  HostClient,
   QqChannelAdapter,
   SuperagentRunner,
   TelegramChannelAdapter,
@@ -22,7 +17,6 @@ import {
   runZimoCli,
   type ChannelAdapter,
   type ChannelWebSocketLike,
-  type HostRpcClient,
   type InboundChannelEvent,
   type OutboundApprovalCard,
 } from "../index.js";
@@ -39,85 +33,6 @@ function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
-}
-
-function makeHostBridge(
-  host: HostService,
-  privilegedCli: boolean,
-): HostRpcClient {
-  return {
-    privilegedCli,
-    onEvent: (l) => host.onEvent(l),
-    hostInfo: () => host.hostInfo({ schemaVersion: SCHEMA_VERSION }),
-    listWorkers: (p) =>
-      host.listWorkers({ ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    createTask: (p) => host.createTask({ ...p, schemaVersion: SCHEMA_VERSION }),
-    requestApproval: (p) =>
-      host.requestApproval({ ...p, schemaVersion: SCHEMA_VERSION }),
-    decideApproval: (p) => {
-      if (!privilegedCli) {
-        throw new Error("decide_approval requires privilegedCli");
-      }
-      return host.decideApproval({ ...p, schemaVersion: SCHEMA_VERSION });
-    },
-    dispatchTask: (p) =>
-      host.dispatchTask({ ...p, schemaVersion: SCHEMA_VERSION }),
-    queryTask: (p) =>
-      host.queryTask({ ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    messageWorker: (p) =>
-      host.messageWorker({ ...p, schemaVersion: SCHEMA_VERSION }),
-    cancelTask: (p) => host.cancelTask({ ...p, schemaVersion: SCHEMA_VERSION }),
-    readResult: (p) => host.readResult({ ...p, schemaVersion: SCHEMA_VERSION }),
-    completeTask: (p) =>
-      host.completeTask({ ...p, schemaVersion: SCHEMA_VERSION }),
-    recoveryStatus: () =>
-      host.recoveryStatus({ schemaVersion: SCHEMA_VERSION }),
-    worktreeManage: (p) =>
-      host.worktreeManage({ ...p, schemaVersion: SCHEMA_VERSION }),
-    memorySearch: (p) =>
-      host.invoke("memory_search", {
-        ...(p ?? {}),
-        schemaVersion: SCHEMA_VERSION,
-      }),
-    memoryRead: (p) =>
-      host.invoke("memory_read", {
-        ...(p ?? {}),
-        schemaVersion: SCHEMA_VERSION,
-      }),
-    memoryGetBrief: (p) =>
-      host.invoke("memory_get_brief", {
-        ...(p ?? {}),
-        schemaVersion: SCHEMA_VERSION,
-      }),
-    memoryUpsertNote: (p) =>
-      host.invoke("memory_upsert_note", {
-        ...p,
-        schemaVersion: SCHEMA_VERSION,
-      }),
-    memoryProfile: (p) =>
-      host.invoke("memory_profile", { ...p, schemaVersion: SCHEMA_VERSION }),
-    memoryQuerySql: (p) =>
-      host.invoke("memory_query_sql", {
-        ...p,
-        schemaVersion: SCHEMA_VERSION,
-      }),
-    memoryBackfill: (p) =>
-      host.invoke("memory_backfill", {
-        ...(p ?? {}),
-        schemaVersion: SCHEMA_VERSION,
-      }),
-    memoryStats: (p) =>
-      host.invoke("memory_stats", {
-        ...(p ?? {}),
-        schemaVersion: SCHEMA_VERSION,
-      }),
-    usageSummary: (p) =>
-      host.usageSummary({ ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    waitForDispatch: async () => {
-      throw new Error("unused");
-    },
-    close: async () => {},
-  };
 }
 
 class FakeChannelAdapter implements ChannelAdapter {
@@ -177,9 +92,7 @@ describe("Channel types & SQLite store", () => {
       type: "bind",
       code: "ZIMO-AB12-CD34",
     });
-    expect(
-      parseChannelTextCommand("/reject apr_9 v3 narrow scope"),
-    ).toEqual({
+    expect(parseChannelTextCommand("/reject apr_9 v3 narrow scope")).toEqual({
       type: "approval",
       decision: "REJECTED",
       approvalId: "apr_9",
@@ -205,11 +118,9 @@ describe("Channel types & SQLite store", () => {
       label: "phone",
       ttlSec: 60,
     });
-    // Raw plaintext code must never appear inside SQLite file bytes.
     const rawFile = fs.readFileSync(dbPath, "utf8");
     expect(rawFile).not.toContain(pairing.code);
 
-    // Wrong platform rejected.
     expect(
       store.consumePairingCode({
         code: pairing.code,
@@ -220,7 +131,6 @@ describe("Channel types & SQLite store", () => {
       }),
     ).toEqual({ ok: false, reason: "platform_mismatch" });
 
-    // Expired code rejected.
     expect(
       store.consumePairingCode({
         code: pairing.code,
@@ -232,7 +142,6 @@ describe("Channel types & SQLite store", () => {
       }),
     ).toEqual({ ok: false, reason: "code_expired" });
 
-    // Valid consume binds owner.
     const bound = store.consumePairingCode({
       code: pairing.code,
       platform: "telegram",
@@ -246,7 +155,6 @@ describe("Channel types & SQLite store", () => {
       expect(store.getActiveBinding("telegram", "u1")?.bindingId).toBe(
         bound.binding.bindingId,
       );
-      // Replay of same pairing code is rejected.
       expect(
         store.consumePairingCode({
           code: pairing.code,
@@ -256,7 +164,6 @@ describe("Channel types & SQLite store", () => {
           fallbackConversationId: "conv_fallback",
         }),
       ).toEqual({ ok: false, reason: "code_already_consumed" });
-      // Revocation takes effect immediately.
       expect(store.revokeBinding(bound.binding.bindingId)).toBe(true);
       expect(store.getActiveBinding("telegram", "u1")).toBeNull();
     }
@@ -267,43 +174,22 @@ describe("ChannelGateway & cross-device approval E2E", () => {
   it("deduplicates inbound messages, rejects strangers/groups/revoked users, blocks stale v1 approval, approves v2, auto-continues worker, and blocks replay", async () => {
     const zimoHome = makeTempDir("zimo-cg-home-");
     const workspace = makeTempDir("zimo-cg-ws-");
-    let workerCalls = 0;
-    const host = createHostService({
+    const runnerHost = new HostClient({
       zimoHome,
       allowedWorkspaces: [workspace],
-      adapters: createMockWorkerAdapters({
-        codex: {
-          handler: async (req) => {
-            workerCalls += 1;
-            return {
-              dispatchId: req.dispatchId,
-              worker: "codex",
-              transport: "mock",
-              status: "SUCCEEDED",
-              nativeSessionId: null,
-              stdout: "done",
-              stderr: "",
-              outputText: "fixed from mobile approval",
-              outcome: "completed",
-              usage: {
-                inputTokens: null,
-                outputTokens: null,
-                cacheTokens: null,
-                costUsd: null,
-                source: "unavailable",
-                reason: "mock",
-              },
-              exitCode: 0,
-              timedOut: false,
-              cancelled: false,
-              durationMs: 10,
-              errorMessage: null,
-            };
-          },
-        },
-      }),
+      mockWorkers: true,
+      privilegedCli: false,
     });
-    cleanups.push(() => host.close());
+    const privHost = new HostClient({
+      zimoHome,
+      allowedWorkspaces: [workspace],
+      mockWorkers: true,
+      privilegedCli: true,
+    });
+    cleanups.push(async () => {
+      await runnerHost.close();
+      await privHost.close();
+    });
 
     const store = new ChannelStore(path.join(zimoHome, "channels.sqlite"));
     cleanups.push(() => store.close());
@@ -313,7 +199,7 @@ describe("ChannelGateway & cross-device approval E2E", () => {
     let aprV2Id = "";
 
     const runner = new SuperagentRunner({
-      hostClient: makeHostBridge(host, false),
+      hostClient: runnerHost,
       workspace,
       zimoHome,
       dbPath: path.join(zimoHome, "runner.sqlite"),
@@ -355,7 +241,7 @@ describe("ChannelGateway & cross-device approval E2E", () => {
     const gateway = new ChannelGateway({
       store,
       runner,
-      privilegedHostClient: makeHostBridge(host, true),
+      privilegedHostClient: privHost,
       adapters: [adapter],
       defaultWorkspace: workspace,
     });
@@ -428,36 +314,36 @@ describe("ChannelGateway & cross-device approval E2E", () => {
     );
 
     // 5. Desktop creates task, freezes v1, then updates to v2.
-    const created = await host.createTask({
-      schemaVersion: SCHEMA_VERSION,
+    const created = await runnerHost.createTask({
       goal: "Cross-device approval task",
       workspace,
     });
     taskId = created.taskId;
     runner.bindTask(taskId, created.runId, convId);
-    const aprV1 = await host.requestApproval({
-      schemaVersion: SCHEMA_VERSION,
+    const aprV1 = await runnerHost.requestApproval({
       taskId,
       planContent: "# Plan v1",
     });
-    const aprV2 = await host.requestApproval({
-      schemaVersion: SCHEMA_VERSION,
+    const aprV2 = await runnerHost.requestApproval({
       taskId,
       planContent: "# Plan v2",
     });
     aprV2Id = aprV2.approvalId;
 
-    await gateway.notifyApprovalRequested({
-      approvalId: aprV2.approvalId,
-      taskId,
-      planVersion: 2,
-      planPath: aprV2.planPath,
-      summary: "Plan v2",
-      createdAt: new Date().toISOString(),
-      conversationId: convId,
-    });
-    expect(adapter.sentCards).toHaveLength(1);
-    expect(adapter.sentCards[0]?.card.planVersion).toBe(2);
+    // Real Host approval.requested events automatically push approval cards to bound mobile channels.
+    const cardDeadline = Date.now() + 3_000;
+    while (
+      !adapter.sentCards.some((c) => c.card.approvalId === aprV2.approvalId) &&
+      Date.now() < cardDeadline
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(
+      adapter.sentCards.some(
+        (c) =>
+          c.card.approvalId === aprV2.approvalId && c.card.planVersion === 2,
+      ),
+    ).toBe(true);
 
     // 6. Stranger cannot approve v2.
     expect(
@@ -497,7 +383,7 @@ describe("ChannelGateway & cross-device approval E2E", () => {
       receivedAt: new Date().toISOString(),
     });
     expect(staleRes.outcome).toBe("approval_rejected");
-    expect(workerCalls).toBe(0);
+    expect((await privHost.queryTask({ taskId })).executions).toHaveLength(0);
 
     // 8. Owner approves v2 -> Host records channel decidedBy -> Runner auto-continues -> Worker runs -> L2 push!
     const okRes = await gateway.handleInbound({
@@ -516,15 +402,24 @@ describe("ChannelGateway & cross-device approval E2E", () => {
       receivedAt: new Date().toISOString(),
     });
     expect(okRes.outcome).toBe("approval_decided");
-    await runner.waitForAutoContinue(convId);
-    await host.waitForAllActive();
+    const deadline = Date.now() + 8_000;
+    while (Date.now() < deadline) {
+      await runner.waitForAutoContinue(convId);
+      const q = await privHost.queryTask({ taskId });
+      if (q.executions.some((e) => e.status === "SUCCEEDED")) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
     await runner.waitForAutoContinue(convId);
 
-    expect(host.db.getApproval(aprV2.approvalId)?.decidedBy).toBe(
-      "channel:telegram:owner_42",
+    const finalState = await privHost.queryTask({ taskId });
+    const v2Record = finalState.approvals.find(
+      (a) => a.approvalId === aprV2.approvalId,
     );
-    expect(host.db.getApproval(aprV2.approvalId)?.status).toBe("CONSUMED");
-    expect(workerCalls).toBe(1);
+    expect(v2Record?.decidedBy).toBe("channel:telegram:owner_42");
+    expect(v2Record?.status).toBe("CONSUMED");
+    expect(finalState.executions).toHaveLength(1);
     expect(
       adapter.sentTexts.some((m) => m.text.includes("[Zimo L2]")),
     ).toBe(true);
@@ -546,7 +441,7 @@ describe("ChannelGateway & cross-device approval E2E", () => {
       receivedAt: new Date().toISOString(),
     });
     expect(replayRes.outcome).toBe("approval_rejected");
-    expect(workerCalls).toBe(1);
+    expect((await privHost.queryTask({ taskId })).executions).toHaveLength(1);
 
     // 10. Revoking owner immediately blocks further commands.
     store.revokeByPlatformUser("telegram", "owner_42");
@@ -570,40 +465,49 @@ describe("ChannelGateway & cross-device approval E2E", () => {
 describe("Official Platform Adapters (offline mocked transport)", () => {
   it("TelegramChannelAdapter polls messages/callbacks, sends approval keyboard, and answers callbacks", async () => {
     const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
-    const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
-      calls.push({ url: String(url), body });
-      if (String(url).endsWith("/getUpdates")) {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            result: [
-              {
-                update_id: 10,
-                message: {
-                  message_id: 5,
-                  from: { id: 123 },
-                  chat: { id: 456, type: "private" },
-                  text: "/status",
-                  date: 1700000000,
+    const fetchImpl = vi.fn(
+      async (url: string | URL | Request, init?: RequestInit) => {
+        const body = init?.body
+          ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+          : {};
+        calls.push({ url: String(url), body });
+        if (String(url).endsWith("/getUpdates")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: [
+                {
+                  update_id: 10,
+                  message: {
+                    message_id: 5,
+                    from: { id: 123 },
+                    chat: { id: 456, type: "private" },
+                    text: "/status",
+                    date: 1700000000,
+                  },
                 },
-              },
-              {
-                update_id: 11,
-                callback_query: {
-                  id: "cb_11",
-                  from: { id: 123 },
-                  data: "zimo:approve:apr_7:v2",
-                  message: { message_id: 6, chat: { id: 456, type: "private" } },
+                {
+                  update_id: 11,
+                  callback_query: {
+                    id: "cb_11",
+                    from: { id: 123 },
+                    data: "zimo:approve:apr_7:v2",
+                    message: {
+                      message_id: 6,
+                      chat: { id: 456, type: "private" },
+                    },
+                  },
                 },
-              },
-            ],
-          }),
-          { status: 200 },
-        );
-      }
-      return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
-    }) as unknown as typeof globalThis.fetch;
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, result: {} }), {
+          status: 200,
+        });
+      },
+    ) as unknown as typeof globalThis.fetch;
 
     const tg = new TelegramChannelAdapter({
       botToken: "tok_test",
@@ -615,32 +519,52 @@ describe("Official Platform Adapters (offline mocked transport)", () => {
       events.push(ev);
     }, 0);
     expect(count).toBe(2);
-    expect(events[0]).toMatchObject({ kind: "text", externalUserId: "123", isGroup: false, text: "/status" });
+    expect(events[0]).toMatchObject({
+      kind: "text",
+      externalUserId: "123",
+      isGroup: false,
+      text: "/status",
+    });
     expect(events[1]).toMatchObject({
       kind: "approval_callback",
       callbackId: "cb_11",
-      approvalAction: { decision: "APPROVED", approvalId: "apr_7", planVersion: 2 },
+      approvalAction: {
+        decision: "APPROVED",
+        approvalId: "apr_7",
+        planVersion: 2,
+      },
     });
 
-    await tg.sendApprovalCard("456", { approvalId: "apr_7", taskId: "task_1", planVersion: 2 });
+    await tg.sendApprovalCard("456", {
+      approvalId: "apr_7",
+      taskId: "task_1",
+      planVersion: 2,
+    });
     await tg.answerCallback("cb_11", "Approved");
     expect(calls.some((c) => c.url.endsWith("/sendMessage"))).toBe(true);
-    expect(calls.some((c) => c.url.endsWith("/answerCallbackQuery"))).toBe(true);
+    expect(calls.some((c) => c.url.endsWith("/answerCallbackQuery"))).toBe(
+      true,
+    );
   });
 
   it("DingTalkChannelAdapter opens Stream, ACKs ping/callback, parses card action, and posts webhook reply", async () => {
     const ws = new FakeWebSocket();
     const webhookPosts: unknown[] = [];
-    const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-      if (String(url).includes("/gateway/connections/open")) {
-        return new Response(
-          JSON.stringify({ endpoint: "wss://dt.test/stream", ticket: "tkt_1" }),
-          { status: 200 },
-        );
-      }
-      webhookPosts.push(JSON.parse(String(init?.body ?? "{}")));
-      return new Response("{}", { status: 200 });
-    }) as unknown as typeof globalThis.fetch;
+    const fetchImpl = vi.fn(
+      async (url: string | URL | Request, init?: RequestInit) => {
+        if (String(url).includes("/gateway/connections/open")) {
+          return new Response(
+            JSON.stringify({
+              endpoint: "wss://dt.test/stream",
+              ticket: "tkt_1",
+            }),
+            { status: 200 },
+          );
+        }
+        webhookPosts.push(JSON.parse(String(init?.body ?? "{}")));
+        return new Response("{}", { status: 200 });
+      },
+    ) as unknown as typeof globalThis.fetch;
 
     const dt = new DingTalkChannelAdapter({
       clientId: "cid",
@@ -653,7 +577,11 @@ describe("Official Platform Adapters (offline mocked transport)", () => {
     await dt.start(async (ev) => {
       events.push(ev);
     });
-    ws.emitMessage({ type: "SYSTEM", headers: { topic: "ping", messageId: "p1" }, data: "{\"opaque\":1}" });
+    ws.emitMessage({
+      type: "SYSTEM",
+      headers: { topic: "ping", messageId: "p1" },
+      data: '{"opaque":1}',
+    });
     ws.emitMessage({
       type: "CALLBACK",
       headers: { topic: "/v1.0/im/bot/messages/get", messageId: "m1" },
@@ -678,10 +606,19 @@ describe("Official Platform Adapters (offline mocked transport)", () => {
     });
     await new Promise((r) => setTimeout(r, 10));
     expect(ws.sent).toHaveLength(3);
-    expect(events[0]).toMatchObject({ kind: "text", externalUserId: "staff_1", isGroup: false, text: "/tasks" });
+    expect(events[0]).toMatchObject({
+      kind: "text",
+      externalUserId: "staff_1",
+      isGroup: false,
+      text: "/tasks",
+    });
     expect(events[1]).toMatchObject({
       kind: "approval_callback",
-      approvalAction: { decision: "REJECTED", approvalId: "apr_2", planVersion: 1 },
+      approvalAction: {
+        decision: "REJECTED",
+        approvalId: "apr_2",
+        planVersion: 1,
+      },
     });
     await dt.sendText("conv_dt", "ok", events[0]?.rawReplyContext);
     expect(webhookPosts).toHaveLength(1);
@@ -691,18 +628,32 @@ describe("Official Platform Adapters (offline mocked transport)", () => {
 
   it("QqChannelAdapter authenticates, identifies on Hello, parses C2C/interaction events, and sends passive reply", async () => {
     const ws = new FakeWebSocket();
-    const sentPayloads: Array<{ url: string; body: Record<string, unknown> }> = [];
-    const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-      const u = String(url);
-      if (u.includes("getAppAccessToken")) {
-        return new Response(JSON.stringify({ access_token: "qq_tok", expires_in: 7200 }), { status: 200 });
-      }
-      if (u.endsWith("/gateway")) {
-        return new Response(JSON.stringify({ url: "wss://qq.test/ws" }), { status: 200 });
-      }
-      sentPayloads.push({ url: u, body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown> });
-      return new Response("{}", { status: 200 });
-    }) as unknown as typeof globalThis.fetch;
+    const sentPayloads: Array<{ url: string; body: Record<string, unknown> }> =
+      [];
+    const fetchImpl = vi.fn(
+      async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        if (u.includes("getAppAccessToken")) {
+          return new Response(
+            JSON.stringify({ access_token: "qq_tok", expires_in: 7200 }),
+            { status: 200 },
+          );
+        }
+        if (u.endsWith("/gateway")) {
+          return new Response(JSON.stringify({ url: "wss://qq.test/ws" }), {
+            status: 200,
+          });
+        }
+        sentPayloads.push({
+          url: u,
+          body: JSON.parse(String(init?.body ?? "{}")) as Record<
+            string,
+            unknown
+          >,
+        });
+        return new Response("{}", { status: 200 });
+      },
+    ) as unknown as typeof globalThis.fetch;
 
     const qq = new QqChannelAdapter({
       appId: "app_1",
@@ -717,7 +668,10 @@ describe("Official Platform Adapters (offline mocked transport)", () => {
       events.push(ev);
     });
     ws.emitMessage({ op: 10, d: { heartbeat_interval: 60_000 } });
-    expect(JSON.parse(ws.sent[0]!)).toMatchObject({ op: 2, d: { token: "QQBot qq_tok" } });
+    expect(JSON.parse(ws.sent[0]!)).toMatchObject({
+      op: 2,
+      d: { token: "QQBot qq_tok" },
+    });
     ws.emitMessage({
       op: 0,
       s: 2,
@@ -735,10 +689,19 @@ describe("Official Platform Adapters (offline mocked transport)", () => {
       },
     });
     await new Promise((r) => setTimeout(r, 10));
-    expect(events[0]).toMatchObject({ kind: "text", externalUserId: "openid_1", isGroup: false, text: "hello" });
+    expect(events[0]).toMatchObject({
+      kind: "text",
+      externalUserId: "openid_1",
+      isGroup: false,
+      text: "hello",
+    });
     expect(events[1]).toMatchObject({
       kind: "approval_callback",
-      approvalAction: { decision: "APPROVED", approvalId: "apr_3", planVersion: 1 },
+      approvalAction: {
+        decision: "APPROVED",
+        approvalId: "apr_3",
+        planVersion: 1,
+      },
     });
     await qq.sendText("openid_1", "reply 1", events[0]?.rawReplyContext);
     await qq.sendText("openid_1", "reply 2", events[0]?.rawReplyContext);
@@ -756,11 +719,17 @@ describe("zimo channel CLI", () => {
       let out = "";
       let err = "";
       const code = await runZimoCli([...args, "--zimo-home", zimoHome, "--json"], {
-        stdout: (s) => {
-          out += s;
+        stdout: {
+          write: (s: string) => {
+            out += s;
+            return true;
+          },
         },
-        stderr: (s) => {
-          err += s;
+        stderr: {
+          write: (s: string) => {
+            err += s;
+            return true;
+          },
         },
         env: { ZIMO_TELEGRAM_BOT_TOKEN: "super-secret-value" },
         cwd: () => zimoHome,
@@ -770,23 +739,41 @@ describe("zimo channel CLI", () => {
 
     const paired = await run(["channel", "pair", "telegram", "--label", "phone"]);
     expect(paired.code).toBe(0);
-    expect((JSON.parse(paired.out) as { code: string }).code).toMatch(/^ZIMO-[A-F0-9]{4}-[A-F0-9]{4}$/);
+    expect((JSON.parse(paired.out) as { code: string }).code).toMatch(
+      /^ZIMO-[A-F0-9]{4}-[A-F0-9]{4}$/,
+    );
 
-    const bound = await run(["channel", "bind", "telegram", "u_9", "--chat-id", "c_9", "--conversation", "conv_9"]);
+    const bound = await run([
+      "channel",
+      "bind",
+      "telegram",
+      "u_9",
+      "--chat-id",
+      "c_9",
+      "--conversation",
+      "conv_9",
+    ]);
     expect(bound.code).toBe(0);
-    const bindingId = (JSON.parse(bound.out) as { bindingId: string }).bindingId;
+    const bindingId = (JSON.parse(bound.out) as { bindingId: string })
+      .bindingId;
 
     const listed = await run(["channel", "list"]);
     expect(listed.code).toBe(0);
-    expect((JSON.parse(listed.out) as { bindings: unknown[] }).bindings).toHaveLength(1);
+    expect((JSON.parse(listed.out) as { bindings: unknown[] }).bindings).toHaveLength(
+      1,
+    );
 
     const status = await run(["channel", "status"]);
     expect(status.code).toBe(0);
     expect(status.out).not.toContain("super-secret-value");
-    expect((JSON.parse(status.out) as { activeBindings: number }).activeBindings).toBe(1);
+    expect(
+      (JSON.parse(status.out) as { activeBindings: number }).activeBindings,
+    ).toBe(1);
 
     const revoked = await run(["channel", "revoke", bindingId]);
     expect(revoked.code).toBe(0);
-    expect((JSON.parse(revoked.out) as { revoked: boolean }).revoked).toBe(true);
+    expect((JSON.parse(revoked.out) as { revoked: boolean }).revoked).toBe(
+      true,
+    );
   });
 });
