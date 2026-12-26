@@ -38,7 +38,7 @@
 | [Runner CLI](../packages/runner/src/cli/zimo.ts) 与 [Superagent](../packages/runner/src/superagent) | 命令、TUI、模型调用、工具可见性、扩展和会话 | 按命令加载、上下文选择、按需读取证据 |
 | [Protocol](../packages/protocol/src/rpc-methods.ts) | 方法、参数、返回值、错误与版本 | 复用现有契约生成测试样例，避免手工维护第二份协议 |
 | [Host](../packages/host/src/control/host-service.ts) | 唯一的派发、授权、状态迁移和恢复决策方 | 优化子进程调度，必要时整体替换实现 |
-| [检索](../packages/host/src/db/search.ts) 与 [记忆](../docs/memory-system-design.md) | SQLite、FTS、访问范围、原始证据 | 对测出的分词、索引构建或日志解析热点进行纯计算试验 |
+| [存储与检索](../packages/host/src/db) 和 [记忆](./memory-system-design.md) | SQLite、FTS、访问范围、原始证据 | 对测出的分词、索引构建或日志解析热点进行纯计算试验 |
 | [Evals](../packages/evals/src/evals) | 使用同一批任务、判分器和安全断言 | 增加性能采样及双实现对照 |
 
 ### 3.1 启动与响应
@@ -97,7 +97,7 @@ B、C 按测量结果选择，互不依赖。建议的原生实现准入线为�
 
 - 沿用 [HostClient](../packages/runner/src/rpc/host-client.ts) 的 `hostCommand`、`hostArgs` 注入点做对照。Rust 可执行文件须显式提供匹配参数，避免继承默认 Node 入口参数。stdout 仅传输 NDJSON JSON-RPC 2.0，诊断写 stderr 并脱敏。
 - [stdio 契约测试](../packages/host/src/__tests__/stdio-contract.test.ts) 当前固定启动 Node 构建产物。双实现测试仅参数化启动方式，共用断言。检查分块、多帧、非法输入、未知方法、请求 ID、版本、错误码、并发响应关联、事件顺序和异常断管。
-- [Runner 会话存储](../packages/runner/src/superagent/session-store.ts) 直接导入 `@zimo/host/search`。替换进程时保留该导出和包解析路径。验收安装后的帮助、会话搜索、恢复和分叉，防止只在 monorepo 内可用。
+- 替换进程前检查 [Runner 会话存储](../packages/runner/src/superagent/session-store.ts) 等模块对 Host 包的直接依赖。若使用 `@zimo/host/search` 等子路径，须保留对应导出和包解析路径。验收安装后的帮助、会话搜索、恢复和分叉，防止只在 monorepo 内可用。
 - 普通模型客户端不得获得审批权限。验证只读限制、单层委派、工作区边界、幂等派发、过期审批、重复请求和敏感信息脱敏。不得向真实 Worker 镜像派发同一写任务。
 - 沿用现有 [SQLite schema](../packages/host/src/db/schema.ts) 和 Trace 语义。用库副本完成 TS 写入 → Rust 恢复 → TS 再恢复，核对任务、审批、会话、事件及索引。语言切换不捆绑不可逆数据库升级。
 
