@@ -1,4 +1,5 @@
-import { spawnSync } from "node:child_process";
+import { execFile, execFileSync, type ChildProcess } from "node:child_process";
+import { terminateProcessTree } from "../adapters/process-utils.js";
 
 export interface ReworkFeedbackCheckInput {
   feedbackDispatchId: string | null;
@@ -61,26 +62,98 @@ export interface WorkspaceBaselineSnapshot {
   preExistingPaths: string[];
 }
 
-export function captureWorkspaceBaseline(
+const statusArgs = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
+const defaultGitOutputLimit = 1024 * 1024;
+
+function gitPath(file: string): string {
+  return file.replaceAll("\\", "/");
+}
+
+function parseStatus(stdout: string) {
+  const changedFiles: string[] = [];
+  const untrackedFiles: string[] = [];
+  const records = stdout.split("\0");
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i]!;
+    if (record.length < 4) continue;
+    const code = record.slice(0, 2);
+    // In -z mode a rename or copy lists the destination before the source.
+    if (/[RC]/.test(code) && records[i + 1]) changedFiles.push(gitPath(records[++i]!));
+    (code === "??" ? untrackedFiles : changedFiles).push(gitPath(record.slice(3)));
+  }
+  return { gitChecked: true, changedFiles, untrackedFiles };
+}
+
+function uncheckedStatus(): ReturnType<typeof parseStatus> {
+  return { gitChecked: false, changedFiles: [], untrackedFiles: [] };
+}
+
+export async function readWorkspaceStatus(
+  cwd: string,
+  timeout: number,
+  signal?: AbortSignal,
+  maxOutputBytes = defaultGitOutputLimit,
+): Promise<ReturnType<typeof parseStatus>> {
+  if (signal?.aborted || !(timeout > 0) || !(maxOutputBytes > 0)) return uncheckedStatus();
+  return new Promise((resolve) => {
+    let settled = false;
+    let child: ChildProcess | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (status: ReturnType<typeof parseStatus>) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", fail);
+      resolve(status);
+    };
+    const fail = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", fail);
+      void terminateProcessTree(child?.pid, null, 0).finally(() => resolve(uncheckedStatus()));
+    };
+    try {
+      child = execFile(
+        "git",
+        statusArgs,
+        { cwd, encoding: "utf8", maxBuffer: maxOutputBytes, windowsHide: true },
+        (error, stdout) => {
+          if (error || typeof stdout !== "string") fail();
+          else finish(parseStatus(stdout));
+        },
+      );
+    } catch {
+      resolve(uncheckedStatus());
+      return;
+    }
+    timer = setTimeout(fail, timeout);
+    signal?.addEventListener("abort", fail, { once: true });
+    child.on("error", fail);
+  });
+}
+
+function baseline({ gitChecked, changedFiles, untrackedFiles }: ReturnType<typeof parseStatus>) {
+  return { gitChecked, preExistingPaths: [...new Set([...changedFiles, ...untrackedFiles])].sort() };
+}
+
+export async function captureWorkspaceBaselineAsync(
   workspaceDir: string,
-): WorkspaceBaselineSnapshot {
+  signal?: AbortSignal,
+): Promise<WorkspaceBaselineSnapshot> {
+  return baseline(await readWorkspaceStatus(workspaceDir, 5_000, signal));
+}
+
+export function captureWorkspaceBaseline(workspaceDir: string): WorkspaceBaselineSnapshot {
   try {
-    const res = spawnSync(
-      "git",
-      ["-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=all"],
-      { cwd: workspaceDir, encoding: "utf8", timeout: 5_000, windowsHide: true },
-    );
-    if (res.status !== 0) {
-      return { gitChecked: false, preExistingPaths: [] };
-    }
-    const paths: string[] = [];
-    for (const line of (res.stdout ?? "").split(/\r?\n/)) {
-      if (line.length < 4) continue;
-      const body = line.slice(3).trim();
-      const arrow = body.indexOf(" -> ");
-      paths.push((arrow >= 0 ? body.slice(arrow + 4) : body).replaceAll("\\", "/"));
-    }
-    return { gitChecked: true, preExistingPaths: [...new Set(paths)].sort() };
+    return baseline(parseStatus(execFileSync("git", statusArgs, {
+      cwd: workspaceDir,
+      encoding: "utf8",
+      timeout: 5_000,
+      maxBuffer: defaultGitOutputLimit,
+      windowsHide: true,
+      stdio: "pipe",
+    })));
   } catch {
     return { gitChecked: false, preExistingPaths: [] };
   }

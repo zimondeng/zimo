@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { selectReusableSession, buildFallbackHandoffPrompt, executionDelta, workerUsage } from "./session-affinity.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -88,7 +87,8 @@ import {
 } from "./trace-writer.js";
 import { WorkspaceGuard } from "./workspace-guard.js";
 import {
-  captureWorkspaceBaseline,
+  captureWorkspaceBaselineAsync,
+  readWorkspaceStatus,
   computeBaselineDeltaPaths,
   type WorkspaceBaselineSnapshot,
 } from "./verification.js";
@@ -156,6 +156,16 @@ interface ActiveExecution {
   baseline: WorkspaceBaselineSnapshot | null;
   finalizePromise: Promise<void>;
   resolveFinalize: () => void;
+}
+
+interface LaunchTicket {
+  sessionId: string;
+  sessionReused: boolean;
+  sessionReuseReason: string;
+  dispatchId: string;
+  attempt: number;
+  status: "STARTING" | "RUNNING";
+  startedAt: string;
 }
 
 const WORKER_ORDER: readonly WorkerName[] = ["agy", "codex", "claude", "grok"];
@@ -274,7 +284,7 @@ export class HostService {
   private readonly probeCache = new Map<WorkerName, WorkerProbeResult>();
   private readonly probeInFlight = new Map<WorkerName, Promise<WorkerProbeResult>>();
   private readonly activeExecutions = new Map<string, ActiveExecution>();
-  private readonly finalizingExecutions = new Set<Promise<void>>();
+  private readonly finalizingExecutions = new Map<string, Promise<void>>();
   private readonly scheduler = new TaskScheduler();
   private readonly queuedDispatches = new Map<
     string,
@@ -290,8 +300,10 @@ export class HostService {
   private drainingQueue = false;
   private drainQueueRequested = false;
   private activeDrainPromise: Promise<void> | null = null;
-  private readonly launchingTasks = new Set<string>();
+  private readonly launchingTasks = new Map<string, string>();
   private readonly launchCancelRequested = new Set<string>();
+  private readonly gitCancels = new Map<string, AbortController>();
+  private readonly inflightLaunches = new Map<string, Promise<LaunchTicket>>();
   private readonly tokenOptimizer: TokenOptimizerTelemetry | null;
   private readonly defaultTimeoutMs: number;
   private readonly defaultCancelGracePeriodMs: number;
@@ -1145,6 +1157,13 @@ export class HostService {
       };
     }
 
+    if (this.inflightLaunches.has(params.idempotencyKey)) {
+      const joined = await this.adoptedDispatch(
+        params.idempotencyKey, params.taskId, params.worker, params.role, params.mode,
+      );
+      if (joined) return joined;
+    }
+
     const task = this.db.getTask(params.taskId);
     if (!task) {
       throw new ZimoRpcError(
@@ -1178,6 +1197,12 @@ export class HostService {
       );
     }
     if (this.launchingTasks.has(task.taskId)) {
+      if (this.inflightLaunches.has(params.idempotencyKey)) {
+        const joined = await this.adoptedDispatch(
+          params.idempotencyKey, params.taskId, params.worker, params.role, params.mode,
+        );
+        if (joined) return joined;
+      }
       throw new ZimoRpcError(
         "TASK_ALREADY_RUNNING",
         `Task ${task.taskId} is currently launching a queued dispatch`,
@@ -1271,6 +1296,12 @@ export class HostService {
       );
     }
     if (this.queuedDispatches.has(task.taskId) || this.launchingTasks.has(task.taskId)) {
+      if (this.inflightLaunches.has(params.idempotencyKey)) {
+        const joined = await this.adoptedDispatch(
+          params.idempotencyKey, params.taskId, params.worker, params.role, params.mode,
+        );
+        if (joined) return joined;
+      }
       throw new ZimoRpcError(
         "TASK_ALREADY_RUNNING",
         `Task ${task.taskId} already has a queued or launching dispatch`,
@@ -1400,7 +1431,7 @@ export class HostService {
         summary, [...(params.handoff?.artifactRefs ?? []), ...artifacts.reverse().map(a => a.artifactId)],
         params.deltaPrompt ?? promptText);
     };
-    const launched = await this.launchExecution({
+    const launched = await this.startLaunch({
       ...(input.dispatchId ? { dispatchId: input.dispatchId } : {}),
       task,
       adapter,
@@ -1515,7 +1546,7 @@ export class HostService {
         for (const ready of dispatchable) {
           if (this.closing || this.closed) break;
           const queued = this.queuedDispatches.get(ready.taskId);
-          this.launchingTasks.add(ready.taskId);
+          if (queued) this.launchingTasks.set(ready.taskId, queued.dispatchId);
           this.queuedDispatches.delete(ready.taskId);
           this.scheduler.remove(ready.taskId);
           try {
@@ -1707,6 +1738,13 @@ export class HostService {
       };
     }
 
+    if (this.inflightLaunches.has(params.idempotencyKey)) {
+      const joined = await this.adoptedMessage(
+        params.idempotencyKey, params.taskId, params.sessionId,
+      );
+      if (joined) return joined;
+    }
+
     const task = this.db.getTask(params.taskId);
     if (!task) {
       throw new ZimoRpcError(
@@ -1747,6 +1785,12 @@ export class HostService {
       );
     }
     if (this.queuedDispatches.has(task.taskId) || this.launchingTasks.has(task.taskId)) {
+      if (this.inflightLaunches.has(params.idempotencyKey)) {
+        const joined = await this.adoptedMessage(
+          params.idempotencyKey, params.taskId, params.sessionId,
+        );
+        if (joined) return joined;
+      }
       throw new ZimoRpcError(
         "TASK_ALREADY_RUNNING",
         `Task ${task.taskId} already has a queued or launching dispatch`,
@@ -1792,7 +1836,7 @@ export class HostService {
     });
     this.enforceBudgetGate(task);
 
-    const launched = await this.launchExecution({
+    const launched = await this.startLaunch({
       task,
       adapter,
       sessionId: session.sessionId,
@@ -1853,7 +1897,9 @@ export class HostService {
       }
     }
 
-    if (!active && this.launchingTasks.has(task.taskId)) {
+    const launchingId = this.launchingTasks.get(task.taskId);
+    if (!active && launchingId && (!params.dispatchId || params.dispatchId === launchingId) &&
+        this.db.getActiveExecutionByTask(task.taskId)) {
       this.launchCancelRequested.add(task.taskId);
       const waitDeadline = Date.now() + 1_500;
       while (this.launchingTasks.has(task.taskId) && Date.now() < waitDeadline) {
@@ -1876,40 +1922,25 @@ export class HostService {
 
     if (!active) {
       const queued = this.queuedDispatches.get(task.taskId);
-      if (queued && (!params.dispatchId || params.dispatchId === queued.dispatchId)) {
-        const now = new Date().toISOString();
+      const pending = this.db.getActiveExecutionByTask(task.taskId);
+      const currentId = pending?.dispatchId ?? queued?.dispatchId ?? launchingId;
+      if (params.dispatchId && params.dispatchId !== currentId) {
+        return {
+          taskId: task.taskId, dispatchId: params.dispatchId,
+          status: task.status, taskStatus: task.status, cancelled: false, forcedKill: false,
+        };
+      }
+      if (launchingId && !pending) {
+        this.launchCancelRequested.add(task.taskId);
+        this.gitCancels.get(task.taskId)?.abort();
+      }
+      if (pending && this.finalizingExecutions.has(pending.dispatchId)) {
+        this.gitCancels.get(task.taskId)?.abort();
+      }
+      if (queued) {
         this.scheduler.cancel(task.taskId);
         this.scheduler.remove(task.taskId);
         this.queuedDispatches.delete(task.taskId);
-        let taskStatus = task.status;
-        if (
-          task.status !== "DONE" &&
-          task.status !== "FAILED" &&
-          task.status !== "CANCELLED"
-        ) {
-          const updated = this.db.updateTaskStatus(
-            task.taskId,
-            "CANCELLED",
-            now,
-            task.version,
-          );
-          this.db.updateTaskStopReason(
-            task.taskId,
-            params.reason ? `task_cancelled:${params.reason}` : "task_cancelled",
-            now,
-          );
-          this.reconcileRunStatus(task.runId, now);
-          taskStatus = updated.status;
-        }
-        void this.drainQueuedDispatches();
-        return {
-          taskId: task.taskId,
-          dispatchId: queued.dispatchId,
-          status: "CANCELLED",
-          taskStatus,
-          cancelled: true,
-          forcedKill: false,
-        };
       }
       const now = new Date().toISOString();
       let taskStatus = task.status;
@@ -1935,10 +1966,10 @@ export class HostService {
       void this.drainQueuedDispatches();
       return {
         taskId: task.taskId,
-        dispatchId: params.dispatchId ?? null,
+        dispatchId: currentId ?? null,
         status: taskStatus,
         taskStatus,
-        cancelled: false,
+        cancelled: !!queued || !!launchingId || (!!pending && this.finalizingExecutions.has(pending.dispatchId)),
         forcedKill: false,
       };
     }
@@ -2118,7 +2149,7 @@ export class HostService {
     const active = [...this.activeExecutions.values()];
     await Promise.all([
       ...active.map((item) => item.finalizePromise),
-      ...this.finalizingExecutions,
+      ...this.finalizingExecutions.values(),
     ]);
   }
 
@@ -2127,6 +2158,7 @@ export class HostService {
       return;
     }
     this.closing = true;
+    for (const controller of this.gitCancels.values()) controller.abort();
     if (this.activeDrainPromise) {
       await Promise.race([
         this.activeDrainPromise,
@@ -2169,10 +2201,12 @@ export class HostService {
     }
 
     const closeWaitMs = Math.max(this.defaultCancelGracePeriodMs + 1_000, 3_000);
+    const settle = (promise: Promise<unknown>) => promise.then(() => undefined, () => undefined);
     await Promise.race([
       Promise.all([
-        ...active.map((item) => item.finalizePromise),
-        ...this.finalizingExecutions,
+        ...active.map((item) => settle(item.finalizePromise)),
+        ...[...this.finalizingExecutions.values()].map(settle),
+        ...[...this.inflightLaunches.values()].map(settle),
       ]),
       new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, closeWaitMs);
@@ -3083,12 +3117,124 @@ export class HostService {
     }
   }
 
+  private startLaunch(input: {
+    dispatchId?: string;
+    task: TaskRecord;
+    adapter: WorkerAdapter;
+    sessionId: string;
+    createSession: boolean;
+    sessionReuseReason?: string;
+    fallback?: () => string;
+    nativeSessionId?: string;
+    role: WorkerRole;
+    mode: ExecutionMode;
+    workspace: string;
+    prompt: string;
+    idempotencyKey: string;
+    planVersion: number | null;
+    approvalId: string | null;
+    timeoutMs: number;
+  }): Promise<LaunchTicket> {
+    if (this.inflightLaunches.has(input.idempotencyKey)) {
+      throw new ZimoRpcError("TASK_ALREADY_RUNNING", "Dispatch already launching");
+    }
+    let resolve!: (value: LaunchTicket) => void;
+    let reject!: (reason: unknown) => void;
+    const inflight = new Promise<LaunchTicket>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    this.inflightLaunches.set(input.idempotencyKey, inflight);
+    void this.launchExecution(input).then(resolve, reject).finally(() => {
+      if (this.inflightLaunches.get(input.idempotencyKey) === inflight) {
+        this.inflightLaunches.delete(input.idempotencyKey);
+      }
+    });
+    return inflight;
+  }
+
+  private async adoptedDispatch(
+    idempotencyKey: string,
+    taskId: string,
+    worker: WorkerName,
+    role: WorkerRole,
+    mode: ExecutionMode,
+  ): Promise<DispatchTaskResult | null> {
+    const inflight = this.inflightLaunches.get(idempotencyKey);
+    if (!inflight) return null;
+    const launched = await inflight;
+    const execution = this.db.getExecution(launched.dispatchId);
+    if (
+      !execution ||
+      execution.taskId !== taskId ||
+      execution.worker !== worker ||
+      execution.role !== role ||
+      execution.mode !== mode
+    ) {
+      throw new ZimoRpcError(
+        "DUPLICATE_DISPATCH",
+        `idempotencyKey ${idempotencyKey} was already used for a different dispatch (${launched.dispatchId})`,
+        { existingDispatchId: launched.dispatchId },
+      );
+    }
+    const managedWt = this.worktreeManager.listManaged().find((wt) => wt.taskId === taskId);
+    return {
+      dispatchId: launched.dispatchId,
+      taskId,
+      sessionId: launched.sessionId,
+      sessionReused: launched.sessionReused,
+      sessionReuseReason: launched.sessionReuseReason,
+      attempt: launched.attempt,
+      worker,
+      status: launched.status,
+      idempotentHit: true,
+      ...(managedWt ? { worktreePath: managedWt.path, worktreeBranch: managedWt.branch } : {}),
+      startedAt: launched.startedAt,
+    };
+  }
+
+  private async adoptedMessage(
+    idempotencyKey: string,
+    taskId: string,
+    sessionId: string,
+  ): Promise<MessageWorkerResult | null> {
+    const inflight = this.inflightLaunches.get(idempotencyKey);
+    if (!inflight) return null;
+    const launched = await inflight;
+    const execution = this.db.getExecution(launched.dispatchId);
+    const session = execution?.sessionId ? this.db.getSession(execution.sessionId) : null;
+    if (
+      !execution ||
+      execution.taskId !== taskId ||
+      execution.sessionId !== sessionId ||
+      !session?.nativeSessionId
+    ) {
+      throw new ZimoRpcError(
+        "DUPLICATE_DISPATCH",
+        `idempotencyKey ${idempotencyKey} was already used for a different dispatch (${launched.dispatchId})`,
+        { existingDispatchId: launched.dispatchId },
+      );
+    }
+    return {
+      dispatchId: launched.dispatchId,
+      taskId,
+      sessionId,
+      nativeSessionId: session.nativeSessionId,
+      attempt: launched.attempt,
+      worker: execution.worker,
+      status: launched.status,
+      idempotentHit: true,
+      startedAt: launched.startedAt,
+    };
+  }
+
   private async launchExecution(input: {
     dispatchId?: string;
     task: TaskRecord;
     adapter: WorkerAdapter;
     sessionId: string;
     createSession: boolean;
+    target?: DispatchTaskParams["target"];
     sessionReuseReason?: string;
     fallback?: () => string;
     nativeSessionId?: string;
@@ -3110,6 +3256,29 @@ export class HostService {
     startedAt: string;
   }> {
     const dispatchId = input.dispatchId ?? generateId("disp");
+    let baseline: WorkspaceBaselineSnapshot | null = null;
+    if (input.mode === "workspace-write") {
+      // A queued dispatch already owns its launch slot during the snapshot.
+      const taskId = input.task.taskId;
+      const launchingId = this.launchingTasks.get(taskId);
+      if (launchingId && launchingId !== dispatchId)
+        throw new ZimoRpcError("TASK_ALREADY_RUNNING", "Task already launching");
+      this.launchingTasks.set(taskId, dispatchId);
+      const controller = new AbortController();
+      this.gitCancels.set(taskId, controller);
+      if (this.closing || this.closed || this.launchCancelRequested.has(taskId)) controller.abort();
+      try {
+        baseline = await captureWorkspaceBaselineAsync(input.workspace, controller.signal);
+        if (controller.signal.aborted || this.closing || this.closed || this.launchCancelRequested.has(taskId))
+          throw new ZimoRpcError("INVALID_STATE_TRANSITION", "Launch cancelled or host shutting down");
+      } finally {
+        if (this.gitCancels.get(taskId) === controller) this.gitCancels.delete(taskId);
+        if (!launchingId) {
+          this.launchingTasks.delete(taskId);
+          this.launchCancelRequested.delete(taskId);
+        }
+      }
+    }
     const startedAtMs = Date.now();
     const startedAt = new Date(startedAtMs).toISOString();
     const attempt = this.db.getNextAttemptNumber(input.task.taskId);
@@ -3482,10 +3651,7 @@ export class HostService {
       cancelRequested: false,
       timedOutByHost: false,
       flushProgress,
-      baseline:
-        input.mode === "workspace-write"
-          ? captureWorkspaceBaseline(input.workspace)
-          : null,
+      baseline,
       finalizePromise,
       resolveFinalize,
     };
@@ -3607,16 +3773,26 @@ export class HostService {
         );
       })
       .finally(() => {
-        this.finalizingExecutions.delete(taskPromise);
+        this.finalizingExecutions.delete(active.dispatchId);
         active.resolveFinalize();
       });
-    this.finalizingExecutions.add(taskPromise);
+    this.finalizingExecutions.set(active.dispatchId, taskPromise);
   }
 
   private async completeFinalizeExecution(
     active: ActiveExecution,
     result: WorkerExecutionResult,
   ): Promise<void> {
+    // Keep the execution in flight until both Git and telemetry have finished.
+    let status: ReturnType<typeof readWorkspaceStatus> | null = null;
+    if (active.mode === "workspace-write") {
+      const controller = new AbortController();
+      this.gitCancels.set(active.taskId, controller);
+      if (this.closing || this.closed || active.cancelRequested) controller.abort();
+      status = readWorkspaceStatus(active.workspace, 3_000, controller.signal).finally(() => {
+        if (this.gitCancels.get(active.taskId) === controller) this.gitCancels.delete(active.taskId);
+      });
+    }
     let effectiveUsage: Usage = result.usage;
     let effectiveModel: string | null = result.model ?? null;
     const effectiveTransport = result.transport ?? active.adapter.transport;
@@ -3629,23 +3805,28 @@ export class HostService {
       this.tokenOptimizer?.isEnabled() &&
       this.tokenOptimizer.enrichOnFinish
     ) {
-      const enriched = await this.tokenOptimizer.enrichExecution({
-        dispatchId: active.dispatchId,
-        worker: active.worker,
-        nativeSessionId: result.nativeSessionId,
-        // Preserve raw cumulative counters until after differencing.
-        baseUsage: null,
-        model: effectiveModel,
-        timeoutMs: 4_000,
-      });
-      if (enriched) {
-        effectiveUsage = enriched;
-        if (!effectiveModel && enriched.model) {
-          effectiveModel = enriched.model;
+      try {
+        const enriched = await this.tokenOptimizer.enrichExecution({
+          dispatchId: active.dispatchId,
+          worker: active.worker,
+          nativeSessionId: result.nativeSessionId,
+          // Preserve raw cumulative counters until after differencing.
+          baseUsage: null,
+          model: effectiveModel,
+          timeoutMs: 4_000,
+        });
+        if (enriched) {
+          effectiveUsage = enriched;
+          if (!effectiveModel && enriched.model) {
+            effectiveModel = enriched.model;
+          }
         }
+      } catch {
+        // Keep the worker-reported usage and still write the terminal row.
       }
     }
 
+    const files = status ? await status : null;
     if (this.closed) {
       return;
     }
@@ -3653,7 +3834,8 @@ export class HostService {
     const endedAt = new Date().toISOString();
     const timedOut = result.timedOut || active.timedOutByHost;
     const cancelled =
-      !timedOut && (result.cancelled || active.cancelRequested);
+      !timedOut && (result.cancelled || active.cancelRequested ||
+        this.db.getTask(active.taskId)?.status === "CANCELLED");
 
     const finalStatus = cancelled
       ? "CANCELLED"
@@ -3902,68 +4084,27 @@ export class HostService {
       });
     }
 
-    let verification: {
-      emptyOutput: boolean;
-      timedOut: boolean;
-      cancelled: boolean;
-      gitChecked: boolean;
-      changedFiles: string[];
-      untrackedFiles: string[];
-      preExistingFiles?: string[];
-      baselineDeltaFiles?: string[];
-    } = {
+    const fileEvidence = files?.gitChecked
+      ? {
+          gitChecked: true,
+          changedFiles: files.changedFiles,
+          untrackedFiles: files.untrackedFiles,
+          ...(active.baseline?.gitChecked
+            ? {
+                preExistingFiles: active.baseline.preExistingPaths,
+                baselineDeltaFiles: computeBaselineDeltaPaths(
+                  active.baseline, files.changedFiles, files.untrackedFiles,
+                ),
+              }
+            : {}),
+        }
+      : { gitChecked: false };
+    const verification = {
       emptyOutput: (result.outputText ?? "").trim().length === 0,
       timedOut,
       cancelled,
-      gitChecked: false,
-      changedFiles: [],
-      untrackedFiles: [],
+      ...fileEvidence,
     };
-    if (active.mode === "workspace-write" && fs.existsSync(active.workspace)) {
-      try {
-        const gitRes = spawnSync(
-          "git",
-          ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-          {
-            cwd: active.workspace,
-            encoding: "utf8",
-            windowsHide: true,
-            timeout: 3_000,
-          },
-        );
-        if (gitRes.status === 0 && typeof gitRes.stdout === "string") {
-          const changedFiles: string[] = [];
-          const untrackedFiles: string[] = [];
-          const records = gitRes.stdout.split("\0");
-          for (let i = 0; i < records.length; i++) {
-            const record = records[i]!;
-            if (record.length < 4) continue;
-            const code = record.slice(0, 2);
-            // In -z mode a rename or copy lists the destination before the source.
-            if (/[RC]/.test(code) && records[i + 1]) changedFiles.push(records[++i]!);
-            (code === "??" ? untrackedFiles : changedFiles).push(record.slice(3));
-          }
-          verification = {
-            ...verification,
-            gitChecked: true,
-            changedFiles,
-            untrackedFiles,
-            ...(active.baseline?.gitChecked
-              ? {
-                  preExistingFiles: active.baseline.preExistingPaths,
-                  baselineDeltaFiles: computeBaselineDeltaPaths(
-                    active.baseline,
-                    changedFiles,
-                    untrackedFiles,
-                  ),
-                }
-              : {}),
-          };
-        }
-      } catch {
-        // Best-effort zero-token post-execution check only
-      }
-    }
 
     let activeCooldown: ActiveWorkerCooldown | null = null;
     if (finalStatus === "SUCCEEDED") {

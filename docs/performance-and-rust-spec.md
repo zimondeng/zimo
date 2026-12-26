@@ -123,9 +123,12 @@ pnpm test
 pnpm evals
 node scripts/bench-usage.mjs
 node scripts/bench-help.mjs
+node scripts/bench-rpc.mjs
 ```
 
 运行 [帮助基准](../scripts/bench-help.mjs) 前确认 PATH 中的 `zimo`（Windows 使用 `zimo.cmd`）指向当前构建。脚本交替采样直接入口与已安装命令，校验帮助输出一致。当前命令不覆盖交互就绪、进程树采样或双 Host 对照。真实模型评测使用 `pnpm evals:live`，需另行配置对应套件、凭据、隔离工作区及费用预算。跳过的用例不得计为通过。
+
+[F2 基准](../scripts/bench-rpc.mjs) 每轮新建隔离仓库和 mock Host，用 Git fsmonitor 模拟 150 ms 延迟。确认 Git 已进入慢操作后，通过 stdio 并发发送 4 个 `query_task`，统计从发出到全部返回的墙钟时间。传入基线构建入口即可交替采样，例如 `node scripts/bench-rpc.mjs ../zimo-base/packages/host/dist/bin/zimo-host.js`。该脚本只比较 Node Host。取消、写入互斥和延迟遥测由 [Host 回归测试](../packages/host/src/__tests__/responsiveness.test.ts) 验证。
 
 每次评审提交一份对照表，列出场景、A/B 版本、样本数、基线、候选值、变化比例、覆盖率、失败原因、回退演练和结论。结论限定为保留 TS、继续隔离试验、允许可选发布或提请默认切换。
 
