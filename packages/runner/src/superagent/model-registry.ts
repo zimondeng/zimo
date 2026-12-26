@@ -1,5 +1,5 @@
 import type { RunnerLlmApi, RunnerLlmConfig } from "@zimo/protocol";
-import { builtinModels } from "@earendil-works/pi-ai/providers/all";
+import { builtinModels } from "../agent/builtin-models.js";
 import {
   listCcSwitchProviders,
   resolveCcSwitchSelection,

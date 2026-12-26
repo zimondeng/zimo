@@ -167,8 +167,14 @@ export class TraceWriter {
 
     if (event.runId) {
       const tracePath = this.getTraceFilePath(event.runId);
-      fs.mkdirSync(path.dirname(tracePath), { recursive: true });
-      fs.appendFileSync(tracePath, serializeNdjson(event), "utf8");
+      const line = serializeNdjson(event);
+      try {
+        fs.appendFileSync(tracePath, line, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        fs.mkdirSync(path.dirname(tracePath), { recursive: true });
+        fs.appendFileSync(tracePath, line, "utf8");
+      }
     }
 
     for (const listener of this.listeners) {

@@ -9,7 +9,7 @@ import {
   ZimoRpcError,
   createUnavailableUsage,
 } from "@zimo/protocol";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MockWorkerAdapter,
   createMockWorkerAdapters,
@@ -922,6 +922,37 @@ describe("HostService core control plane", () => {
       }),
       "UNSUPPORTED_CAPABILITY",
     );
+  });
+
+  it("appends before notification, recreates missing trace directories and propagates other errors", async () => {
+    const { host, workspace, zimoHome } = setupEnv();
+    const { runId } = await host.createTask({ schemaVersion: SCHEMA_VERSION, workspace, goal: "trace" });
+    const file = host.traceWriter.getTraceFilePath(runId);
+    const snapshots: string[][] = [];
+    const off = host.traceWriter.subscribe(() => {
+      snapshots.push(readTraceFile(zimoHome, runId).map(e => e.eventId));
+    });
+    const marker = "sensitive-fixture";
+    const emit = () => host.traceWriter.emit({ runId, eventType: "error", payload: { token: marker } });
+    const mkdir = vi.spyOn(fs, "mkdirSync");
+    try {
+      const before = readTraceFile(zimoHome, runId).map(e => e.eventId);
+      const first = emit(), second = emit();
+      expect(snapshots).toEqual([[...before, first.eventId], [...before, first.eventId, second.eventId]]);
+      expect(mkdir).not.toHaveBeenCalledWith(path.dirname(file), expect.anything());
+      const backup = path.dirname(file) + "-old";
+      fs.renameSync(path.dirname(file), backup);
+      const third = emit();
+      expect(snapshots[2]).toEqual([third.eventId]);
+      expect(fs.readFileSync(file, "utf8")).not.toContain(marker);
+      const failure = Object.assign(new Error("trace denied"), { code: "EACCES" });
+      vi.spyOn(fs, "appendFileSync").mockImplementationOnce(() => { throw failure; });
+      expect(emit).toThrow(failure);
+      expect(snapshots).toHaveLength(3);
+    } finally {
+      off();
+      vi.restoreAllMocks();
+    }
   });
 
   it("writes redacted trace.jsonl and preserves honest null usage + all artifact refs in read_result", async () => {

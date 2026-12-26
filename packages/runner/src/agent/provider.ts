@@ -8,13 +8,11 @@ import {
   type Models,
   type ProviderAuth,
 } from "@earendil-works/pi-ai";
-import {
-  anthropicMessagesApi,
-  openAICompletionsApi,
-  openAIResponsesApi,
-} from "@earendil-works/pi-ai/compat";
+import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
+import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import type { RunnerLlmApi } from "@zimo/protocol";
-import { builtinModels } from "@earendil-works/pi-ai/providers/all";
+import { builtinModels } from "./builtin-models.js";
 import {
   DEFAULT_LLM_API_KEY_ENV,
   resolveRunnerApiKey,
@@ -151,10 +149,10 @@ export function resolvePiProvider(
   const getApiKey = (_provider: string): string | undefined =>
     resolveRunnerApiKey(runnerConfig, env);
 
-  const builtin = builtinModels();
+  const builtin = runnerConfig.baseUrl ? undefined : builtinModels();
 
   // 1. Built-in provider & catalog model without custom baseUrl or explicit api override.
-  if (!runnerConfig.baseUrl && !runnerConfig.api) {
+  if (builtin && !runnerConfig.api) {
     const builtinModel = builtin.getModel(
       runnerConfig.provider,
       runnerConfig.model,
@@ -186,7 +184,7 @@ export function resolvePiProvider(
 
   const resolvedBaseUrl =
     runnerConfig.baseUrl ||
-    builtin.getProvider(runnerConfig.provider)?.baseUrl ||
+    builtin?.getProvider(runnerConfig.provider)?.baseUrl ||
     (resolvedApi === "anthropic-messages"
       ? "https://api.anthropic.com"
       : "https://api.openai.com/v1");

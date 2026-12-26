@@ -4,8 +4,10 @@ import fs from "node:fs";
 import { Session } from "node:inspector/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
-const [, script, role, arg] = process.argv;
+const [, script, role, arg, hostUrl] = process.argv;
+const current = new URL("../packages/host/dist/index.js", import.meta.url).href;
 const workers = ["codex", "claude", "agy", "grok"];
 const memory = () => Object.fromEntries(Object.entries(process.memoryUsage())
   .map(([key, bytes]) => [key, bytes / 2 ** 20]));
@@ -42,6 +44,14 @@ function summarize({ nodes }) {
 }
 
 async function profile(work) {
+  if (hostUrl) {
+    // Compare wall time without the inspector or the RSS sampling timer.
+    const start = performance.now();
+    const cpu = process.cpuUsage();
+    await work();
+    const { user, system } = process.cpuUsage(cpu);
+    return { elapsedMs: performance.now() - start, cpuMs: (user + system) / 1000 };
+  }
   const session = new Session();
   session.connect();
   try {
@@ -65,7 +75,7 @@ async function profile(work) {
 }
 
 if (role === "host") {
-  const { createHostService, createMockWorkerAdapters, StdioRpcServer } = await import("../packages/host/dist/index.js");
+  const { createHostService, createMockWorkerAdapters, StdioRpcServer } = await import(hostUrl ?? current);
   const hostService = createHostService({ zimoHome: path.join(arg, "home"), allowedWorkspaces: [arg],
     adapters: createMockWorkerAdapters(), maxConcurrentExecutions: 4, tokenOptimizer: false });
   const server = new StdioRpcServer({ hostService });
@@ -81,7 +91,7 @@ if (role === "host") {
 } else if (role === "runner") {
   const { HostClient } = await import("../packages/runner/dist/rpc/host-client.js");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-profile-"));
-  const client = new HostClient({ hostArgs: [script, "host", root] });
+  const client = new HostClient({ hostArgs: [script, "host", root, ...(hostUrl ? [hostUrl] : [])] });
   const batches = Number(arg);
   try {
     await client.queryTask({ limit: 1 });
@@ -106,6 +116,16 @@ if (role === "host") {
   } finally {
     await client.close();
     fs.rmSync(root, { recursive: true, force: true });
+  }
+} else if (role === "--baseline") {
+  const versions = [["baseline", pathToFileURL(arg).href], ["current", current]];
+  for (let i = 0; i < 33; i++) {
+    for (const [name, url] of versions) {
+      const result = JSON.parse(execFileSync(process.execPath, [script, "runner", "10", url],
+        { timeout: 120000, encoding: "utf8" }));
+      console.log(JSON.stringify({ name, warmup: i < 3, ...result }));
+    }
+    versions.reverse();
   }
 } else {
   const smoke = process.argv.includes("--smoke");

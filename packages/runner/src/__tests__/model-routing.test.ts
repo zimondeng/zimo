@@ -2,13 +2,33 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import * as catalog from "../agent/builtin-models.js";
 import { ZimoConfigSchema } from "@zimo/protocol";
 import { HostClient, PiRunner, editModelRoute, buildRunnerTools, loadZimoConfig, resolveModelChoice,
-  runParallelDirectWorkflow, runZimoCli, selectWorkerForRole } from "../index.js";
+  resolvePiProvider, runParallelDirectWorkflow, runZimoCli, selectWorkerForRole } from "../index.js";
 
 const sample = fs.readFileSync(new URL("../../../../docs/model-routes.example.json", import.meta.url), "utf8");
 const { modelRoutes } = ZimoConfigSchema.parse(JSON.parse(sample));
+
+it("skips the catalog only when a gateway URL is configured", () => {
+  const config = { provider: "openai", model: "gpt-4o", apiKeyEnv: "LOCAL",
+    apiKeyConfigured: false, source: "config" as const };
+  const load = vi.spyOn(catalog, "builtinModels");
+  try {
+    const baseUrl = "http://127.0.0.1:11434/v1";
+    expect(resolvePiProvider({ ...config, baseUrl }, {}).model.baseUrl).toBe(baseUrl);
+    expect(load).not.toHaveBeenCalled();
+  } finally {
+    load.mockRestore();
+  }
+  const builtin = resolvePiProvider(config, {});
+  expect(builtin.isCustomGateway).toBe(false);
+  expect(builtin.model.id).toBe(config.model);
+  const custom = resolvePiProvider({ ...config, provider: "deepseek", api: "openai-completions", model: "custom" }, {});
+  expect(custom.isCustomGateway).toBe(true);
+  expect(custom.model.baseUrl).toBe(builtin.models.getProvider("deepseek")?.baseUrl);
+});
 
 it("routes by task and candidate through Host, with independent brain settings", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-routes-"));

@@ -33,7 +33,7 @@ function phases(home) {
   return values;
 }
 
-async function measure(trace) {
+async function measure({ trace, binary = entry }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-tui-"));
   const home = path.join(root, "home");
   const workspace = path.join(root, "workspace");
@@ -60,7 +60,7 @@ async function measure(trace) {
       ZIMO_DISABLE_AUTO_UPDATE: "1", ZIMO_NO_UPDATE_CHECK: "1", NO_PROXY: "127.0.0.1" };
     if (trace) env.NODE_OPTIONS = "--import=" + new URL("./tui-probes.mjs", import.meta.url).href;
     const start = performance.now();
-    const child = spawn(process.execPath, ["--import", tty, entry, "--mock-workers"], {
+    const child = spawn(process.execPath, ["--import", tty, binary, "--mock-workers"], {
       cwd: workspace, env, windowsHide: true, timeout: 15000,
     });
     let screen = "", errors = "";
@@ -97,22 +97,25 @@ async function measure(trace) {
   }
 }
 
-const groups = process.argv.includes("--phases") ? [false, true] : [false];
-const samples = new Map(groups.map(trace => [trace, []]));
+const baseline = process.argv.indexOf("--baseline");
+const groups = baseline !== -1
+  ? [{ name: "baseline", binary: path.resolve(process.argv[baseline + 1]) }, { name: "current" }]
+  : process.argv.includes("--phases") ? [{ trace: false }, { trace: true }] : [{}];
+const samples = new Map(groups.map(group => [group, []]));
 for (let i = 0; i < (process.argv.includes("--smoke") ? 1 : 33); i++) {
-  for (const trace of groups) {
-    const row = await measure(trace);
-    if (!i) console.log(JSON.stringify({ ...(groups.length > 1 && { trace }), first: row }));
-    if (i >= 3) samples.get(trace).push(row);
+  for (const group of groups) {
+    const row = await measure(group);
+    if (!i) console.log(JSON.stringify({ name: group.name, trace: group.trace, first: row }));
+    if (i >= 3) samples.get(group).push(row);
   }
   groups.reverse();
 }
-for (const [trace, rows] of samples) {
+for (const [{ name, trace }, rows] of samples) {
   if (!rows.length) continue;
   const summary = {};
   for (const key of Object.keys(rows[0])) {
     const sorted = rows.map(row => row[key]).sort((a, b) => a - b);
     summary[key] = { p50: (sorted[14] + sorted[15]) / 2, p95: sorted[28] };
   }
-  console.log(JSON.stringify({ ...(groups.length > 1 && { trace }), samples: rows.length, summary }));
+  console.log(JSON.stringify({ name, trace, samples: rows.length, summary }));
 }

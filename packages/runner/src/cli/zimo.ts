@@ -55,28 +55,19 @@ import {
   SOFT_COMPACT_RATIO,
   SuperagentRunner,
 } from "../superagent/index.js";
-import {
-  ChannelGateway,
-  ChannelStore,
-  DingTalkChannelAdapter,
-  QqChannelAdapter,
-  TelegramChannelAdapter,
-  resolveChannelsDbPath,
-  type ChannelAdapter,
-} from "../channels/index.js";
+import { ChannelStore, resolveChannelsDbPath } from "../channels/channel-store.js";
+import type { ChannelAdapter, ChannelGateway } from "../channels/index.js";
 import { runZimoTui } from "../tui/index.js";
-import { runInitWizard } from "./init-wizard.js";
 import {
   HostClient,
   type HostClientOptions,
   type HostRpcClient,
 } from "../rpc/host-client.js";
-import {
+import type {
   runDirectTask,
-  runParallelDirectWorkflow,
-  type ParallelBranchSpec,
-  type ParallelDirectRunResult,
-  type ParallelSynthesizeSpec,
+  ParallelBranchSpec,
+  ParallelDirectRunResult,
+  ParallelSynthesizeSpec,
 } from "./direct-orchestrator.js";
 import {
   DEFAULT_GITHUB_REPO,
@@ -339,6 +330,7 @@ export async function runCommand(
       (parsed.booleans.has("interactive") || Boolean(stdinStream.isTTY));
 
     if (shouldWizard) {
+      const { runInitWizard } = await import("./init-wizard.js");
       const zimoHome = resolveZimoHome(zimoHomeFlag, env);
       const defaultWorkspace = path.resolve(getFlag(parsed, "workspace") ?? cwd());
       const ccSwitchDbPath = getFlag(parsed, "ccswitch-db")?.trim();
@@ -1821,6 +1813,7 @@ async function handleRun(
 
     const client = makeHostClient(false);
     try {
+      const { runParallelDirectWorkflow } = await import("./direct-orchestrator.js");
       const result = await runParallelDirectWorkflow(client, {
         candidate,
         modelRoutes: loadedConfig.config.modelRoutes,
@@ -1876,6 +1869,7 @@ async function handleRun(
   const client = makeHostClient(false);
   try {
     if (useDirect) {
+      const { runDirectTask } = await import("./direct-orchestrator.js");
       const result = await runDirectTask(client, {
         candidate,
         modelRoutes: loadedConfig.config.modelRoutes,
@@ -2126,6 +2120,7 @@ async function handleChat(
       promptRl.close();
     }
     if (answer === "" || answer === "y" || answer === "yes") {
+      const { runInitWizard } = await import("./init-wizard.js");
       await runInitWizard({
         zimoHome: loadedConfig.zimoHome,
         defaultWorkspace: workspace,
@@ -3435,6 +3430,8 @@ async function handleChannel(
     }
 
     if (sub === "start") {
+      const { ChannelGateway, TelegramChannelAdapter, DingTalkChannelAdapter, QqChannelAdapter } =
+        await import("../channels/index.js");
       const platformFilter = getFlag(parsed, "platform")
         ? parseChannelPlatformArg(getFlag(parsed, "platform"))
         : null;
