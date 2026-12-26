@@ -76,6 +76,16 @@ import {
   type ParallelDirectRunResult,
   type ParallelSynthesizeSpec,
 } from "./direct-orchestrator.js";
+import {
+  DEFAULT_GITHUB_REPO,
+  detectInstallContext,
+  getUpdateStatus,
+  maybeSpawnBackgroundUpdate,
+  performUpdate,
+  rollbackUpdate,
+  setAutoUpdateEnabled,
+  type UpdateStatusReport,
+} from "../update/index.js";
 import { VALUE_FLAGS, type ParsedArgs } from "./entry.js";
 
 export interface ZimoCliDependencies {
@@ -275,6 +285,33 @@ export async function runCommand(
   const zimoHomeFlag = getFlag(parsed, "zimo-home");
   const extraAllowedWorkspaces = getFlagAll(parsed, "allowed-workspace");
 
+  // Detached background silent auto-update worker (spawned by maybeSpawnBackgroundUpdate).
+  if (command === "__bg-update") {
+    try {
+      const zimoHome = resolveZimoHome(zimoHomeFlag, env);
+      const installDir = getFlag(parsed, "install-dir")?.trim();
+      const repo = getFlag(parsed, "repo")?.trim();
+      const manifestUrl = getFlag(parsed, "manifest-url")?.trim();
+      await performUpdate({
+        zimoHome,
+        ...(installDir ? { installDir } : {}),
+        ...(repo ? { repo } : {}),
+        ...(manifestUrl ? { manifestUrl } : {}),
+        env,
+        background: true,
+        silent: true,
+      });
+    } catch {
+      // Background auto-update must always exit silently.
+    }
+    return 0;
+  }
+
+  // `update` runs before loadZimoConfig so it works prior to `zimo init` or when Host is broken.
+  if (command === "update") {
+    return handleUpdate(parsed, restArgs, zimoHomeFlag, env, jsonOutput, writeOut, writeErr);
+  }
+
   // `init` runs interactive CC Switch / manual wizard on TTY when no explicit non-interactive flags are passed.
   if (command === "init") {
     const stdinStream = (deps.stdin ?? process.stdin) as NodeJS.ReadableStream & {
@@ -376,6 +413,20 @@ export async function runCommand(
 
   const makeHostClient = createClientFactory(deps, loadedConfig, parsed);
   const { effectiveEnv } = resolveEffectiveZimoEnv(loadedConfig.zimoHome, env);
+
+  try {
+    const bgDecision = maybeSpawnBackgroundUpdate({
+      zimoHome: loadedConfig.zimoHome,
+      env,
+    });
+    if (bgDecision.pendingRestartVersion && !jsonOutput) {
+      writeErr(
+        `[zimo] Updated to v${bgDecision.pendingRestartVersion} in the background. Restart zimo to use the new version.\n`,
+      );
+    }
+  } catch {
+    // Non-fatal: never block normal CLI execution on update check errors.
+  }
 
   try {
     switch (command) {
@@ -906,6 +957,174 @@ function handleInit(
   return 0;
 }
 
+function formatUpdateStatusLines(status: UpdateStatusReport): string[] {
+  const lines = [
+    "Zimo Update Status",
+    `  Install Mode:      ${status.managed ? "managed (GitHub Releases)" : "source/dev checkout"}`,
+    `  Install Dir:       ${status.installDir}`,
+    `  Running Version:   v${status.runningVersion}`,
+    `  Active Version:    ${status.activeVersion ? `v${status.activeVersion}` : "n/a"}`,
+    `  Previous Version:  ${status.previousVersion ? `v${status.previousVersion}` : "n/a"}`,
+    `  Installed Slots:   ${status.installedVersions.length > 0 ? status.installedVersions.map((v) => `v${v}`).join(", ") : "(none)"}`,
+    `  Target:            ${status.target ?? `unsupported (${process.platform}-${process.arch})`}`,
+    `  Repository:        ${status.repo}`,
+    `  Auto-Update:       ${status.autoUpdateEnabled ? "enabled" : "disabled"}`,
+    `  Lock Active:       ${String(status.lockActive)}`,
+  ];
+  if (status.pendingRestartVersion) {
+    lines.push(`  Pending Restart:   v${status.pendingRestartVersion} (restart zimo to activate)`);
+  }
+  if (status.lastCheckedAt) {
+    lines.push(
+      `  Last Check:        ${status.lastCheckResult ?? "unknown"} at ${status.lastCheckedAt}${status.latestVersion ? ` (latest=v${status.latestVersion})` : ""}`,
+    );
+  }
+  if (status.lastAppliedAt) {
+    lines.push(`  Last Applied:      ${status.lastAppliedAt}${status.stagedVersion ? ` (v${status.stagedVersion})` : ""}`);
+  }
+  if (status.lastError) {
+    lines.push(`  Last Error:        ${status.lastError}`);
+  }
+  return lines;
+}
+
+async function handleUpdate(
+  parsed: ParsedArgs,
+  restArgs: readonly string[],
+  zimoHomeFlag: string | undefined,
+  env: NodeJS.ProcessEnv,
+  jsonOutput: boolean,
+  writeOut: (s: string) => void,
+  writeErr: (s: string) => void,
+): Promise<number> {
+  const zimoHome = resolveZimoHome(zimoHomeFlag, env);
+  const installDir = getFlag(parsed, "install-dir")?.trim();
+  const repo = getFlag(parsed, "repo")?.trim();
+  const manifestUrl = getFlag(parsed, "manifest-url")?.trim();
+  const autoFlag = getFlag(parsed, "auto")?.trim().toLowerCase();
+  const baseOpts = {
+    zimoHome,
+    env,
+    ...(installDir ? { installDir } : {}),
+    ...(repo ? { repo } : {}),
+    ...(manifestUrl ? { manifestUrl } : {}),
+  };
+
+  if (autoFlag !== undefined) {
+    if (autoFlag !== "on" && autoFlag !== "off") {
+      writeErr("Usage: zimo update --auto <on|off> [--json]\n");
+      return 2;
+    }
+    const context = detectInstallContext(baseOpts);
+    const enabled = autoFlag === "on";
+    const state = setAutoUpdateEnabled(context.installDir, enabled);
+    if (jsonOutput) {
+      writeOut(`${JSON.stringify({ status: "ok", installDir: context.installDir, autoUpdateEnabled: state.autoUpdateEnabled }, null, 2)}\n`);
+    } else {
+      writeOut(`Auto-update ${enabled ? "enabled" : "disabled"} (${context.installDir}).\n`);
+    }
+    return 0;
+  }
+
+  if (parsed.booleans.has("status")) {
+    const status = getUpdateStatus(baseOpts);
+    if (jsonOutput) {
+      writeOut(`${JSON.stringify(status, null, 2)}\n`);
+    } else {
+      writeOut(`${formatUpdateStatusLines(status).join("\n")}\n`);
+    }
+    return 0;
+  }
+
+  const targetVersionRaw =
+    restArgs[0] ?? getFlag(parsed, "to") ?? getFlag(parsed, "version");
+  const context = detectInstallContext(baseOpts);
+  const explicitTargetDir = Boolean(installDir || env["ZIMO_INSTALL_DIR"]?.trim());
+
+  if (parsed.booleans.has("rollback")) {
+    if (!context.managed && !explicitTargetDir) {
+      const message =
+        "Rollback is only available for managed GitHub Releases installations.";
+      if (jsonOutput) {
+        writeOut(`${JSON.stringify({ status: "skipped", managed: false, error: message }, null, 2)}\n`);
+      } else {
+        writeErr(`${message}\n`);
+      }
+      return 1;
+    }
+    const res = rollbackUpdate({
+      ...baseOpts,
+      ...(targetVersionRaw ? { targetVersion: targetVersionRaw } : {}),
+    });
+    if (jsonOutput) {
+      writeOut(`${JSON.stringify(res, null, 2)}\n`);
+    } else if (res.status === "rolled-back") {
+      writeOut(
+        `Rolled back zimo to v${res.activeVersion} (previous: ${res.previousVersion ? `v${res.previousVersion}` : "n/a"}).\n`,
+      );
+    } else {
+      writeErr(`Rollback failed: ${res.error ?? "unknown error"}\n`);
+    }
+    return res.status === "rolled-back" ? 0 : 1;
+  }
+
+  const checkOnly = parsed.booleans.has("check");
+  if (!checkOnly && !context.managed && !explicitTargetDir) {
+    const targetRepo = repo || env["ZIMO_GITHUB_REPO"]?.trim() || DEFAULT_GITHUB_REPO;
+    const installHint =
+      process.platform === "win32"
+        ? `irm https://raw.githubusercontent.com/${targetRepo}/main/scripts/install.ps1 | iex`
+        : `curl -fsSL https://raw.githubusercontent.com/${targetRepo}/main/scripts/install.sh | sh`;
+    const message = [
+      `This zimo (v${context.runningVersion}) is running from a source/dev checkout, not a managed installation.`,
+      "To update a source checkout: git pull && pnpm install && pnpm build",
+      `To switch to the managed self-updating installation: ${installHint}`,
+    ].join("\n");
+    if (jsonOutput) {
+      writeOut(
+        `${JSON.stringify({ status: "skipped", managed: false, runningVersion: context.runningVersion, installHint, error: message }, null, 2)}\n`,
+      );
+    } else {
+      writeErr(`${message}\n`);
+    }
+    return 1;
+  }
+
+  const res = await performUpdate({
+    ...baseOpts,
+    ...(targetVersionRaw ? { targetVersion: targetVersionRaw } : {}),
+    force: parsed.booleans.has("force"),
+    checkOnly,
+    silent: jsonOutput,
+    onProgress: (msg) => {
+      writeOut(`${msg}\n`);
+    },
+  });
+
+  if (jsonOutput) {
+    writeOut(`${JSON.stringify(res, null, 2)}\n`);
+  } else if (res.status === "up-to-date") {
+    writeOut(`zimo is up to date (v${res.activeVersion ?? res.currentVersion}).\n`);
+  } else if (res.status === "update-available") {
+    writeOut(
+      `Update available: v${res.activeVersion ?? res.currentVersion} -> v${res.targetVersion}. Run \`zimo update\` to install.\n`,
+    );
+  } else if (res.status === "updated") {
+    writeOut(
+      `Active version is now v${res.activeVersion}${res.previousVersion ? ` (previous: v${res.previousVersion})` : ""}. Restart any open zimo sessions to use it.\n`,
+    );
+  } else if (res.status === "locked") {
+    writeErr(`${res.error ?? "Another update is already running."}\n`);
+  } else if (res.status === "error") {
+    writeErr(`Update failed: ${res.error ?? "unknown error"}\n`);
+  }
+
+  if (res.status === "error" || res.status === "locked") {
+    return 1;
+  }
+  return 0;
+}
+
 async function handleDoctor(
   makeHostClient: (privilegedCli: boolean) => HostRpcClient,
   loadedConfig: LoadedZimoConfig,
@@ -951,6 +1170,8 @@ async function handleDoctor(
     tokenOptimizer = detectTokenOptimizerEngineForCli(loadedConfig, env);
   }
 
+  const installation = getUpdateStatus({ zimoHome: loadedConfig.zimoHome, env });
+
   const report = {
     node: {
       version: nodeVersion,
@@ -958,6 +1179,7 @@ async function handleDoctor(
     },
     sqlite: sqliteCheck,
     proxy: proxyCheck,
+    installation,
     config: redacted,
     tokenOptimizer,
     ...(recovery ? { recovery } : {}),
@@ -976,6 +1198,8 @@ async function handleDoctor(
     "Zimo Doctor",
     `  Node.js:           v${nodeVersion} (${nodeMajor >= 24 ? "OK" : "REQUIRES >= 24"})`,
     `  node:sqlite:       ${sqliteCheck.available ? "OK" : `UNAVAILABLE (${sqliteCheck.error ?? "unknown"})`}`,
+    `  Install Mode:      ${installation.managed ? `managed (running=v${installation.runningVersion}, active=${installation.activeVersion ? `v${installation.activeVersion}` : "n/a"}, dir=${installation.installDir})` : `source/dev (v${installation.runningVersion})`}`,
+    `  Auto-Update:       ${installation.autoUpdateEnabled ? "enabled" : "disabled"}${installation.pendingRestartVersion ? ` (restart to use v${installation.pendingRestartVersion})` : ""}${installation.lastCheckedAt ? ` (lastCheck=${installation.lastCheckResult ?? "unknown"} @ ${installation.lastCheckedAt})` : ""}`,
     `  ZIMO_HOME:         ${redacted.zimoHome}`,
     `  config.json:       ${redacted.configPath} (${redacted.configFileExists ? "exists" : "not created yet — run `zimo init`"})`,
     `  .env:              ${redacted.envFilePath} (${redacted.envFileExists ? "loaded" : "not present"})`,

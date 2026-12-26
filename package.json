@@ -13,7 +13,10 @@
     "evals": "pnpm --filter @zimo/evals run evals",
     "evals:live": "pnpm --filter @zimo/evals run evals:live",
     "zimo": "node packages/runner/dist/bin/zimo.js",
-    "link:global": "pnpm build && node scripts/link-global.mjs"
+    "link:global": "pnpm build && node scripts/link-global.mjs",
+    "release:pack": "node scripts/build-release.mjs",
+    "release:manifest": "node scripts/generate-release-manifest.mjs",
+    "version:bump": "node scripts/bump-version.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.19.5",

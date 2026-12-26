@@ -23,6 +23,16 @@ it("prints identical help without installed dependencies, child processes or wri
   }
 });
 
+it("prints version without installed dependencies, child processes or write access", () => {
+  const pkg = cli("--version");
+  expect(pkg.status, pkg.stderr).toBe(0);
+  expect(pkg.stdout).toMatch(/^zimo \d+\.\d+\.\d+/);
+
+  const shortFlag = cli("-v");
+  expect(shortFlag.status, shortFlag.stderr).toBe(0);
+  expect(shortFlag.stdout).toBe(pkg.stdout);
+});
+
 it("preserves missing-value errors before subcommand help", () => {
   const result = cli("memory", "search", "--limit", "--help");
   expect(result.status).toBe(2);

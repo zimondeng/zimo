@@ -402,15 +402,10 @@ describe("ChannelGateway & cross-device approval E2E", () => {
       receivedAt: new Date().toISOString(),
     });
     expect(okRes.outcome).toBe("approval_decided");
-    const deadline = Date.now() + 8_000;
-    while (Date.now() < deadline) {
-      await runner.waitForAutoContinue(convId);
-      const q = await privHost.queryTask({ taskId });
-      if (q.executions.some((e) => e.status === "SUCCEEDED")) {
-        break;
-      }
-      await new Promise((r) => setTimeout(r, 50));
-    }
+    // The privileged Host can see the commit before the runner receives worker.finished.
+    await vi.waitFor(() => {
+      expect(adapter.sentTexts.some((m) => m.text.includes("[Zimo L2]"))).toBe(true);
+    }, { timeout: 8_000 });
     await runner.waitForAutoContinue(convId);
 
     const finalState = await privHost.queryTask({ taskId });
@@ -420,9 +415,7 @@ describe("ChannelGateway & cross-device approval E2E", () => {
     expect(v2Record?.decidedBy).toBe("channel:telegram:owner_42");
     expect(v2Record?.status).toBe("CONSUMED");
     expect(finalState.executions).toHaveLength(1);
-    expect(
-      adapter.sentTexts.some((m) => m.text.includes("[Zimo L2]")),
-    ).toBe(true);
+    expect(finalState.executions[0]?.status).toBe("SUCCEEDED");
 
     // 9. Different externalMessageId trying to reuse consumed approval is rejected with zero 2nd write.
     const replayRes = await gateway.handleInbound({

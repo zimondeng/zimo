@@ -15,5 +15,6 @@ export * from "./channels/index.js";
 export * from "./tui/index.js";
 export * from "./cli/init-wizard.js";
 export * from "./cli/direct-orchestrator.js";
+export * from "./update/index.js";
 export { runZimoCli } from "./cli/entry.js";
 export { summarizeTraceEvents, type TraceSummary, type ZimoCliDependencies } from "./cli/zimo.js";

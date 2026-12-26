@@ -1,4 +1,19 @@
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { ZimoCliDependencies } from "./zimo.js";
+
+function readFastPackageVersion(): string {
+  try {
+    const pkgPath = fileURLToPath(new URL("../../package.json", import.meta.url));
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: unknown };
+    if (typeof parsed.version === "string" && parsed.version.trim().length > 0) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // Fall back to default package version when package.json is unreadable.
+  }
+  return "0.1.0";
+}
 
 export interface ParsedArgs {
   positionals: string[];
@@ -45,6 +60,7 @@ export const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "order", "max-chars", "scope", "scope-id", "slug", "title", "body", "body-file",
   "source", "tag", "superseded-by", "key", "value", "expires-at", "param", "max-rows",
   "chat-id", "conversation", "label", "ttl", "platform",
+  "to", "auto", "repo", "manifest-url", "install-dir",
 ]);
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
@@ -69,7 +85,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
         continue;
       }
       const name = token.slice(2);
-      if (VALUE_FLAGS.has(name)) {
+      if (VALUE_FLAGS.has(name) && !(positionals[0] === "update" && name === "status")) {
         const next = argv[i + 1];
         if (next === undefined || (positionals[0] === "memory" && next.startsWith("--"))) {
           throw new Error(`Missing value for flag --${name}`);
@@ -126,8 +142,10 @@ function printHelp(stdout: Pick<NodeJS.WriteStream, "write">): number {
       "    All memory commands accept --zimo-home <dir> and --json.",
       "  zimo usage [--worker <agy|codex|claude|grok>] [--run <runId>] [--task <taskId>] [--days <n>] [--limit <n>] [--backfill] [--json]",
       "  zimo usage dashboard [--worker <agy|codex|claude|grok>] [--no-open] [--grant-consent] [--json]",
+      "  zimo update [version] [--to <version>] [--check] [--status] [--rollback] [--auto <on|off>] [--force] [--repo <owner/repo>] [--json]",
       "",
       "Global flags:",
+      "  -v, --version               Print installed zimo version",
       "  --zimo-home <dir>           Override ZIMO_HOME (default ~/.zimo)",
       "  --allowed-workspace <dir>   Add authorized workspace (repeatable)",
       "  --mock-workers              Use Host mock workers (offline testing)",
@@ -144,6 +162,10 @@ export async function runZimoCli(
   const stdout = deps.stdout ?? process.stdout;
   if (argv[0] === "-h" || argv[0] === "--help" || argv[0] === "help") {
     return printHelp(stdout);
+  }
+  if (argv[0] === "-v" || argv[0] === "--version") {
+    stdout.write(`zimo ${readFastPackageVersion()}\n`);
+    return 0;
   }
 
   let parsed: ParsedArgs;

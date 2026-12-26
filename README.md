@@ -4,18 +4,62 @@ Zimo is an open-source, Pi-like 1-on-1 Superagent CLI that coordinates local cod
 
 ## Quick Start
 
-### Install globally (after publishing or linking locally)
+### 一键安装与后台静默自动更新（免配 Node / pnpm）
+
+通过 GitHub Releases 安装自包含运行时（内置 Node 24 与全部依赖），并启用类似 Claude Code 的后台静默原子更新：
+
+```powershell
+# Windows (PowerShell 5.1 / 7+)
+irm https://raw.githubusercontent.com/zimondeng/zimo/main/scripts/install.ps1 | iex
+```
+
+```sh
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/zimondeng/zimo/main/scripts/install.sh | sh
+```
+
+常用更新命令：
 
 ```bash
-# Option A: npm global install
+zimo --version                  # 查看当前运行版本
+zimo update --status            # 查看托管槽位、自动更新与最近检查状态
+zimo update --check             # 仅检查是否有新版本
+zimo update                     # 立即下载、校验 SHA-256、冒烟验证并原子切换
+zimo update --to 0.2.0          # 安装并切换到指定版本
+zimo update --rollback          # 离线原子回滚到上一版本
+zimo update --auto off          # 关闭后台静默自动更新（on 重新开启）
+```
+
+常用环境变量：
+- `ZIMO_INSTALL_DIR`：自定义安装根目录（默认 `~/.zimo`）
+- `ZIMO_GITHUB_REPO`：自定义 GitHub 仓库（默认 `zimondeng/zimo`）
+- `ZIMO_GITHUB_TOKEN` / `GITHUB_TOKEN`：私有仓库安装或更新时使用的 Token
+- `ZIMO_UPDATE_MANIFEST_URL` / `ZIMO_RELEASE_BASE_URL`：镜像或内网 Release 清单地址覆盖
+- `ZIMO_DISABLE_AUTO_UPDATE=1` / `ZIMO_NO_UPDATE_CHECK=1`：禁用后台静默自动更新
+- `ZIMO_AUTO_UPDATE_INTERVAL_MS`：后台检查间隔（默认 4 小时）
+- `ZIMO_NO_MODIFY_PATH=1`：安装脚本不自动修改 `PATH`
+
+维护者发版流程：
+
+```bash
+pnpm run version:bump 0.2.0
+git commit -am "chore(release): v0.2.0"
+git tag v0.2.0
+git push origin main --tags
+```
+
+推送 `v*` tag 后，`.github/workflows/release.yml` 会自动验证、构建多平台自包含产物，并发布包含 `latest.json` 与 `SHA256SUMS.txt` 的 GitHub Release。
+
+### 从源码安装（本地开发自迭代）
+
+```bash
+# Option A: npm global install (requires Node.js >= 24.0.0)
 npm install -g @zimo/runner
 
 # Option B: link from this monorepo for self-iteration
 pnpm install
 pnpm run link:global
 ```
-
-Requires Node.js `>= 24.0.0`.
 
 ### Initialize configuration
 
