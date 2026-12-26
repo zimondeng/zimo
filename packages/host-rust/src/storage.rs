@@ -85,7 +85,16 @@ pub fn directory(home: &Path, parts: &[&str]) -> Result<PathBuf> {
     let mut path = home.to_owned();
     for part in parts {
         path.push(safe(part)?);
-        if let Err(err) = fs::create_dir(&path)
+    }
+    // Existing artifact and trace directories need no creation or per-parent mkdir calls.
+    if path.is_dir() && dunce::canonicalize(&path)? == path {
+        return Ok(path);
+    }
+    path = home.to_owned();
+    for part in parts {
+        path.push(part);
+        if !path.is_dir()
+            && let Err(err) = fs::create_dir(&path)
             && err.kind() != io::ErrorKind::AlreadyExists
         {
             return Err(err.into());
@@ -247,7 +256,16 @@ impl Host {
         self.verify(art, &mut bytes)?;
         String::from_utf8(bytes).map_err(|_| invalid("Invalid artifact encoding"))
     }
-    pub fn emit(&self, ctx: &Value, kind: &str, status: &str, mut payload: Value) -> Result<()> {
+    pub fn emit(&self, ctx: &Value, kind: &str, status: &str, payload: Value) -> Result<()> {
+        self.publish(&[self.record_event(ctx, kind, status, payload)?])
+    }
+    pub fn record_event(
+        &self,
+        ctx: &Value,
+        kind: &str,
+        status: &str,
+        mut payload: Value,
+    ) -> Result<Value> {
         let run = text(ctx, "runId")?;
         let event = id("evt");
         let at = now();
@@ -262,6 +280,19 @@ impl Host {
             payload["usage"] = ctx["usage"].clone();
         }
         self.db.execute("INSERT INTO events(event_id,run_id,task_id,dispatch_id,session_id,event_type,source,status,duration_ms,payload_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",params![event,run,ctx["taskId"].as_str(),ctx["dispatchId"].as_str(),ctx["sessionId"].as_str(),kind,source,status,ctx["durationMs"].as_u64(),payload.to_string(),at])?;
+        Ok(frame)
+    }
+    // Publish committed events in order, with one append per run batch.
+    pub fn publish(&self, frames: &[Value]) -> Result<()> {
+        let run = text(frames.first().ok_or_else(tasks::state)?, "runId")?;
+        let mut lines = Vec::new();
+        for frame in frames {
+            if frame["runId"] != run {
+                return Err(tasks::state());
+            }
+            serde_json::to_writer(&mut lines, frame)?;
+            lines.push(b'\n');
+        }
         let path = directory(&self.home, &["logs", run])?.join("trace.jsonl");
         if path.symlink_metadata().is_ok() && dunce::canonicalize(&path)? != path {
             return Err(invalid("Unsafe trace path"));
@@ -270,7 +301,10 @@ impl Host {
             .append(true)
             .create(true)
             .open(path)?
-            .write_all(format!("{frame}\n").as_bytes())?;
-        send(&json!({"jsonrpc":"2.0","method":"event","params":frame}))
+            .write_all(&lines)?;
+        for frame in frames {
+            send(&json!({"jsonrpc":"2.0","method":"event","params":frame}))?;
+        }
+        Ok(())
     }
 }

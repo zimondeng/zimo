@@ -92,21 +92,23 @@ impl Host {
             goal,
             json!({"constraints":constraints,"acceptance":acceptance}),
         )?;
-        tx.commit()?;
+        let mut events = Vec::with_capacity(2);
         if added == 1 {
-            self.emit(
+            events.push(self.record_event(
                 &json!({"runId":run}),
                 "run.created",
                 "ACTIVE",
                 json!({"goal":goal,"workspace":workspace}),
-            )?;
+            )?);
         }
-        self.emit(
+        events.push(self.record_event(
             &task,
             "task.created",
             "READY",
             json!({"goal":goal,"workspace":workspace,"parentTaskId":p["parentTaskId"]}),
-        )?;
+        )?);
+        tx.commit()?;
+        self.publish(&events)?;
         Ok(
             json!({"taskId":t,"runId":run,"status":"READY","version":1,"workspace":workspace,"createdAt":at}),
         )

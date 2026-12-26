@@ -1,6 +1,7 @@
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -196,6 +197,31 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     return { rootDir, zimoHome, workspace };
   }
 
+  it("correlates fragmented, malformed and coalesced frames through the final unterminated request", async () => {
+    const { zimoHome } = createDirs();
+    const host = new TestStdioClient(["--zimo-home", zimoHome, "--mock-workers"]);
+    clients.push(host);
+    const request = (id: string | number | null, method = "host.info", schemaVersion = Number(SCHEMA_VERSION)) =>
+      JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, method, params: { schemaVersion } });
+    const bytes = Buffer.from(request("分块"));
+    const split = bytes.indexOf("分") + 1;
+    const closed = once(host.child, "close");
+    host.child.stdin.write(bytes.subarray(0, split));
+    host.child.stdin.write(bytes.subarray(split));
+    host.child.stdin.end(["", "{", request(-2, "unknown_method"), request(3, "host.info", 999),
+      request(null), request(0)].join("\r\n"));
+    expect((await closed)[0]).toBe(0);
+    const replies = host.rawStdoutLines.map(line => JSON.parse(line));
+    expect(replies).toHaveLength(6);
+    for (const id of ["分块", 0]) {
+      expect(replies.find(r => r.id === id)).toMatchObject({ result: { hostImpl: rustHost ? "rust" : "ts" } });
+    }
+    expect(replies.filter(r => r.id === null)).toHaveLength(2);
+    for (const id of [-2, 3, null]) {
+      expect(replies.find(r => r.id === id)).toMatchObject({ error: { code: -32602, data: { errorCode: "INVALID_PARAMS" } } });
+    }
+  });
+
   it("maintains strict NDJSON stdout, blocks decide_approval without --privileged-cli, and completes full plan->approve->dispatch->read_result lifecycle", async () => {
     expect(fs.existsSync(HOST_BIN)).toBe(true);
     const { zimoHome, workspace } = createDirs();
@@ -344,6 +370,20 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
         evt.dispatchId === dispatched.dispatchId,
     );
     expect(finishedEvent.status).toBe("SUCCEEDED");
+    if (rustHost) {
+      const trace = fs.readFileSync(path.join(zimoHome, "logs", created.runId, "trace.jsonl"), "utf8")
+        .trim().split("\n").map(line => JSON.parse(line) as TraceEvent);
+      const db = new DatabaseSync(path.join(zimoHome, "state.sqlite"), { readOnly: true });
+      try {
+        const ids = db.prepare("SELECT event_id FROM events WHERE run_id=? ORDER BY seq")
+          .all(created.runId).map(row => row.event_id);
+        expect(trace.map(e => e.eventId)).toEqual(ids);
+        expect(trace.filter(e => e.dispatchId === dispatched.dispatchId).map(e => e.eventId))
+          .toEqual(runnerHost.events.filter(e => e.dispatchId === dispatched.dispatchId).map(e => e.eventId));
+      } finally {
+        db.close();
+      }
+    }
     expect(
       runnerHost.events.some(
         (evt) =>
@@ -735,6 +775,17 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
       await client.call("request_approval", { schemaVersion, taskId, planContent: "plan" }),
     );
     const old = await freeze();
+    const planDir = path.dirname(old.planPath);
+    const moved = planDir + "-original";
+    fs.renameSync(planDir, moved);
+    fs.symlinkSync(rootDir, planDir, "junction");
+    try {
+      await expect(freeze()).rejects.toThrow("Unsafe storage directory");
+      expect(fs.existsSync(path.join(rootDir, "plan-v2.md"))).toBe(false);
+    } finally {
+      fs.unlinkSync(planDir);
+      fs.renameSync(moved, planDir);
+    }
     const current = await freeze();
     fs.appendFileSync(current.planPath, "changed");
     for (const { approvalId } of [old, current]) {

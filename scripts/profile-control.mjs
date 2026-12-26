@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
 import fs from "node:fs";
 import { Session } from "node:inspector/promises";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const [, script, role, arg, hostUrl] = process.argv;
 const current = new URL("../packages/host/dist/index.js", import.meta.url).href;
@@ -74,6 +76,25 @@ async function profile(work) {
   }
 }
 
+async function sampleControl(root, hostPid, work) {
+  const sampler = spawn("pwsh", ["-NoProfile", "-NonInteractive", "-File",
+    fileURLToPath(new URL("./sample-control.ps1", import.meta.url)), String(process.pid), String(hostPid)],
+    { cwd: root, windowsHide: true, stdio: ["ignore", "pipe", "inherit"], timeout: 60000 });
+  const closed = once(sampler, "close");
+  const lines = createInterface({ input: sampler.stdout })[Symbol.asyncIterator]();
+  try {
+    assert.equal((await lines.next()).value, "ready");
+    const runner = await profile(work);
+    fs.writeFileSync(path.join(root, "stop"), "");
+    const sample = JSON.parse((await lines.next()).value);
+    assert.equal((await closed)[0], 0);
+    assert(sample.samples >= 2 && sample.peakMiB >= sample.hostPeakMiB);
+    return { runner, sample };
+  } finally {
+    if (sampler.exitCode === null) sampler.kill();
+  }
+}
+
 if (role === "host") {
   const { createHostService, createMockWorkerAdapters, StdioRpcServer } = await import(hostUrl ?? current);
   const hostService = createHostService({ zimoHome: path.join(arg, "home"), allowedWorkspaces: [arg],
@@ -88,14 +109,18 @@ if (role === "host") {
   } finally {
     await hostService.close();
   }
-} else if (role === "runner") {
+} else if (role === "runner" || role === "compare") {
   const { HostClient } = await import("../packages/runner/dist/rpc/host-client.js");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-profile-"));
-  const client = new HostClient({ hostArgs: [script, "host", root, ...(hostUrl ? [hostUrl] : [])] });
+  const compare = role === "compare";
+  const client = new HostClient(compare ? {
+    zimoHome: path.join(root, "home"), allowedWorkspaces: [root], mockWorkers: true,
+    env: { ZIMO_RUST_HOST: hostUrl === "ts" ? "" : hostUrl },
+  } : { hostArgs: [script, "host", root, ...(hostUrl ? [hostUrl] : [])] });
   const batches = Number(arg);
   try {
     await client.queryTask({ limit: 1 });
-    const runner = await profile(async () => {
+    const work = async () => {
       for (let i = 0; i < batches; i++) {
         await Promise.all(workers.map(async worker => {
           const { taskId } = await client.createTask({ workspace: root, goal: "Read only" });
@@ -109,13 +134,34 @@ if (role === "host") {
           assert.equal(executions[0].dispatchId, dispatchId);
         }));
       }
-    });
-    await client.close();
-    const host = JSON.parse(fs.readFileSync(path.join(root, "host.json"), "utf8"));
-    console.log(JSON.stringify({ tasks: batches * workers.length, runner, host }));
+    };
+    const tasks = batches * workers.length;
+    if (compare) {
+      const { hostImpl } = await client.hostInfo();
+      assert.equal(hostImpl, hostUrl === "ts" ? "ts" : "rust");
+      const { runner, sample } = await sampleControl(root, client.child.pid, work);
+      console.log(JSON.stringify({ hostImpl, tasks, ...sample, elapsedMs: runner.elapsedMs,
+        tasksPerSecond: tasks * 1000 / runner.elapsedMs }));
+    } else {
+      const runner = await profile(work);
+      await client.close();
+      const host = JSON.parse(fs.readFileSync(path.join(root, "host.json"), "utf8"));
+      console.log(JSON.stringify({ tasks, runner, host }));
+    }
   } finally {
     await client.close();
     fs.rmSync(root, { recursive: true, force: true });
+  }
+} else if (role === "--rust-host") {
+  const versions = ["ts", path.resolve(arg)];
+  fs.accessSync(versions[1], fs.constants.X_OK);
+  for (let i = 0; i < (process.argv.includes("--smoke") ? 1 : 33); i++) {
+    for (const version of versions) {
+      const row = JSON.parse(execFileSync(process.execPath, [script, "compare", "10", version],
+        { timeout: 120000, windowsHide: true, encoding: "utf8" }));
+      console.log(JSON.stringify({ pair: i, warmup: i < 3, ...row }));
+    }
+    versions.reverse();
   }
 } else if (role === "--baseline") {
   const versions = [["baseline", pathToFileURL(arg).href], ["current", current]];

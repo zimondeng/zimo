@@ -16,7 +16,7 @@
 | C2 | 本地资源可控 | 同时报告空闲内存、峰值内存、CPU 时间和吞吐量。取消、超时、崩溃恢复后无本次任务遗留的失控子进程 |
 | Q1 | 自主交付可靠 | 固定回归集全部通过，越权写入、跨会话泄漏、重复执行和审批绕过均为零。记录人工介入次数和返工次数 |
 
-100 ms 与 30% 是实验目标。当前没有 Rust 对照数据。暂不更换 TUI、插件运行时、数据库或模型 SDK，不同时引入 Go、原生 Node 绑定或常驻服务。
+100 ms 与 30% 是实验目标。Rust Host 已有 [TUI 和控制面对照数据](./performance-handoff.md#78-同一-runner-的-ts-与-rust-host-对照)。暂不更换 TUI、插件运行时、数据库或模型 SDK，不同时引入 Go、原生 Node 绑定或常驻服务。
 
 ## 2. 现有证据与局限
 
@@ -98,7 +98,7 @@ R0 使用 [TUI 基准](../scripts/bench-tui.mjs) 的 `--phases` 交替测量原�
 ### 5.1 兼容性
 
 - 沿用 [HostClient](../packages/runner/src/rpc/host-client.ts) 的 `hostCommand`、`hostArgs` 注入点做对照。Rust 可执行文件须显式提供匹配参数，避免继承默认 Node 入口参数。stdout 仅传输 NDJSON JSON-RPC 2.0，诊断写 stderr 并脱敏。
-- [stdio 契约测试](../packages/host/src/__tests__/stdio-contract.test.ts) 当前固定启动 Node 构建产物。双实现测试仅参数化启动方式，共用断言。检查分块、多帧、非法输入、未知方法、请求 ID、版本、错误码、并发响应关联、事件顺序和异常断管。
+- [stdio 契约测试](../packages/host/src/__tests__/stdio-contract.test.ts) 默认启动 Node 构建产物，`pnpm test:rust` 注入 Rust 二进制。双实现共用协议断言。检查分块、多帧、非法输入、未知方法、请求 ID、版本、错误码、并发响应关联、事件顺序和异常断管。
 - 替换进程前检查 [Runner 会话存储](../packages/runner/src/superagent/session-store.ts) 等模块对 Host 包的直接依赖。若使用 `@zimo/host/search` 等子路径，须保留对应导出和包解析路径。验收安装后的帮助、会话搜索、恢复和分叉，防止只在 monorepo 内可用。
 - 普通模型客户端不得获得审批权限。验证只读限制、单层委派、工作区边界、幂等派发、过期审批、重复请求和敏感信息脱敏。不得向真实 Worker 镜像派发同一写任务。
 - 沿用现有 [SQLite schema](../packages/host/src/db/schema.ts) 和 Trace 语义。用库副本完成 TS 写入 → Rust 恢复 → TS 再恢复，核对任务、审批、会话、事件及索引。语言切换不捆绑不可逆数据库升级。

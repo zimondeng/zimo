@@ -551,14 +551,16 @@ impl Host {
             &result.output,
             json!({"outputArtifactId":out}),
         )?;
-        tx.commit()?;
+        let mut events = Vec::with_capacity(artifacts.len() + 1);
         for art in &artifacts {
-            self.emit(&ctx,"artifact.registered",status,json!({"artifactRef":art["artifactId"],"kind":art["kind"],"locator":art["locator"],"sha256":art["sha256"],"sizeBytes":art["sizeBytes"]}))?;
+            events.push(self.record_event(&ctx,"artifact.registered",status,json!({"artifactRef":art["artifactId"],"kind":art["kind"],"locator":art["locator"],"sha256":art["sha256"],"sizeBytes":art["sizeBytes"]}))?);
         }
         let payload = json!({"worker":worker,"role":ctx["role"],"mode":ctx["mode"],"exitCode":result.code,"errorMessage":result.error,"outputArtifactId":out,"artifactRef":out,"taskStatus":task_status,"cancelled":result.cancelled,"timedOut":result.error.as_deref()==Some("EXECUTION_TIMEOUT"),"transport":ctx["transport"],"sessionReused":ctx["sessionReused"],"sessionReuseReason":ctx["sessionReuseReason"],"nativeSessionId":result.session});
         ctx["usage"] = usage;
         ctx["durationMs"] = json!(result.duration_ms);
-        self.emit(&ctx, "worker.finished", status, payload)
+        events.push(self.record_event(&ctx, "worker.finished", status, payload)?);
+        tx.commit()?;
+        self.publish(&events)
     }
     pub fn read_result(&self, p: &Value) -> Result<Value> {
         let (t, d) = (p["taskId"].as_str(), p["dispatchId"].as_str());
