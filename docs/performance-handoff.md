@@ -1,6 +1,6 @@
 # Zimo 性能优化交接 · 2026-12-26
 
-**下一步分解 TUI 首屏前的启动耗时。** 本轮基于 `7a280d4` 完成 [TUI 首次交互](#tui-首次交互)基线。上轮完成[等量前缀对照](#等量前缀对照)及外部 Node 进程测量。C1 每成功任务 Worker 输入下降 30% 的目标仍未达成。主规格见 [性能优化与 Rust 引入规格](./performance-and-rust-spec.md)。当前分支 `main`。
+**下一步优先精简 Runner 启动导入，再对照测试 Trace 写入开销。** 本轮基于 `157cbff` 完成 [R0 与 R1](#74-r0-启动分段与-r1-持续负载)，暂缓 Rust 原型。C1 每成功任务 Worker 输入下降 30% 的目标仍未达成。主规格见 [性能优化与 Rust 引入规格](./performance-and-rust-spec.md)。当前分支 `main`。
 
 ## 1. 先保护工作区
 
@@ -98,7 +98,7 @@ pnpm --filter @zimo/evals exec vitest run --config vitest.evals.config.ts src/ev
 
 本轮通过构建、类型检查、244 项测试和 68 项离线评测。默认资源基准 10 个冒烟组合通过。`negative-paths` 验证取消和超时后真实 Node 子进程被回收，第 7.3 节另测 Host 崩溃时的受控 Node 进程树。未运行付费评测。
 
-**保留 TS。** 另跑三次四路成功场景，用 Node CPU profiler 同时采集 Runner 和 Host。Host 非空闲采样点分别为 140、126、123，项目中命中最多的 `initializeHostSchema` 只有 4、4、5 个点。内存库 5 万事件的 Usage 查询九轮中位数约 0.47 ms。短样本不足以确认值得迁移的计算热点。没有 Rust 对照或发布依据，继续使用 TS 默认路径，无需切换数据库或回退二进制。
+**保留 TS。** 早期四路短样本只有 123–140 个 Host 非空闲采样点。第 7.4 节改用持续负载，主要开销集中在模块导入、文件系统和 SQLite。尚无证据显示改写为 Rust 能达到准入门槛，未切换生产实现。
 
 ## 7. 下一位 Agent 的执行顺序
 
@@ -240,9 +240,48 @@ Host 每 10 ms 上报，Runner 同时取自身 RSS 和各后代最近样本求�
 
 父进程收到首屏后立即写入探针，看到完整回显才按回车。每轮确认仅有一次请求、用户输入完整、消息卡片先于或同时随回复出现，并通过 `/quit` 正常退出。首次可输入取回显时间作为上界。可见时间以父进程收到终端输出为准，未涵盖真实终端绘制、已安装命令包装器、首次配置向导或远程推理。首次值不代表文件系统冷缓存。
 
-首屏出现前占用了大部分启动时间。下一步分开测量模块加载、Host 启动与 Superagent 初始化，再决定优化位置。复测时同时检查首次回复延迟，避免把初始化成本转移到第一次提交。
+### 7.4 R0 启动分段与 R1 持续负载
 
-### 7.4 每次改动都复跑 Q1，Rust 暂缓
+#### R0 启动分段
+
+沿用第 7.3 节 TUI 条件。交替运行原版和带[计时探针](../scripts/tui-probes.mjs)的版本，每组预热 3 次后各测 30 次，单位 ms。探针仅在本次进程内给构建产物插入计时点。原版首屏 P50/P95 为 439.89/479.62，带探针为 443.11/493.06。两组首次运行分别为 445.94 和 450.66。探针版首屏中位数高约 0.73%，分段数据仅供定位。
+
+| 区间 | P50 | P95 | 计量范围 |
+|---|---:|---:|---|
+| Runner 动态导入 | 243.95 | 255.53 | 从 CLI 入口加载 zimo.js 及依赖 |
+| 配置及界面准备 | 4.24 | 4.54 | 导入结束至创建 Superagent |
+| Superagent 及编辑器构造 | 9.74 | 11.01 | 含会话库构造 5.41/6.40 |
+| Superagent.init | 139.15 | 152.64 | 含 Host 启动和并行初始化 |
+| 启动 Host 至记忆返回 | 136.43 | 149.98 | 与恢复查询重叠 |
+| 启动 Host 至恢复查询返回 | 137.00 | 150.58 | 与记忆查询重叠 |
+| Host 预加载至 main | 79.52 | 86.55 | 含模块导入和探针安装 |
+| Host 配置和适配器 | 2.30 | 4.09 | main 至创建 HostService |
+| HostService 构造至 RPC 就绪 | 11.35 | 15.40 | 含数据库初始化 9.28/12.72，其中 schema 8.95/12.36 |
+| 初始化后至 TUI.start 返回 | 2.42 | 3.11 | 尚未收到首屏输出 |
+
+各进程独立计时，嵌套区间与分位数不能相加。未单列 Node 引导和最后渲染。Runner 动态导入约占带探针首屏中位数的 55%。先检查交互启动加载了哪些非交互命令依赖，优化后用无探针版本复测首屏、首次回显及首次回复。
+
+#### R1 内存与持续负载
+
+R0 在 TUI.start 和 Host RPC 各自就绪时采集一次内存。下表为各字段的中位数，单位 MiB。外部内存包含 ArrayBuffer，堆总量包含堆已用，均不可再加到 RSS 上。
+
+| 进程 | RSS | V8 堆总量 | 堆已用 | 外部内存 | ArrayBuffer |
+|---|---:|---:|---:|---:|---:|
+| TUI Runner | 85.35 | 52.50 | 27.46 | 2.17 | 0.03 |
+| Host | 68.97 | 28.65 | 16.12 | 2.13 | 0.03 |
+
+[持续负载脚本](../scripts/profile-control.mjs)单独测试 HostClient 与 Host，不加载完整 TUI。三次独立启动，各自连续跑 100 批四路只读 mock 任务。逐项检查成功终态及唯一派发，共 1,200 项通过。进程内 V8 剖析排除启动导入，Host 另含初始查询和等待 Runner 停止采样的时间。每 10 ms 采 RSS，表中为三轮范围，CPU 为每轮总时间。
+
+| 进程 | CPU ms | 初始 RSS MiB | 峰值 RSS MiB | 结束堆已用 MiB | 非空闲样本 |
+|---|---:|---:|---:|---:|---:|
+| Runner | 375–422 | 70.3–70.5 | 81.3–82.0 | 16.4–22.3 | 130/130/132 |
+| Host | 3,219–3,499 | 80.5–80.6 | 136.2–139.4 | 20.9–27.2 | 1,701/1,696/1,834 |
+
+按调用栈把每个非空闲样本归给最近的项目函数。Runner 的 handleStdoutLine 占 36.9%–47.7%，包含事件解析及校验，但 Runner 绝大部分采样为空闲。Host 的 [TraceWriter.emit](../packages/host/src/control/trace-writer.ts) 占 22.2%–24.3%，其中 mkdir 与 writeFileUtf8 两条路径合计占全部 Host 非空闲样本的 19.5%–21.4%。另有 10.9%–13.6% 归于记忆入库，8.6%–9.3% 归于事件入库。
+
+同步 I/O 等待可能出现在采样中，比例不能当成可节省的 CPU 时间。每轮约 3.9 秒，未评估长期内存泄漏。下一项 Host 实验先对照减少同一 run 反复创建目录的开销，验证目录被删除后的恢复、事件落盘、脱敏与顺序。尚未定位可独立迁移的计算热点或未解决的进程管理故障，暂不进入 R2。
+
+### 7.5 每次改动都复跑 Q1，Rust 暂缓
 
 复跑第 6 节固定回归集。越权写入、会话泄漏、重复执行或审批绕过任一发生，先修复再评估收益。交接时记录提交、配置、样本数、覆盖率、失败原因和回退结果。只有持续负载剖析定位到可重复的本地热点后才启动 Rust 原型。沿用规格中目标指标改善至少 20%、其他关键指标回退不超过 5%、Q1 全通过的门槛。
 
@@ -256,6 +295,8 @@ pnpm evals
 node scripts/bench-rpc.mjs
 node scripts/bench-tui.mjs --smoke
 node scripts/bench-tui.mjs > eval-reports/tui.jsonl
+node scripts/bench-tui.mjs --phases > eval-reports/tui-phases.jsonl
+node scripts/profile-control.mjs > eval-reports/control-paths.jsonl
 node scripts/bench-resources.mjs
 node scripts/bench-resources.mjs --external --smoke
 node scripts/bench-resources.mjs --external > eval-reports/resources-external.jsonl

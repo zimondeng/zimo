@@ -15,7 +15,25 @@ const tty = "data:text/javascript," + encodeURIComponent(
 const prompt = "zimoProbe718";
 const reply = "zimoAnswer719";
 
-async function measure() {
+function phases(home) {
+  const read = name => JSON.parse(fs.readFileSync(path.join(home, name + ".json"), "utf8"));
+  const r = read("runner"), h = read("host");
+  const values = {
+    runnerImports: r.loaded - r.load, configAndUi: r.agent - r.loaded,
+    agentAndEditor: r.init - r.agent, sessionStore: r.storeDone - r.store,
+    agentInit: r.initialized - r.init, spawnToBrief: r.brief - r.spawn,
+    spawnToRecovery: r.recovered - r.spawn, beforeRender: r.ready - r.initialized,
+    hostImports: h.main - h.preload, hostSetup: h.service - h.main,
+    serviceToReady: h.ready - h.service, hostDb: h.dbDone - h.db, schema: h.schemaDone - h.schema,
+  };
+  for (const [role, marks] of Object.entries({ runner: r, host: h })) {
+    for (const [key, bytes] of Object.entries(marks.memory)) values[role + "_" + key + "MiB"] = bytes / 2 ** 20;
+  }
+  for (const [key, value] of Object.entries(values)) assert(value >= 0, "Invalid timing: " + key);
+  return values;
+}
+
+async function measure(trace) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-tui-"));
   const home = path.join(root, "home");
   const workspace = path.join(root, "workspace");
@@ -40,6 +58,7 @@ async function measure() {
     const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: root, TMP: root,
       HOME: root, USERPROFILE: root, ZIMO_HOME: home, LOCAL_KEY: "fake",
       ZIMO_DISABLE_AUTO_UPDATE: "1", ZIMO_NO_UPDATE_CHECK: "1", NO_PROXY: "127.0.0.1" };
+    if (trace) env.NODE_OPTIONS = "--import=" + new URL("./tui-probes.mjs", import.meta.url).href;
     const start = performance.now();
     const child = spawn(process.execPath, ["--import", tty, entry, "--mock-workers"], {
       cwd: workspace, env, windowsHide: true, timeout: 15000,
@@ -69,7 +88,7 @@ async function measure() {
     assert(typed && submitted && feedback && answered && feedback <= answered);
     assert.equal(requests.length, 1);
     assert.deepEqual(requests[0].messages.at(-1), { role: "user", content: [{ type: "text", text: prompt }] });
-    return { firstFrameMs: typed - start, inputReadyMs: submitted - start, echoMs: submitted - typed,
+    return { ...(trace && phases(home)), firstFrameMs: typed - start, inputReadyMs: submitted - start, echoMs: submitted - typed,
       feedbackMs: feedback - submitted, answerMs: answered - submitted, inputToAnswerMs: answered - typed };
   } finally {
     server.close();
@@ -78,17 +97,22 @@ async function measure() {
   }
 }
 
-const rows = [];
+const groups = process.argv.includes("--phases") ? [false, true] : [false];
+const samples = new Map(groups.map(trace => [trace, []]));
 for (let i = 0; i < (process.argv.includes("--smoke") ? 1 : 33); i++) {
-  const row = await measure();
-  if (!i) console.log(JSON.stringify({ first: row }));
-  if (i >= 3) rows.push(row);
+  for (const trace of groups) {
+    const row = await measure(trace);
+    if (!i) console.log(JSON.stringify({ ...(groups.length > 1 && { trace }), first: row }));
+    if (i >= 3) samples.get(trace).push(row);
+  }
+  groups.reverse();
 }
-if (rows.length) {
+for (const [trace, rows] of samples) {
+  if (!rows.length) continue;
   const summary = {};
   for (const key of Object.keys(rows[0])) {
     const sorted = rows.map(row => row[key]).sort((a, b) => a - b);
     summary[key] = { p50: (sorted[14] + sorted[15]) / 2, p95: sorted[28] };
   }
-  console.log(JSON.stringify({ samples: rows.length, summary }));
+  console.log(JSON.stringify({ ...(groups.length > 1 && { trace }), samples: rows.length, summary }));
 }

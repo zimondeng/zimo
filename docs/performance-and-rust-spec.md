@@ -93,6 +93,8 @@ Python Bridge 用于[外部只读遥测](./token-optimizer-integration.md)。保
 
 B、C 按测量结果选择，互不依赖。建议的原生实现准入线为预先指定的用户路径 P95 或控制面峰值 RSS 至少改善 20%，其余关键性能指标回退不超过 5%，独立复测结果一致，Q1 全部通过。门槛属于本提案，须在对照前确定，不能用纯函数微基准代替调用方结果。
 
+R0 使用 [TUI 基准](../scripts/bench-tui.mjs) 的 `--phases` 交替测量原版与插桩版，拆分模块导入、会话库和 Host 初始化。R1 使用[控制面剖析](../scripts/profile-control.mjs)在每轮内复用进程，分别记录 Runner 与 Host 的内存、CPU 和调用栈。两者均支持 `--smoke`。剖析用于定位候选，验收仍须使用未插桩的用户路径对照。见[实测结果](./performance-handoff.md#74-r0-启动分段与-r1-持续负载)。
+
 ### 5.1 兼容性
 
 - 沿用 [HostClient](../packages/runner/src/rpc/host-client.ts) 的 `hostCommand`、`hostArgs` 注入点做对照。Rust 可执行文件须显式提供匹配参数，避免继承默认 Node 入口参数。stdout 仅传输 NDJSON JSON-RPC 2.0，诊断写 stderr 并脱敏。
@@ -124,6 +126,8 @@ pnpm evals
 node scripts/bench-usage.mjs
 node scripts/bench-help.mjs
 node scripts/bench-tui.mjs
+node scripts/bench-tui.mjs --phases
+node scripts/profile-control.mjs
 node scripts/bench-rpc.mjs
 node scripts/bench-resources.mjs
 node scripts/bench-resources.mjs --external
