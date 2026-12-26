@@ -273,6 +273,16 @@ fn main() -> Result<()> {
         if let Some((ctx, result)) = host.pending.take() {
             host.finish(ctx, result)?;
         }
+        for a in host.active.values() {
+            for chunk in a.progress.try_iter().take(32) {
+                host.emit(
+                    &a.ctx,
+                    "worker.progress",
+                    "RUNNING",
+                    json!({"worker":a.ctx["worker"],"chunk":chunk}),
+                )?;
+            }
+        }
         let ready: Vec<_> = host
             .active
             .iter()

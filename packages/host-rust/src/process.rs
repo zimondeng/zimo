@@ -1,5 +1,6 @@
 use super::*;
 use command_group::CommandGroup;
+use sha2::{Digest, Sha256};
 use std::{
     io::Read,
     process::{Command, Stdio},
@@ -7,11 +8,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use storage::Capture;
 
 #[derive(Default)]
 pub struct Outcome {
-    pub stdout: String,
-    pub stderr: String,
+    pub logs: Option<(Capture, Capture)>,
+    pub duration_ms: u64,
     pub output: String,
     pub session: Option<String>,
     pub code: Option<i32>,
@@ -29,74 +31,117 @@ impl Outcome {
             "FAILED"
         }
     }
-    fn parse(&mut self) {
-        for line in self.stdout.lines() {
-            let Ok(v) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if let Some(s) = v["thread_id"]
-                .as_str()
-                .or(v["session_id"].as_str())
-                .filter(|s| !s.is_empty())
-            {
-                self.session = Some(s.into());
+    fn parse(&mut self, v: &Value) {
+        if let Some(s) = v["thread_id"]
+            .as_str()
+            .or(v["session_id"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            self.session = Some(s.into());
+        }
+        match v["type"].as_str() {
+            Some("item.completed") if v["item"]["type"] == "agent_message" => {
+                if let Some(s) = v["item"]["text"].as_str() {
+                    self.output = s.into()
+                }
             }
-            match v["type"].as_str() {
-                Some("item.completed") if v["item"]["type"] == "agent_message" => {
-                    if let Some(s) = v["item"]["text"].as_str() {
-                        self.output = s.into()
-                    }
+            Some("error" | "turn.failed") => self.error = Some("Worker reported an error".into()),
+            Some("result") if v["is_error"] == true => {
+                self.error = Some("Worker reported an error".into())
+            }
+            Some("result") => {
+                if let Some(s) = v["result"].as_str() {
+                    self.output = s.into()
                 }
-                Some("error" | "turn.failed") => {
-                    self.error = Some("Worker reported an error".into())
+            }
+            Some("assistant" | "message" | "content_block_delta") => {
+                let content = v["message"].get("content").unwrap_or(&v["content"]);
+                if let Some(s) = v["delta"]["text"].as_str().or(content.as_str()) {
+                    self.output.push_str(s)
                 }
-                Some("result") if v["is_error"] == true => {
-                    self.error = Some("Worker reported an error".into())
-                }
-                Some("result") => {
-                    if let Some(s) = v["result"].as_str() {
-                        self.output = s.into()
-                    }
-                }
-                Some("assistant" | "message" | "content_block_delta") => {
-                    let content = v["message"].get("content").unwrap_or(&v["content"]);
-                    if let Some(s) = v["delta"]["text"].as_str().or(content.as_str()) {
-                        self.output.push_str(s)
-                    }
-                    if let Some(parts) = content.as_array() {
-                        for part in parts {
-                            if part["type"] == "text"
-                                && let Some(s) = part["text"].as_str()
-                            {
-                                self.output.push_str(s)
-                            }
+                if let Some(parts) = content.as_array() {
+                    for part in parts {
+                        if part["type"] == "text"
+                            && let Some(s) = part["text"].as_str()
+                        {
+                            self.output.push_str(s)
                         }
                     }
                 }
-                _ => (),
             }
-            let u = v.get("usage").unwrap_or(&v["message"]["usage"]);
-            let input = u["input_tokens"].as_u64();
-            let output = u["output_tokens"].as_u64();
-            if input.is_some() || output.is_some() {
-                self.usage = json!({"inputTokens":input,"outputTokens":output,"cacheTokens":u["cached_input_tokens"].as_u64().or(u["cache_read_input_tokens"].as_u64()),"costUsd":v["total_cost_usd"].as_f64().filter(|v|*v>=0.),"source":"worker_cli","reason":null});
-            }
+            _ => (),
+        }
+        let u = v.get("usage").unwrap_or(&v["message"]["usage"]);
+        let input = u["input_tokens"].as_u64();
+        let output = u["output_tokens"].as_u64();
+        if input.is_some() || output.is_some() {
+            self.usage = json!({"inputTokens":input,"outputTokens":output,"cacheTokens":u["cached_input_tokens"].as_u64().or(u["cache_read_input_tokens"].as_u64()),"costUsd":v["total_cost_usd"].as_f64().filter(|v|*v>=0.),"source":"worker_cli","reason":null});
         }
     }
 }
 
 pub struct Active {
     pub ctx: Value,
+    pub progress: mpsc::Receiver<String>,
     pub cancel: mpsc::Sender<()>,
     pub handle: thread::JoinHandle<Outcome>,
 }
 
-fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<io::Result<String>> {
-    thread::spawn(move || {
-        let mut bytes = vec![];
-        pipe.read_to_end(&mut bytes)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    })
+fn capture(
+    pipe: impl Read,
+    path: PathBuf,
+    progress: Option<mpsc::SyncSender<String>>,
+) -> io::Result<(Capture, Outcome)> {
+    let mut dest = io::BufWriter::new(fs::File::create_new(&path)?);
+    let mut hash = Sha256::new();
+    let mut size = 0;
+    let mut out = Outcome::default();
+    let mut reader = io::BufReader::new(pipe);
+    let mut line = vec![];
+    loop {
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() {
+            break;
+        }
+        dest.write_all(bytes)?;
+        hash.update(bytes);
+        size += bytes.len() as u64;
+        if let Some(tx) = &progress {
+            for part in bytes.split_inclusive(|b| *b == b'\n') {
+                line.extend_from_slice(part);
+                if part.ends_with(b"\n") {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&line) {
+                        let prev = out.output.len();
+                        out.parse(&v);
+                        if let Some(delta) = out.output.get(prev..).filter(|s| !s.is_empty()) {
+                            let mut chunk = json!(delta);
+                            storage::redact(&mut chunk, 0);
+                            // Keep draining both pipes even when the client stops reading progress.
+                            let _ =
+                                tx.try_send(chunk.as_str().unwrap().chars().take(4096).collect());
+                        }
+                    }
+                    line.clear();
+                }
+            }
+        }
+        let n = bytes.len();
+        reader.consume(n);
+    }
+    if !line.is_empty()
+        && let Ok(v) = serde_json::from_slice::<Value>(&line)
+    {
+        out.parse(&v);
+    }
+    dest.flush()?;
+    Ok((
+        Capture {
+            path,
+            sha: format!("{:x}", hash.finalize()),
+            size,
+        },
+        out,
+    ))
 }
 
 fn resolve(bin: &str) -> Option<PathBuf> {
@@ -223,6 +268,7 @@ impl Host {
 }
 
 pub fn start(
+    dir: PathBuf,
     mut cmd: Command,
     ctx: Value,
     prompt: String,
@@ -235,8 +281,12 @@ pub fn start(
     let start = Instant::now();
     let pid = child.id();
     let mut stdin = child.inner().stdin.take().unwrap();
-    let stdout = drain(child.inner().stdout.take().unwrap());
-    let stderr = drain(child.inner().stderr.take().unwrap());
+    let (tx, progress) = mpsc::sync_channel(32);
+    let stdout = child.inner().stdout.take().unwrap();
+    let stderr = child.inner().stderr.take().unwrap();
+    let stdout_path = dir.join("stdout.log");
+    let stdout = thread::spawn(move || capture(stdout, stdout_path, Some(tx)));
+    let stderr = thread::spawn(move || capture(stderr, dir.join("stderr.log"), None));
     let (cancel, rx) = mpsc::channel();
     let input = thread::spawn(move || stdin.write_all(prompt.as_bytes()));
     let handle = thread::spawn(move || {
@@ -280,15 +330,18 @@ pub fn start(
             out.error = Some("Worker stdin failed".into());
         }
         match (stdout.join(), stderr.join()) {
-            (Ok(Ok(stdout)), Ok(Ok(stderr))) => {
-                out.stdout = stdout;
-                out.stderr = stderr;
-                if out.error.is_none() && !out.cancelled {
-                    out.parse();
+            (Ok(Ok((stdout, parsed))), Ok(Ok((stderr, _)))) => {
+                out.logs = Some((stdout, stderr));
+                out.output = parsed.output;
+                out.session = parsed.session;
+                out.usage = parsed.usage;
+                if out.error.is_none() {
+                    out.error = parsed.error
                 }
             }
             _ => out.error = Some("Worker output failed".into()),
         }
+        out.duration_ms = start.elapsed().as_millis() as u64;
         if out.code != Some(0) && out.error.is_none() && !out.cancelled {
             out.error = Some("Worker exited unsuccessfully".into())
         }
@@ -301,6 +354,7 @@ pub fn start(
         pid,
         Active {
             ctx,
+            progress,
             cancel,
             handle,
         },

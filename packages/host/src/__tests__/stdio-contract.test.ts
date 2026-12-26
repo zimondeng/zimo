@@ -560,11 +560,18 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     const pidFile = path.join(workspace, "cancel.pid");
     await expect.poll(() => fs.existsSync(pidFile)).toBe(true);
     const pid = Number(fs.readFileSync(pidFile, "utf8"));
-    expect(await result((await dispatch("ok")).dispatchId)).toMatchObject({
+    const ok = await dispatch("ok");
+    const success = await result(ok.dispatchId);
+    expect(success).toMatchObject({
       status: "SUCCEEDED", outputText: "完成", nativeSessionId: "session-1",
       usage: { inputTokens: 22, outputTokens: 3, source: "worker_cli" },
       stderrRef: { sizeBytes: 262144 },
     });
+    expect(client.events.find(e => e.dispatchId === ok.dispatchId && e.eventType === "worker.progress"))
+      .toMatchObject({ source: "worker", payload: { chunk: "完成" } });
+    expect(await client.call("complete_task", { schemaVersion, taskId: ok.taskId,
+      checks: [{ criterion: "large stderr", passed: true, evidenceArtifactId: success.stderrRef!.artifactId }],
+    })).toMatchObject({ completed: true });
     expect(await client.call("cancel_task", { schemaVersion, taskId, dispatchId, gracePeriodMs: 0 }))
       .toMatchObject({ cancelled: true, taskStatus: "CANCELLED" });
     expect(await result(dispatchId)).toMatchObject({ status: "CANCELLED" });

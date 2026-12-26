@@ -60,7 +60,7 @@ impl Host {
                 )?;
                 valid &= !art.is_null()
                     && (art["kind"] != "plan" || art["version"] == version)
-                    && self.contents(&art).is_ok();
+                    && self.verify(&art, io::sink()).is_ok();
                 if let Some((_, d)) = art["producer"].as_str().and_then(|s| s.split_once(':'))
                     && d.starts_with("disp_")
                 {

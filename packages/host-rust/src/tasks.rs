@@ -220,7 +220,7 @@ impl Host {
             return Err(mismatch());
         }
         let art=self.one("SELECT * FROM artifacts WHERE artifact_id=? AND task_id=? AND kind='plan' AND version=?",params![text(a,"artifactId")?,text(task,"taskId")?,task["planVersion"].as_i64()])?;
-        self.contents(&art).map_err(|_| mismatch())?;
+        self.verify(&art, io::sink()).map_err(|_| mismatch())?;
         Ok(())
     }
     pub fn decide_approval(&self, p: &Value) -> Result<Value> {

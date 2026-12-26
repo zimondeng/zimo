@@ -268,6 +268,10 @@ impl Host {
         let assembled = self.prompt(p, &task, reused)?;
         let prompt = assembled.as_str();
         let ctx = json!({"sessionReused":reused,"sessionReuseReason":reason,"nativeSessionId":prior["nativeSessionId"],"runId":task["runId"],"taskId":t,"dispatchId":dispatch,"sessionId":session,"worker":worker,"role":role,"workspace":ws,"mode":mode,"attempt":attempt,"startedAt":at,"status":"RUNNING","idempotentHit":false,"transport":transport});
+        let dir = storage::directory(
+            &self.home,
+            &["artifacts", text(&task, "runId")?, t, &dispatch],
+        )?;
         let cmd = if self.mock {
             None
         } else {
@@ -315,6 +319,7 @@ impl Host {
                 String::new()
             };
             match process::start(
+                dir,
                 cmd,
                 ctx.clone(),
                 input,
@@ -345,7 +350,6 @@ impl Host {
             self.pending = Some((
                 ctx.clone(),
                 process::Outcome {
-                    stdout: output.clone(),
                     output,
                     session: Some(
                         prior["nativeSessionId"]
@@ -441,14 +445,23 @@ impl Host {
         };
         let at = now();
         let mut artifacts = vec![];
-        for (kind, file, body) in [
-            ("stdout", "stdout.log", result.stdout.as_str()),
-            ("stderr", "stderr.log", result.stderr.as_str()),
-            ("output", "output.txt", result.output.as_str()),
-        ] {
-            artifacts.push(self.artifact(&ctx, kind, 1, file, body, &producer)?);
+        if let Some((stdout, stderr)) = &result.logs {
+            artifacts.push(self.register(&ctx, "stdout", 1, &producer, stdout)?);
+            artifacts.push(self.register(&ctx, "stderr", 1, &producer, stderr)?);
+        } else if self.mock {
+            artifacts.push(self.artifact(
+                &ctx,
+                "stdout",
+                1,
+                "stdout.log",
+                &result.output,
+                &producer,
+            )?);
+            artifacts.push(self.artifact(&ctx, "stderr", 1, "stderr.log", "", &producer)?);
         }
-        let out = text(&artifacts[2], "artifactId")?;
+        let output = self.artifact(&ctx, "output", 1, "output.txt", &result.output, &producer)?;
+        let out = text(&output, "artifactId")?.to_owned();
+        artifacts.push(output);
         self.db.execute("UPDATE executions SET status=?,exit_code=?,outcome=?,output_artifact_id=?,usage_json=?,ended_at=?,error_message=? WHERE dispatch_id=?",params![status,result.code,if status=="SUCCEEDED"{"completed"}else{status},out,usage,at,result.error,dispatch])?;
         self.db.execute("UPDATE sessions SET status=?,native_session_id=coalesce(?,native_session_id),updated_at=?,last_used_at=? WHERE session_id=?",params![if status=="SUCCEEDED"{"ACTIVE"}else{"CLOSED"},result.session,at,at,session])?;
         self.db.execute("UPDATE tasks SET status=?,updated_at=?,version=version+1,stop_reason=? WHERE task_id=?",params![task_status,at,result.cancelled.then_some("explicit_cancel"),t])?;
@@ -465,8 +478,9 @@ impl Host {
         for art in &artifacts {
             self.emit(&ctx,"artifact.registered",status,json!({"artifactRef":art["artifactId"],"kind":art["kind"],"locator":art["locator"],"sha256":art["sha256"],"sizeBytes":art["sizeBytes"]}))?;
         }
-        let payload = json!({"worker":worker,"role":ctx["role"],"mode":ctx["mode"],"exitCode":result.code,"errorMessage":result.error,"outputArtifactId":out});
+        let payload = json!({"worker":worker,"role":ctx["role"],"mode":ctx["mode"],"exitCode":result.code,"errorMessage":result.error,"outputArtifactId":out,"artifactRef":out,"taskStatus":task_status,"cancelled":result.cancelled,"timedOut":result.error.as_deref()==Some("EXECUTION_TIMEOUT"),"transport":ctx["transport"],"sessionReused":ctx["sessionReused"],"sessionReuseReason":ctx["sessionReuseReason"],"nativeSessionId":result.session});
         ctx["usage"] = usage;
+        ctx["durationMs"] = json!(result.duration_ms);
         self.emit(&ctx, "worker.finished", status, payload)
     }
     pub fn read_result(&self, p: &Value) -> Result<Value> {

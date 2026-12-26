@@ -123,6 +123,12 @@ pub fn redact(v: &mut Value, depth: u8) {
     }
 }
 
+pub struct Capture {
+    pub path: PathBuf,
+    pub size: u64,
+    pub sha: String,
+}
+
 impl Host {
     pub fn begin(&self) -> Result<Transaction<'_>> {
         Ok(Transaction::new_unchecked(
@@ -166,14 +172,28 @@ impl Host {
             parts.push(dispatch)
         }
         let path = directory(&self.home, &parts)?.join(safe(name)?);
-        let sha = format!("{:x}", Sha256::digest(body));
-        let art = id("art");
-        self.db.execute("INSERT INTO artifacts(artifact_id,run_id,task_id,kind,version,locator,sha256,producer,size_bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",params![art,run,t,kind,version,path.to_str(),sha,producer,body.len(),now()])?;
         let mut f = fs::File::create_new(&path)?;
         f.write_all(body.as_bytes())?;
+        let captured = Capture {
+            path,
+            sha: format!("{:x}", Sha256::digest(body)),
+            size: body.len() as u64,
+        };
+        self.register(task, kind, version, producer, &captured)
+    }
+    pub fn register(
+        &self,
+        task: &Value,
+        kind: &str,
+        version: i64,
+        producer: &str,
+        captured: &Capture,
+    ) -> Result<Value> {
+        let art = id("art");
+        self.db.execute("INSERT INTO artifacts(artifact_id,run_id,task_id,kind,version,locator,sha256,producer,size_bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",params![art,text(task,"runId")?,text(task,"taskId")?,kind,version,captured.path.to_str(),captured.sha,producer,captured.size,now()])?;
         self.one("SELECT * FROM artifacts WHERE artifact_id=?", [art])
     }
-    pub fn contents(&self, art: &Value) -> Result<String> {
+    pub fn verify(&self, art: &Value, mut output: impl Write) -> Result<()> {
         let path = Path::new(text(art, "locator")?);
         let mut parts = vec!["artifacts", text(art, "runId")?, text(art, "taskId")?];
         if let Some((_, dispatch)) = text(art, "producer")?.split_once(':') {
@@ -183,13 +203,28 @@ impl Host {
         if path.parent() != Some(&dir) || dunce::canonicalize(path)? != path {
             return Err(invalid("Unexpected artifact path"));
         }
-        let bytes = fs::read(path)?;
-        if art["sha256"] != format!("{:x}", Sha256::digest(&bytes)) {
+        let mut file = fs::File::open(path)?;
+        let mut hash = Sha256::new();
+        let mut buf = [0; 64 * 1024];
+        loop {
+            let n = io::Read::read(&mut file, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+            output.write_all(&buf[..n])?;
+        }
+        if art["sha256"] != format!("{:x}", hash.finalize()) {
             return Err(Failure(
                 "APPROVAL_MISMATCH",
                 "Artifact contents changed".into(),
             ));
         }
+        Ok(())
+    }
+    pub fn contents(&self, art: &Value) -> Result<String> {
+        let mut bytes = vec![];
+        self.verify(art, &mut bytes)?;
         String::from_utf8(bytes).map_err(|_| invalid("Invalid artifact encoding"))
     }
     pub fn emit(&self, ctx: &Value, kind: &str, status: &str, mut payload: Value) -> Result<()> {
@@ -197,8 +232,16 @@ impl Host {
         let event = id("evt");
         let at = now();
         redact(&mut payload, 0);
-        let frame = json!({"schemaVersion":CONTRACT["version"],"eventId":event,"runId":run,"taskId":ctx["taskId"],"dispatchId":ctx["dispatchId"],"sessionId":ctx["sessionId"],"eventType":kind,"source":"host","timestamp":at,"status":status,"durationMs":null,"artifactRef":payload["artifactRef"],"profileVersion":null,"model":null,"agentVersion":null,"usage":ctx["usage"],"payload":payload});
-        self.db.execute("INSERT INTO events(event_id,run_id,task_id,dispatch_id,session_id,event_type,source,status,payload_json,created_at) VALUES(?,?,?,?,?,?,'host',?,?,?)",params![event,run,ctx["taskId"].as_str(),ctx["dispatchId"].as_str(),ctx["sessionId"].as_str(),kind,status,payload.to_string(),at])?;
+        let source = match kind {
+            "worker.progress" => "worker",
+            "approval.decided" => "cli",
+            _ => "host",
+        };
+        let frame = json!({"schemaVersion":CONTRACT["version"],"eventId":event,"runId":run,"taskId":ctx["taskId"],"dispatchId":ctx["dispatchId"],"sessionId":ctx["sessionId"],"eventType":kind,"source":source,"timestamp":at,"status":status,"durationMs":ctx["durationMs"],"artifactRef":payload["artifactRef"],"profileVersion":null,"model":null,"agentVersion":null,"usage":ctx["usage"],"payload":payload});
+        if !ctx["usage"].is_null() {
+            payload["usage"] = ctx["usage"].clone();
+        }
+        self.db.execute("INSERT INTO events(event_id,run_id,task_id,dispatch_id,session_id,event_type,source,status,duration_ms,payload_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",params![event,run,ctx["taskId"].as_str(),ctx["dispatchId"].as_str(),ctx["sessionId"].as_str(),kind,source,status,ctx["durationMs"].as_u64(),payload.to_string(),at])?;
         let path = directory(&self.home, &["logs", run])?.join("trace.jsonl");
         if path.symlink_metadata().is_ok() && dunce::canonicalize(&path)? != path {
             return Err(invalid("Unsafe trace path"));
