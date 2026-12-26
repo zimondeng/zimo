@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
 import {
+  ChannelPlatformSchema,
   RPC_METHOD_SCHEMAS,
   RunnerLlmApiSchema,
   SCHEMA_VERSION,
@@ -13,6 +14,7 @@ import {
   WorkerNameSchema,
   WorkerRoleSchema,
   ZimoRpcError,
+  type ChannelPlatform,
   type RunnerLlmApi,
   type TokenOptimizerEngineStatus,
   type TraceEvent,
@@ -51,6 +53,15 @@ import {
   SOFT_COMPACT_RATIO,
   SuperagentRunner,
 } from "../superagent/index.js";
+import {
+  ChannelGateway,
+  ChannelStore,
+  DingTalkChannelAdapter,
+  QqChannelAdapter,
+  TelegramChannelAdapter,
+  resolveChannelsDbPath,
+  type ChannelAdapter,
+} from "../channels/index.js";
 import { runZimoTui } from "../tui/index.js";
 import { runInitWizard } from "./init-wizard.js";
 import {
@@ -119,6 +130,7 @@ const VALUE_FLAGS = new Set([
   "layer", "kind", "category", "status", "entry", "session", "from-seq", "to-seq",
   "order", "max-chars", "scope", "scope-id", "slug", "title", "body", "body-file",
   "source", "tag", "superseded-by", "key", "value", "expires-at", "param", "max-rows",
+  "chat-id", "conversation", "label", "ttl", "platform",
 ]);
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
@@ -191,6 +203,12 @@ function printHelp(write: (s: string) => void): void {
       '  zimo reject <approvalId> [--task <taskId>] [--plan-version <n>] [--reason "..."] [--json]',
       "  zimo cancel <taskId> [--dispatch <dispatchId>] [--reason \"...\"] [--json]",
       "  zimo worktree list | remove <taskId> [--json]",
+      "  zimo channel pair <telegram|dingtalk|qq> [--workspace <dir>] [--conversation <id>] [--label <name>] [--ttl <sec>] [--json]",
+      "  zimo channel bind <telegram|dingtalk|qq> <externalUserId> [--chat-id <id>] [--workspace <dir>] [--conversation <id>] [--label <name>] [--json]",
+      "  zimo channel list [--all] [--json]",
+      "  zimo channel revoke <bindingId> [--json]",
+      "  zimo channel status [--json]",
+      "  zimo channel start [--workspace <dir>] [--platform <telegram|dingtalk|qq>]",
       "  zimo trace <runId> [--zimo-home <dir>] [--raw] [--json]",
       "  zimo memory stats | backfill [--dry-run] [--limit <n>]",
       "  zimo memory search <query> [--layer all|l1|l2] [--kind <k>] [--category <c>] [--status <s>] [--limit <n>]",
@@ -569,6 +587,19 @@ export async function runZimoCli(
           makeHostClient,
           restArgs,
           jsonOutput,
+          writeOut,
+          writeErr,
+        );
+
+      case "channel":
+        return await handleChannel(
+          makeHostClient,
+          loadedConfig,
+          effectiveEnv,
+          restArgs,
+          parsed,
+          jsonOutput,
+          cwd,
           writeOut,
           writeErr,
         );
@@ -1138,6 +1169,14 @@ async function handleDoctor(
       `  Recovery Audit:    unknown=${recovery.unknownExecutions.length} pendingApprovals=${recovery.pendingApprovals.length} approvedUnconsumed=${recovery.approvedUnconsumed.length} blocked=${recovery.blockedTasks.length} cancelled=${recovery.explicitlyCancelledTasks.length} liveExternal=${recovery.liveExternalCount}`,
     );
   }
+
+  const channelSummary = summarizeChannelsForCli(loadedConfig, env);
+  const enabledNames = channelSummary.platforms
+    .filter((p) => p.enabled)
+    .map((p) => `${p.platform}(${p.secretsConfigured ? "ready" : "missing-env"})`);
+  lines.push(
+    `  Channels:          ${enabledNames.length > 0 ? enabledNames.join(", ") : "none enabled"} (activeBindings=${channelSummary.activeBindings})`,
+  );
 
   if (workers && workers.length > 0) {
     lines.push("", "Workers:");
@@ -2880,5 +2919,333 @@ async function handleUsage(
     return 0;
   } finally {
     await client.close();
+  }
+}
+
+function summarizeChannelsForCli(
+  loadedConfig: LoadedZimoConfig,
+  env: NodeJS.ProcessEnv,
+): {
+  platforms: Array<{
+    platform: ChannelPlatform;
+    enabled: boolean;
+    secretsConfigured: boolean;
+    allowGroupChats: boolean;
+    activeBindings: number;
+  }>;
+  activeBindings: number;
+  recentAuditCount: number;
+} {
+  const cfg = loadedConfig.config.channels;
+  const tgCfg = cfg?.telegram;
+  const dtCfg = cfg?.dingtalk;
+  const qqCfg = cfg?.qq;
+
+  const counts = new Map<ChannelPlatform, number>([
+    ["telegram", 0],
+    ["dingtalk", 0],
+    ["qq", 0],
+  ]);
+  let recentAuditCount = 0;
+  const dbPath = resolveChannelsDbPath(loadedConfig.zimoHome);
+  if (fs.existsSync(dbPath)) {
+    const store = new ChannelStore(dbPath);
+    try {
+      for (const b of store.listBindings({ includeRevoked: false })) {
+        counts.set(b.platform, (counts.get(b.platform) ?? 0) + 1);
+      }
+      recentAuditCount = store.listAudit(50).length;
+    } finally {
+      store.close();
+    }
+  }
+
+  const platforms = [
+    {
+      platform: "telegram" as const,
+      enabled: tgCfg?.enabled === true,
+      secretsConfigured: Boolean(
+        env[tgCfg?.botTokenEnv ?? "ZIMO_TELEGRAM_BOT_TOKEN"]?.trim(),
+      ),
+      allowGroupChats: tgCfg?.allowGroupChats === true,
+      activeBindings: counts.get("telegram") ?? 0,
+    },
+    {
+      platform: "dingtalk" as const,
+      enabled: dtCfg?.enabled === true,
+      secretsConfigured: Boolean(
+        env[dtCfg?.clientIdEnv ?? "ZIMO_DINGTALK_CLIENT_ID"]?.trim() &&
+          env[dtCfg?.clientSecretEnv ?? "ZIMO_DINGTALK_CLIENT_SECRET"]?.trim(),
+      ),
+      allowGroupChats: dtCfg?.allowGroupChats === true,
+      activeBindings: counts.get("dingtalk") ?? 0,
+    },
+    {
+      platform: "qq" as const,
+      enabled: qqCfg?.enabled === true,
+      secretsConfigured: Boolean(
+        env[qqCfg?.appIdEnv ?? "ZIMO_QQ_APP_ID"]?.trim() &&
+          env[qqCfg?.clientSecretEnv ?? "ZIMO_QQ_CLIENT_SECRET"]?.trim(),
+      ),
+      allowGroupChats: qqCfg?.allowGroupChats === true,
+      activeBindings: counts.get("qq") ?? 0,
+    },
+  ];
+  const activeBindings = platforms.reduce((n, p) => n + p.activeBindings, 0);
+  return { platforms, activeBindings, recentAuditCount };
+}
+
+function parseChannelPlatformArg(raw: string | undefined): ChannelPlatform | null {
+  const res = ChannelPlatformSchema.safeParse(raw?.trim().toLowerCase());
+  return res.success ? res.data : null;
+}
+
+async function handleChannel(
+  makeHostClient: (privilegedCli: boolean) => HostRpcClient,
+  loadedConfig: LoadedZimoConfig,
+  env: NodeJS.ProcessEnv,
+  restArgs: readonly string[],
+  parsed: ParsedArgs,
+  jsonOutput: boolean,
+  cwd: () => string,
+  writeOut: (s: string) => void,
+  writeErr: (s: string) => void,
+): Promise<number> {
+  const sub = restArgs[0] ?? "status";
+
+  if (sub === "status") {
+    const summary = summarizeChannelsForCli(loadedConfig, env);
+    if (jsonOutput) {
+      writeOut(`${JSON.stringify(summary, null, 2)}\n`);
+      return 0;
+    }
+    writeOut("Zimo Channel Gateway Status\n");
+    for (const p of summary.platforms) {
+      writeOut(
+        `  - ${p.platform.padEnd(9)} enabled=${String(p.enabled).padEnd(5)} secrets=${String(p.secretsConfigured).padEnd(5)} groups=${String(p.allowGroupChats).padEnd(5)} bindings=${p.activeBindings}\n`,
+      );
+    }
+    writeOut(`  Audit entries (last 50): ${summary.recentAuditCount}\n`);
+    return 0;
+  }
+
+  const dbPath = resolveChannelsDbPath(loadedConfig.zimoHome);
+  const store = new ChannelStore(dbPath);
+  try {
+    if (sub === "pair") {
+      const platform = parseChannelPlatformArg(restArgs[1]);
+      if (!platform) {
+        writeErr("Usage: zimo channel pair <telegram|dingtalk|qq> [--workspace <dir>] [--conversation <id>] [--label <name>] [--ttl <sec>] [--json]\n");
+        return 2;
+      }
+      const workspace = path.resolve(getFlag(parsed, "workspace") ?? cwd());
+      const conversationId = getFlag(parsed, "conversation")?.trim() || null;
+      const label = getFlag(parsed, "label")?.trim() || null;
+      const ttlRaw = getFlag(parsed, "ttl");
+      const ttlSec = ttlRaw ? Number(ttlRaw) : 600;
+      if (!Number.isFinite(ttlSec) || ttlSec < 30 || ttlSec > 3600) {
+        writeErr(`Invalid --ttl "${ttlRaw}". Expected 30..3600 seconds.\n`);
+        return 2;
+      }
+      const pairing = store.createPairingCode({
+        platform,
+        workspace,
+        conversationId,
+        label,
+        ttlSec,
+      });
+      if (jsonOutput) {
+        writeOut(`${JSON.stringify(pairing, null, 2)}\n`);
+      } else {
+        writeOut(
+          `Pairing code (${platform}): ${pairing.code}\n  Workspace: ${pairing.workspace}\n  Expires:   ${pairing.expiresAt}\n  Send \`/bind ${pairing.code}\` from your private ${platform} chat.\n`,
+        );
+      }
+      return 0;
+    }
+
+    if (sub === "bind") {
+      const platform = parseChannelPlatformArg(restArgs[1]);
+      const externalUserId = restArgs[2]?.trim();
+      if (!platform || !externalUserId) {
+        writeErr("Usage: zimo channel bind <telegram|dingtalk|qq> <externalUserId> [--chat-id <id>] [--workspace <dir>] [--conversation <id>] [--label <name>] [--json]\n");
+        return 2;
+      }
+      const externalChatId = getFlag(parsed, "chat-id")?.trim() || externalUserId;
+      const workspace = path.resolve(getFlag(parsed, "workspace") ?? cwd());
+      const conversationId =
+        getFlag(parsed, "conversation")?.trim() || `conv_channel_${platform}`;
+      const label = getFlag(parsed, "label")?.trim() || null;
+      const binding = store.bindDirect({
+        platform,
+        externalUserId,
+        externalChatId,
+        conversationId,
+        workspace,
+        label,
+      });
+      if (jsonOutput) {
+        writeOut(`${JSON.stringify(binding, null, 2)}\n`);
+      } else {
+        writeOut(`Bound ${binding.bindingId}: ${platform}:${externalUserId} -> ${conversationId}\n`);
+      }
+      return 0;
+    }
+
+    if (sub === "list") {
+      const includeRevoked = parsed.booleans.has("all");
+      const bindings = store.listBindings({ includeRevoked });
+      if (jsonOutput) {
+        writeOut(`${JSON.stringify({ bindings }, null, 2)}\n`);
+      } else if (bindings.length === 0) {
+        writeOut("No channel bindings.\n");
+      } else {
+        for (const b of bindings) {
+          writeOut(
+            `  ${b.bindingId} [${b.status}] ${b.platform}:${b.externalUserId} -> ${b.conversationId}${b.label ? ` (${b.label})` : ""}\n`,
+          );
+        }
+      }
+      return 0;
+    }
+
+    if (sub === "revoke") {
+      const bindingId = restArgs[1]?.trim();
+      if (!bindingId) {
+        writeErr("Usage: zimo channel revoke <bindingId> [--json]\n");
+        return 2;
+      }
+      const revoked = store.revokeBinding(bindingId);
+      if (jsonOutput) {
+        writeOut(`${JSON.stringify({ bindingId, revoked }, null, 2)}\n`);
+      } else {
+        writeOut(`Revoke ${bindingId}: revoked=${String(revoked)}\n`);
+      }
+      return revoked ? 0 : 1;
+    }
+
+    if (sub === "start") {
+      const platformFilter = getFlag(parsed, "platform")
+        ? parseChannelPlatformArg(getFlag(parsed, "platform"))
+        : null;
+      if (getFlag(parsed, "platform") && !platformFilter) {
+        writeErr(`Invalid --platform "${getFlag(parsed, "platform")}". Use telegram, dingtalk, or qq.\n`);
+        return 2;
+      }
+      const workspace = path.resolve(getFlag(parsed, "workspace") ?? cwd());
+      const cfg = loadedConfig.config.channels;
+      const adapters: ChannelAdapter[] = [];
+      const allowGroup: Partial<Record<ChannelPlatform, boolean>> = {};
+
+      if (
+        cfg?.telegram?.enabled &&
+        (!platformFilter || platformFilter === "telegram")
+      ) {
+        const token = env[cfg.telegram.botTokenEnv]?.trim();
+        if (!token) {
+          writeErr(`Missing env var ${cfg.telegram.botTokenEnv} for Telegram.\n`);
+          return 2;
+        }
+        allowGroup.telegram = cfg.telegram.allowGroupChats;
+        adapters.push(
+          new TelegramChannelAdapter({
+            botToken: token,
+            ...(cfg.telegram.apiBaseUrl ? { apiBaseUrl: cfg.telegram.apiBaseUrl } : {}),
+            pollTimeoutSec: cfg.telegram.pollTimeoutSec,
+          }),
+        );
+      }
+      if (
+        cfg?.dingtalk?.enabled &&
+        (!platformFilter || platformFilter === "dingtalk")
+      ) {
+        const clientId = env[cfg.dingtalk.clientIdEnv]?.trim();
+        const clientSecret = env[cfg.dingtalk.clientSecretEnv]?.trim();
+        if (!clientId || !clientSecret) {
+          writeErr(`Missing ${cfg.dingtalk.clientIdEnv} / ${cfg.dingtalk.clientSecretEnv} for DingTalk.\n`);
+          return 2;
+        }
+        allowGroup.dingtalk = cfg.dingtalk.allowGroupChats;
+        adapters.push(
+          new DingTalkChannelAdapter({
+            clientId,
+            clientSecret,
+            ...(cfg.dingtalk.openApiBaseUrl
+              ? { openApiBaseUrl: cfg.dingtalk.openApiBaseUrl }
+              : {}),
+          }),
+        );
+      }
+      if (cfg?.qq?.enabled && (!platformFilter || platformFilter === "qq")) {
+        const appId = env[cfg.qq.appIdEnv]?.trim();
+        const clientSecret = env[cfg.qq.clientSecretEnv]?.trim();
+        if (!appId || !clientSecret) {
+          writeErr(`Missing ${cfg.qq.appIdEnv} / ${cfg.qq.clientSecretEnv} for QQ Bot.\n`);
+          return 2;
+        }
+        allowGroup.qq = cfg.qq.allowGroupChats;
+        adapters.push(
+          new QqChannelAdapter({
+            appId,
+            clientSecret,
+            sandbox: cfg.qq.sandbox,
+            ...(cfg.qq.apiBaseUrl ? { apiBaseUrl: cfg.qq.apiBaseUrl } : {}),
+            ...(cfg.qq.tokenUrl ? { tokenUrl: cfg.qq.tokenUrl } : {}),
+          }),
+        );
+      }
+
+      if (adapters.length === 0) {
+        writeErr("No enabled channel adapters configured. Enable channels.{telegram,dingtalk,qq} in config.json and set their env secrets.\n");
+        return 2;
+      }
+
+      const runnerClient = makeHostClient(false);
+      const privClient = makeHostClient(true);
+      let gateway: ChannelGateway | null = null;
+      const runner = new SuperagentRunner({
+        hostClient: runnerClient,
+        workspace,
+        zimoHome: loadedConfig.zimoHome,
+        config: loadedConfig,
+        env,
+        onApprovalRequested: (approval) => {
+          void gateway?.notifyApprovalRequested(approval);
+        },
+        onL2Event: (ev) => {
+          void gateway?.notifyL2Event(ev);
+        },
+      });
+      gateway = new ChannelGateway({
+        store,
+        runner,
+        privilegedHostClient: privClient,
+        adapters,
+        defaultWorkspace: workspace,
+        allowGroupChatsByPlatform: allowGroup,
+      });
+
+      await runner.init();
+      await gateway.start();
+      writeOut(
+        `Zimo Channel Gateway running (${adapters.map((a) => a.platform).join(", ")}). Press Ctrl+C to stop.\n`,
+      );
+
+      await new Promise<void>((resolve) => {
+        const stop = () => resolve();
+        process.once("SIGINT", stop);
+        process.once("SIGTERM", stop);
+      });
+      await gateway.stop();
+      runner.close();
+      await runnerClient.close();
+      await privClient.close();
+      return 0;
+    }
+
+    writeErr("Usage: zimo channel pair|bind|list|revoke|status|start\n");
+    return 2;
+  } finally {
+    store.close();
   }
 }

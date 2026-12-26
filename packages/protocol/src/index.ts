@@ -8,4 +8,5 @@ export * from "./worker-adapter.js";
 export * from "./memory.js";
 export * from "./rpc-methods.js";
 export * from "./config.js";
+export * from "./channels.js";
 export * from "./evals.js";

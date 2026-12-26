@@ -153,6 +153,16 @@ export function buildChildEnv(extraEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     merged["NODE_USE_ENV_PROXY"] = "1";
   }
 
+  // Never leak Runner LLM keys or mobile bot secrets into Worker subprocesses.
+  for (const key of Object.keys(merged)) {
+    if (
+      key.toUpperCase() === "ZIMO_LLM_API_KEY" ||
+      /^ZIMO_(TELEGRAM|DINGTALK|QQ)_/i.test(key)
+    ) {
+      delete merged[key];
+    }
+  }
+
   return merged;
 }
 

@@ -6,6 +6,7 @@ import {
   SchemaVersionSchema,
 } from "./constants.js";
 import { WorkerNameSchema } from "./enums.js";
+import { ChannelsConfigSchema } from "./channels.js";
 
 export const RunnerLlmApiSchema = z.enum([
   "openai-completions",
@@ -101,6 +102,7 @@ export const ZimoConfigSchema = z
       .optional(),
     defaults: ZimoDefaultsConfigSchema.optional(),
     tokenOptimizer: TokenOptimizerConfigSchema.optional(),
+    channels: ChannelsConfigSchema.optional(),
   })
   .strict();
 

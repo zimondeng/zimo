@@ -879,4 +879,22 @@ rl.on("line", async (line) => {
     expect(merged?.reasoningTokens).toBe(5359);
     expect(merged?.qualityGrade).toBe("S");
   });
+
+  it("strips Runner LLM keys and mobile bot secrets from worker subprocess env while keeping proxies", async () => {
+    const { buildChildEnv } = await import("../adapters/process-utils.js");
+    const env = buildChildEnv({
+      ZIMO_LLM_API_KEY: "secret-llm",
+      ZIMO_TELEGRAM_BOT_TOKEN: "secret-tg",
+      ZIMO_DINGTALK_CLIENT_SECRET: "secret-dt",
+      ZIMO_QQ_CLIENT_SECRET: "secret-qq",
+      HTTPS_PROXY: "http://127.0.0.1:10808",
+      KEEP_ME: "ok",
+    });
+    expect(env["ZIMO_LLM_API_KEY"]).toBeUndefined();
+    expect(env["ZIMO_TELEGRAM_BOT_TOKEN"]).toBeUndefined();
+    expect(env["ZIMO_DINGTALK_CLIENT_SECRET"]).toBeUndefined();
+    expect(env["ZIMO_QQ_CLIENT_SECRET"]).toBeUndefined();
+    expect(env["HTTPS_PROXY"]).toBe("http://127.0.0.1:10808");
+    expect(env["KEEP_ME"]).toBe("ok");
+  });
 });

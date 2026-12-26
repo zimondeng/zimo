@@ -44,6 +44,13 @@
 
 本地恢复和授权可靠后，再接入移动端、跨设备审批和 Zimo 自身的受控迭代。暂缓 Rust 全面迁移、增加 Worker 种类、复杂管理界面和分布式调度。缓存优化先用等价任务测量收益。
 
+> **2026-12-26 移动端接入与跨设备审批进度**：已按零新增重型依赖原则（仅使用 Node 24 内置 `fetch` / `WebSocket` / `node:sqlite`）交付可插拔 Channel Gateway、三大官方渠道适配器与跨设备审批闭环（不改变既有协议边界：`RUNNER_TOOL_METHODS=8`、`RpcMethodNameSchema=22`、`RpcErrorCodeSchema=12`、`TraceEventTypeSchema=11`）：
+> - 协议与凭据隔离：新增 [`channels.ts`](../packages/protocol/src/channels.ts) 并在 `ZimoConfigSchema` 增加可选 `channels.{telegram,dingtalk,qq}`；[`process-utils.ts`](../packages/host/src/adapters/process-utils.ts) `buildChildEnv` 剥离 `ZIMO_LLM_API_KEY` 与 `ZIMO_(TELEGRAM|DINGTALK|QQ)_*`，防止 Bot/LLM 密钥泄漏至 Worker 子进程。
+> - 存储、网关与跨设备审批：新增 [`channel-store.ts`](../packages/runner/src/channels/channel-store.ts)（配对码仅存 SHA-256 哈希、单次消费与有效期、入站 `(platform, external_message_id)` 唯一去重、审计日志与即时吊销）和 [`channel-gateway.ts`](../packages/runner/src/channels/channel-gateway.ts)（默认拒绝群聊、拒绝陌生/已吊销账号、按绑定串行执行、跨设备审批严格校验会话归属与特权 `HostClient` + Host `planVersion`/未消费状态，拒绝过期 v1 与重放审批；推送审批卡片与 L2 通知）。
+> - 三大官方适配器：[`telegram-adapter.ts`](../packages/runner/src/channels/telegram-adapter.ts)（官方 Bot API long polling + inline keyboard 审批按钮）、[`dingtalk-adapter.ts`](../packages/runner/src/channels/dingtalk-adapter.ts)（官方 Stream Mode WebSocket + 立即 ACK + `sessionWebhook`）、[`qq-adapter.ts`](../packages/runner/src/channels/qq-adapter.ts)（官方 QQ Bot `getAppAccessToken` + `/gateway` + `Hello/Identify/Heartbeat` + `C2C`/`INTERACTION_CREATE` 被动回复）。
+> - CLI 与体检：[`zimo.ts`](../packages/runner/src/cli/zimo.ts) 新增 `zimo channel pair | bind | list | revoke | status | start`，并在 `zimo doctor` 输出非阻塞 `Channels:` 状态摘要（不回显密钥值）。
+> - **待实测验证**：需用户在本地配置真实 Bot Token / ClientID / AppID 后执行三端真机联调（本轮已完成全链路离线 mock transport 回归测试）。
+
 ## GitHub 实现与复用决策
 
 本节按开发阶段列出实现和回归测试。按模块查找可用的 SDK、CLI、许可证和接入限制，请看[开源项目复用指南](open-source-reuse.md)。
