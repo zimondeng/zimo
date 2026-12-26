@@ -1,112 +1,80 @@
-# Zimo
+<p align="center">
+  <strong><a href="README.md">简体中文</a></strong> &nbsp;|&nbsp; <a href="README.en.md">English</a>
+</p>
 
-Zimo is an open-source, Pi-like 1-on-1 Superagent CLI that coordinates local coding-agent Worker CLIs (`agy`, `codex`, `claude`, `grok`) behind a strict local control plane (`@zimo/protocol` + `@zimo/host` + `@zimo/runner`).
+<h1 align="center">
+  <img src="assets/zimo-logo.jpeg" width="400" alt="Zimo">
+</h1>
 
-## Quick Start
+<p align="center"><strong>一人轻松带领 AI 开发团队</strong></p>
 
-### 一键安装与后台静默自动更新（免配 Node / pnpm）
+<p align="center">
+  <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/license-MIT-475569"></a>
+  <img alt="开发中" src="https://img.shields.io/badge/status-in_development-475569">
+  <img alt="Node.js 24 及以上" src="https://img.shields.io/badge/Node.js-24%2B-475569">
+</p>
 
-通过 GitHub Releases 安装自包含运行时（内置 Node 24 与全部依赖），并启用类似 Claude Code 的后台静默原子更新：
+<p align="center">
+  Zimo 是一个开源命令行工具，让你在一个终端会话里调度本机的 AI 编程助手。<br>
+  你定目标、做关键决策、验收成果。Zimo 负责分工、交接、跟进和核对结果。
+</p>
 
-```powershell
-# Windows (PowerShell 5.1 / 7+)
-irm https://raw.githubusercontent.com/zimondeng/zimo/main/scripts/install.ps1 | iex
-```
+## 为什么用 Zimo
+
+你在 AGY 里讨论好方案，复制到 Codex 里实现，再把改动和测试结果带回去审查。审查发现遗漏，你还得把问题、复现步骤和最新进度重新整理一遍。助手越多，越容易把时间花在交接上。
+
+Zimo 让你在同一段对话里推进整件事。它根据任务和本机可用的助手安排分工，一个助手能完成的工作就交给一个。需要协作时，Zimo 会保留你的原始要求，把相关结论和证据传给下一位助手。你可以随时补充约束、查看进度或取消任务。
+
+## 一次缺陷修复如何推进
+
+> 恢复会话后，最后一条消息显示了两次。请先复现，再做最小修复，补一个回归测试。不要改存储格式。
+
+假设你已配置 AGY、Codex 和 Claude Code，Zimo 可以这样安排工作。
+
+1. **复现问题。** AGY 只读检查会话恢复流程，尝试复现重复显示，记录操作步骤和实际输出。
+2. **修复并测试。** Zimo 把原始要求和复现步骤交给 Codex，让它完成修复、补上回归测试并运行相关检查。
+3. **复核与返工。** Claude Code 检查改动是否覆盖复现场景，存储格式是否保持不变。如果仍有遗漏，Zimo 把具体问题和失败证据交回 Codex，再核对修复结果。
+4. **由你验收。** Zimo 汇总改动、测试结果和未验证项。你据此决定是否合并。
+
+需要审批时，相关任务会暂停，等你批准或拒绝。上面的分工只是示例，你也可以只要求调查或审查。
+
+## 从源码开始
+
+准备 Node.js 24+ 和 pnpm 9。要委派任务，请至少安装并登录一个本地助手（`agy`、`codex`、`claude` 或 `grok`）。
+
+在 Zimo 仓库根目录打开交互式终端，运行以下命令。初始化时按向导配置协调模型和凭据，首次试用可保留当前仓库作为默认工作区。
 
 ```sh
-# macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/zimondeng/zimo/main/scripts/install.sh | sh
-```
-
-常用更新命令：
-
-```bash
-zimo --version                  # 查看当前运行版本
-zimo update --status            # 查看托管槽位、自动更新与最近检查状态
-zimo update --check             # 仅检查是否有新版本
-zimo update                     # 立即下载、校验 SHA-256、冒烟验证并原子切换
-zimo update --to 0.2.0          # 安装并切换到指定版本
-zimo update --rollback          # 离线原子回滚到上一版本
-zimo update --auto off          # 关闭后台静默自动更新（on 重新开启）
-```
-
-常用环境变量：
-- `ZIMO_INSTALL_DIR`：自定义安装根目录（默认 `~/.zimo`）
-- `ZIMO_GITHUB_REPO`：自定义 GitHub 仓库（默认 `zimondeng/zimo`）
-- `ZIMO_GITHUB_TOKEN` / `GITHUB_TOKEN`：私有仓库安装或更新时使用的 Token
-- `ZIMO_UPDATE_MANIFEST_URL` / `ZIMO_RELEASE_BASE_URL`：镜像或内网 Release 清单地址覆盖
-- `ZIMO_DISABLE_AUTO_UPDATE=1` / `ZIMO_NO_UPDATE_CHECK=1`：禁用后台静默自动更新
-- `ZIMO_AUTO_UPDATE_INTERVAL_MS`：后台检查间隔（默认 4 小时）
-- `ZIMO_NO_MODIFY_PATH=1`：安装脚本不自动修改 `PATH`
-
-维护者发版流程：
-
-```bash
-pnpm run version:bump 0.2.0
-git commit -am "chore(release): v0.2.0"
-git tag v0.2.0
-git push origin main --tags
-```
-
-推送 `v*` tag 后，`.github/workflows/release.yml` 会自动验证、构建多平台自包含产物，并发布包含 `latest.json` 与 `SHA256SUMS.txt` 的 GitHub Release。
-
-### 从源码安装（本地开发自迭代）
-
-```bash
-# Option A: npm global install (requires Node.js >= 24.0.0)
-npm install -g @zimo/runner
-
-# Option B: link from this monorepo for self-iteration
 pnpm install
-pnpm run link:global
+pnpm build
+pnpm zimo init
+pnpm zimo
 ```
 
-### Initialize configuration
+[安装与更新](docs/install.md)。
 
-```bash
-zimo init
-```
+进入会话后，输入 `/workers` 查看可用助手。第一次可以试试这个只读任务。
 
-The interactive wizard automatically detects your local CC Switch database (`~/.cc-switch/cc-switch.db`) and companion CLI configs, letting you:
-1. Reuse an existing CC Switch provider and model (or manually enter a custom provider, Wire API, base URL, model ID, context window, and API key), and
-2. Sync **Model Profiles, MCP servers** (secret env/header keys extracted to `~/.zimo/.env` as `${ZIMO_MCP_...}`), **Skills** (`SKILL.md` roots + `synced-skills.json`), **Plugins & Pi extensions** (`plugins.json` + loadable `.mjs`/`.js` extensions), **System Prompt** (`SYSTEM_PROMPT.md`), and **recent Sessions** (idempotently imported from Pi/Claude/Codex JSONL into `~/.zimo/runner.sqlite`).
+> 请让一个助手只读检查这个仓库，找出 CLI 入口和对应测试，列出文件路径，并说明如何运行这些测试。
 
-Non-interactive full sync is also supported via `zimo init --from-ccswitch --sync-all --overwrite` (or `--sync mcp,skills,plugins,prompt,sessions,profiles`). Secrets are written exclusively to `~/.zimo/.env` (mode `0600`), never to `~/.zimo/config.json` or `mcp.json`.
+用 `/tasks` 查看进度，`/inbox` 查看通知，`/usage` 查看用量。下次启动后，用 `/sessions` 查找会话，再用 `/resume <id>` 继续。
 
-### Launch the streaming Pi-TUI
+## 核心模块
 
-```bash
-zimo
-```
-
-Running bare `zimo` opens the streaming `@earendil-works/pi-tui` interface (`--plain` or non-TTY input falls back to readline REPL). If no model is configured yet, `zimo` offers to launch the setup wizard right away.
-
-## Core Capabilities
-
-- **Streaming Pi-TUI** (`@earendil-works/pi-tui`): live Markdown streaming, tool execution cards, `@file` & `/command` autocomplete, loader, and compact status chrome.
-- **Persistent Sessions, Resume & Fork**: SQLite-backed threads in `~/.zimo/runner.sqlite` with `/new`, `/sessions`, `/resume <id>`, and `/fork` (branch from latest or any earlier user turn).
-- **Live Sub-ACP Worker Panel**: real-time progress, elapsed time, latest activity, and permission status for active workers.
-- **Interactive Plan Approval Overlay**: pops up on `approval.requested` (or press `Ctrl+O`), displays a preview of frozen `plan-vN.md`, and submits decisions through a separate privileged `HostClient(true)` so the Superagent LLM never receives `decide_approval`.
-- **Memory Recall & Compaction**: default-enabled read-only SQLite L0/L1/L2 memory recall (`memory_get_brief`, `memory_search`, `memory_read`, `memory_query_sql`) plus 0.6E soft / 0.95E hard compaction.
-- **Model Switching**: `/model` (`Ctrl+P` / `Alt+M`) switches between current config, `config.modelProfiles`, CC Switch models, and configured built-in models mid-session without losing history.
-- **Skills (`SKILL.md`)**: auto-discovers skills from `.zimo/skills/`, `.agents/skills/`, and `~/.zimo/skills/`; activate with `/skills` or `/skill:<name>`.
-- **Extensions**: loads ESM `.mjs`/`.js` extensions from `~/.zimo/extensions/` and `.zimo/extensions/` supporting custom commands, hooks, prompt sections, and non-privileged tools (`/extensions`, `/reload`).
-
-## Shortcuts & Commands
-
-| Shortcut | Action |
+| 目录 | 职责 |
 | --- | --- |
-| `Ctrl+P` / `Alt+M` | Model switcher (`/model`) |
-| `Alt+F` | Fork conversation picker (`/fork`) |
-| `Ctrl+S` / `Alt+S` | Sessions switcher (`/sessions`) |
-| `Ctrl+O` / `Alt+A` | Pending approval overlay |
-| `Esc` | Abort current streaming turn (when no overlay is open) |
-| `Ctrl+C` | Abort streaming turn, or exit when idle |
+| [packages/runner](packages/runner) | 提供终端界面，管理会话，调用协调模型。 |
+| [packages/host](packages/host) | 调度本地助手，检查工作区和审批权限，用 SQLite 保存任务状态。 |
+| [packages/protocol](packages/protocol) | 定义 Runner 与 Host 之间的 RPC 消息、配置和助手接口。 |
+| [packages/evals](packages/evals) | 运行评测场景，记录执行过程和结果。 |
 
-See [docs/superagent-runner.md](docs/superagent-runner.md) for architecture details and non-interactive CLI flags.
+## 当前阶段与边界
 
-The [performance and Rust adoption proposal](docs/performance-and-rust-spec.md) defines measurement criteria, compatibility checks, and rollback conditions.
+Zimo 仍在开发中，适合在本地仓库里试用代码审查、缺陷修复和小范围重构。
 
-The [open-source reuse guide](docs/open-source-reuse.md) lists tools, licenses, and integration constraints by module.
+- **任务委派**只支持一层。子任务不能再创建子任务。
+- **并行执行**适用于独立的只读任务。对同一工作区或嵌套工作区的写入必须依次进行。
+- **协作成本**取决于任务。返工时，Zimo 可复用兼容的助手会话，只补充新发现和证据。额外审查仍会消耗时间和 Token，建议结合测试结果、返工次数和人工介入次数判断是否值得。
+- **最终验收**由你负责。合并前请检查改动、测试结果和未验证项。
 
-See the [autonomous delivery roadmap](docs/p1-implementation-checklist.md) for priorities and acceptance criteria, and the [GitHub implementation guide](docs/p1-implementation-checklist.md#github-实现与复用决策) for reusable components and upstream tests.
+[会话与命令](docs/superagent-runner.md) · [开发路线图](docs/p1-implementation-checklist.md)
