@@ -3229,7 +3229,6 @@ export class HostService {
     adapter: WorkerAdapter;
     sessionId: string;
     createSession: boolean;
-    target?: DispatchTaskParams["target"];
     sessionReuseReason?: string;
     fallback?: () => string;
     nativeSessionId?: string;
