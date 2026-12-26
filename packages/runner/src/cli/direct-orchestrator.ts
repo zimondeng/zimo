@@ -440,9 +440,8 @@ async function continueApprovedDirectTask(
       constraints: queried.task.constraints,
       acceptanceCriteria: queried.task.acceptance,
       planVersion,
-      planSummary,
       ...(planArtifact ? { artifactRefs: [planArtifact.artifactId] } : {}),
-      ...(planBody ? { context: planBody } : {}),
+      ...(planBody ? { context: planBody } : { planSummary }),
     },
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
   });

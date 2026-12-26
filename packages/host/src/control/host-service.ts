@@ -213,14 +213,14 @@ function formatHandoffPrompt(
   originalPrompt?: string | null,
 ): string {
   const sections: string[] = [];
-  if (explicitPrompt && explicitPrompt.trim().length > 0) {
+  if (explicitPrompt?.trim() && explicitPrompt !== handoff.goal) {
     sections.push(explicitPrompt.trim());
   }
   sections.push(`Goal:\n${handoff.goal}`);
   if (handoff.planVersion !== undefined) {
     sections.push(`Plan Version: v${handoff.planVersion}`);
   }
-  if (handoff.planSummary) {
+  if (handoff.planSummary && handoff.planSummary !== handoff.context) {
     sections.push(`Plan Summary:\n${handoff.planSummary}`);
   }
   if (handoff.constraints && handoff.constraints.length > 0) {
@@ -235,20 +235,15 @@ function formatHandoffPrompt(
   }
   if (handoff.artifactRefs && handoff.artifactRefs.length > 0) {
     sections.push(
-      `Referenced Artifacts:\n${handoff.artifactRefs.map((r) => `- ${r}`).join("\n")}`,
+      `Referenced Artifacts:\n${[...new Set(handoff.artifactRefs)].map((r) => `- ${r}`).join("\n")}`,
     );
   }
   if (handoff.context) {
     sections.push(`Context:\n${handoff.context}`);
   }
   const assembled = sections.join("\n\n");
-  const verbatim = originalPrompt?.trim();
-  if (
-    verbatim &&
-    verbatim !== handoff.goal.trim() &&
-    !assembled.includes(verbatim)
-  ) {
-    return `Original User Request (verbatim):\n${verbatim}\n\n${assembled}`;
+  if (originalPrompt && !assembled.includes(originalPrompt)) {
+    return `Original User Request (verbatim):\n${originalPrompt}\n\n${assembled}`;
   }
   return assembled;
 }

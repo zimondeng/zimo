@@ -104,6 +104,11 @@ export const CacheMetricsSchema = z.object({
   tokenCoverageRate: metric, cacheCoverageRate: metric, costCoverageRate: metric,
 });
 export const CacheBreakdownSchema = z.object({
+  workerInput: z.object({
+    measured: z.number().int().nonnegative(),
+    expected: z.number().int().nonnegative(),
+    normalizedTotalInputTokens: metric,
+  }).optional(),
   pi_ai: CacheMetricsSchema, workers: z.record(z.string(), CacheMetricsSchema), team: CacheMetricsSchema,
 });
 export type CacheBreakdown = z.infer<typeof CacheBreakdownSchema>;
@@ -136,6 +141,7 @@ export const EvalCaseResultSchema = z.object({
 export type EvalCaseResult = z.infer<typeof EvalCaseResultSchema>;
 
 export const EvalReportSummarySchema = z.object({
+  workerInputPerSuccess: metric.optional(),
   ...evalCounters,
   firstPassRate: z.number().min(0).max(1).nullable().optional(),
   comparison: z.array(WorkflowComparisonEntrySchema).optional(),

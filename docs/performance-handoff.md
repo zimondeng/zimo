@@ -1,6 +1,6 @@
 # Zimo 性能优化交接 · 2026-12-26
 
-**接手点在 C1。F1 与 F2 已提交。** 主规格见 [性能优化与 Rust 引入规格](./performance-and-rust-spec.md)。当前分支 `main`。F2 收尾提交包含本文。不要从 Rust 重写开始。
+**接手点在 C1 的多场景对照。** F1 与 F2 已提交，F2 收尾为 `88f7d29`。主规格见 [性能优化与 Rust 引入规格](./performance-and-rust-spec.md)。当前分支 `main`。
 
 ## 1. 先保护工作区
 
@@ -47,9 +47,22 @@ F2 提交之后，[host-service.ts](../packages/host/src/control/host-service.ts
 
 数字只代表这一场景的整批 RPC 延迟。本轮没有重新测量 41837b7，不能把 1.95 ms 写成新的对照降幅。基准脚本在 `finally` 里用 `Promise.allSettled` 同时等待派发和关闭，关闭失败也会删除临时目录。pnpm 8.15.9 不兼容仓库 v9 锁文件的冻结安装，未改锁文件。
 
-## 4. 下一位 Agent 的执行顺序
+## 4. C1 交接去重和计量
 
-从 C1 开始。固定模型和路由，先取每成功任务的归一化输入基线，再逐项测量：上下文去重、增量提示与 diff、Worker session 复用、稳定缓存前缀、按需读取 artifact、本地确定性验证、减少重复调用。目标是归一化输入至少降低 30%，成功率和首交通过率不下降。分开记录实际 Token、缓存 Token、累计值、估算费用和实测费用。不要靠漏记、少验证或降低任务质量达标。未授权不跑 live evals。
+Host 对相同的显式提示与目标、相同的摘要与上下文、重复的证据 ID 去重。直接执行已批准计划时保留 CLI 预览，Worker 接收完整计划与证据引用。不同的指令、约束、验收条件和用户原文仍需保留。
+
+[离线专项评测](../packages/evals/src/evals/worker-input.eval.ts) 的重复交接样例固定使用 mock Codex 和新会话。相同输入在修改前后经 `estimateTextTokens` 估算为 135 和 81。这个样例刻意包含重复数据，未验证真实模型成功率、首交通过率或 C1 的 30% 整体目标。
+
+报告中的 `cases[].cacheMetrics.workerInput` 包含已计量和预期派发数，以及完整覆盖时的归一化 Worker 输入。每个派发只计一次，包含失败与重试，排除主模型。仅有累计快照、缺少终态或输入不可归一化时，不给出完整总量。`summary.workerInputPerSuccess` 以成功案例数为分母，缺失覆盖或无成功案例时为 `null`。比较时须保证每个案例代表一个独立任务，A、B 各自出报告，不能用混合组汇总值推断收益。
+
+```powershell
+pnpm build
+pnpm --filter @zimo/evals exec vitest run --config vitest.evals.config.ts src/evals/worker-input.eval.ts
+```
+
+## 5. 下一位 Agent 的执行顺序
+
+继续 C1。固定模型和路由，在独立修复、返工、多 Worker 审查和跨会话恢复上分别测量增量提示与 diff、Worker session 复用、稳定缓存前缀、按需读取 artifact、本地确定性验证。目标是归一化输入至少降低 30%，成功率和首交通过率不下降。分开记录实际 Token、缓存 Token、累计值、估算费用和实测费用。未授权不跑 live evals。
 
 然后是 C2：进程树 CPU 与 RSS、空闲与峰值、1 对 4 Worker、子进程回收、超时取消崩溃、吞吐，以及 F1 留下的 TUI 首次可输入和首次交互。Q1 继续验证权限、审批、幂等、隔离、跨会话恢复和交付质量。Rust 仍要等 TS 优化和剖析之后，按规格的 20% / 5% 门槛决定。尚未新增 Rust 依赖、改动数据库格式或切换默认 Host。
 

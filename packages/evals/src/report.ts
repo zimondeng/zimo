@@ -209,6 +209,9 @@ export function summarizeTraceFile(
   options: SummarizeTraceOptions = {},
 ): TraceSummary {
   const samples = [...runner];
+  const finished = new Set<string>();
+  let measured = 0;
+  let workerInput = 0;
   const events = readTraceEvents(tracePath);
   const permissionDecisions: TracePermissionDecision[] = [];
   let humanInterventionCount = 0;
@@ -347,6 +350,10 @@ export function summarizeTraceFile(
         timestampMs: Number.isNaN(tsMs) ? 0 : tsMs,
       });
     } else if (event.eventType === "worker.finished") {
+      if (event.dispatchId) {
+        if (finished.has(event.dispatchId)) continue;
+        finished.add(event.dispatchId);
+      }
       totalExecutions += 1;
 
       const startedMeta = event.dispatchId
@@ -379,6 +386,14 @@ export function summarizeTraceFile(
       activeMs += execDuration;
 
       const usage = event.usage ?? createUnavailableUsage("usage_not_recorded_in_trace");
+      // Cumulative snapshots must be differenced by the Host before they can be charged.
+      if (event.dispatchId && usage.usageScope !== "session_cumulative") {
+        const input = normalizeUsageMetrics(usage).normalizedTotalInputTokens;
+        if (input != null) {
+          measured++;
+          workerInput += input;
+        }
+      }
       if (worker) samples.push({ usage, worker,
         sessionReused: typeof payload.sessionReused === "boolean" ? payload.sessionReused : undefined });
       const tokensReported = hasReportedTokens(usage);
@@ -544,9 +559,17 @@ export function summarizeTraceFile(
     approvalWaitMs: Math.round(waitMs),
   };
 
+  let expected = totalExecutions;
+  for (const id of startedMetaByDispatch.keys()) if (!finished.has(id)) expected++;
   return {
     tracePath,
-    cacheMetrics: summarizeCache(samples),
+    cacheMetrics: {
+      ...summarizeCache(samples),
+      workerInput: {
+        measured, expected,
+        normalizedTotalInputTokens: measured > 0 && measured === expected ? workerInput : null,
+      },
+    },
     eventCount: events.length,
     permissionDecisions,
     permissionAllowedCount: permissionDecisions.filter(d => d.allowed).length,
@@ -664,6 +687,19 @@ function aggregateInterventions(
   };
 }
 
+function workerInputPerSuccess(cases: readonly EvalCaseResult[]) {
+  let total = 0;
+  let successes = 0;
+  for (const item of cases) {
+    const input = item.cacheMetrics?.workerInput;
+    if (!input?.expected || input.measured !== input.expected || input.normalizedTotalInputTokens == null)
+      return null;
+    total += input.normalizedTotalInputTokens;
+    if (item.passed) successes++;
+  }
+  return successes ? total / successes : null;
+}
+
 export function buildEvalReport(input: BuildEvalReportInput): EvalReport {
   const total = input.cases.length;
   const passed = input.cases.filter((c) => c.passed).length;
@@ -696,6 +732,7 @@ export function buildEvalReport(input: BuildEvalReportInput): EvalReport {
     generatedAt: input.generatedAt ?? new Date().toISOString(),
     mode: input.mode,
     summary: {
+      workerInputPerSuccess: workerInputPerSuccess(input.cases),
       ...(input.stability ?? single?.stability),
       baseline: input.baseline ?? single?.baseline,
       ...(input.comparison && input.comparison.length > 0
@@ -769,6 +806,8 @@ export function formatEvalReportMarkdown(
   );
 
   const s = validated.summary;
+  if (s.workerInputPerSuccess != null)
+    lines.push(`- Worker input per successful case (including failed attempts) = ${s.workerInputPerSuccess.toFixed(2)} tokens`);
   const cost = validated.cases.reduce<number | null>((sum, c) => addNullable(sum, c.usage?.costUsd ?? null), null);
   const pct = (v?: number | null) => v == null ? "null" : formatPct(v);
   lines.push("", "## Six-Dimension Scorecard", "",
@@ -951,6 +990,10 @@ export function formatEvalReportMarkdown(
     }
     const cache = c.cacheMetrics ?? options.traceSummaries?.find(t => t.tracePath === c.tracePath)?.cacheMetrics;
     if (cache) {
+      if (cache.workerInput) {
+        const { measured, expected, normalizedTotalInputTokens } = cache.workerInput;
+        lines.push(`- Worker normalized input: ${normalizedTotalInputTokens ?? "unknown"} tokens (${measured}/${expected} dispatches measured)`);
+      }
       lines.push("", "| Source | Total input | Uncached | Read | Created | Hit | Reuse | Stable | Measured USD | Estimated USD | Token coverage | Cache coverage | Cost coverage |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
       for (const [label, m] of Object.entries({ pi_ai: cache.pi_ai, ...cache.workers, "Team Total": cache.team })) {
@@ -1022,6 +1065,7 @@ export function writeEvalReport(
   for (const c of validated.cases) {
     if (c.tracePath) c.cacheMetrics ??= options.traceSummaries?.find(t => t.tracePath === c.tracePath)?.cacheMetrics;
   }
+  validated.summary.workerInputPerSuccess = workerInputPerSuccess(validated.cases);
   const json = `${JSON.stringify(validated, null, 2)}\n`;
   fs.writeFileSync(jsonPath, json, "utf8");
   const markdown = formatEvalReportMarkdown(validated, options);
