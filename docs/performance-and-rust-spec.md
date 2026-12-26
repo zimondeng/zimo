@@ -123,12 +123,15 @@ pnpm test
 pnpm evals
 node scripts/bench-usage.mjs
 node scripts/bench-help.mjs
+node scripts/bench-tui.mjs
 node scripts/bench-rpc.mjs
 node scripts/bench-resources.mjs
 node scripts/bench-resources.mjs --external
 ```
 
 运行 [帮助基准](../scripts/bench-help.mjs) 前确认 PATH 中的 `zimo`（Windows 使用 `zimo.cmd`）指向当前构建。脚本交替采样直接入口与已安装命令，校验帮助输出一致。当前命令不覆盖交互就绪或双 Host 对照。真实模型评测使用 `pnpm evals:live`，需另行配置对应套件、凭据、隔离工作区及费用预算。跳过的用例不得计为通过。
+
+[TUI 基准](../scripts/bench-tui.mjs) 直接启动构建入口，用固定尺寸管道模拟终端，`--smoke` 运行一次。首屏后立即输入，看到编辑器回显后才按回车。启动至回显作为首次可输入的可观测上界。提交至用户消息卡片、提交至本机模拟回复分别计时。每轮必须正常退出，且本机服务只收到一次内容正确的请求。详见[交接文档](./performance-handoff.md#tui-首次交互)。
 
 [四场景回放](../packages/evals/src/evals/worker-scenarios.eval.ts) 使用独立仓库、实际审批流程与 Host 调度，固定 mock 输出并估算输入。返工分别测新会话完整提示、复用完整提示、复用增量提示。结果见 `eval-reports/worker-scenarios.json` 和同名的 `-B`、`-C` 报告。按[交接文档第 7.1 节](./performance-handoff.md#71-c1-返工增量提示对照结果)交替运行，单独核对回退路径。脚本不推断真实模型质量。
 

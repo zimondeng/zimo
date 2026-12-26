@@ -1,6 +1,6 @@
 # Zimo 性能优化交接 · 2026-12-26
 
-**下一步测 TUI 首次可输入和首次可见响应。** 本轮基于 `32c8608`，完成[等量前缀对照](#等量前缀对照)和第 7.3 节的外部 Node 进程测量。C1 每成功任务 Worker 输入下降 30% 的目标仍未达成。主规格见 [性能优化与 Rust 引入规格](./performance-and-rust-spec.md)。当前分支 `main`。
+**下一步分解 TUI 首屏前的启动耗时。** 本轮基于 `7a280d4` 完成 [TUI 首次交互](#tui-首次交互)基线。上轮完成[等量前缀对照](#等量前缀对照)及外部 Node 进程测量。C1 每成功任务 Worker 输入下降 30% 的目标仍未达成。主规格见 [性能优化与 Rust 引入规格](./performance-and-rust-spec.md)。当前分支 `main`。
 
 ## 1. 先保护工作区
 
@@ -20,7 +20,7 @@ git diff --stat
 - `7832115` 拆出 [轻量入口](../packages/runner/src/cli/entry.ts)，帮助和参数错误路径不加载完整命令运行时。保留原帮助文本、别名和参数规则。
 - `41837b7` 隔离 [帮助基准](../scripts/bench-help.mjs) 的用户目录，修正规格中的包依赖说明。
 - 本机 Windows、Node 24.3.0，使用相同 Windows 包装器分别指向新旧构建，交替采样各 30 次。帮助 P50 从 295.60 ms 降至 51.65 ms，P95 从 344.18 ms 降至 69.85 ms。输出逐字节一致。原工作区类型检查、207 项测试、50 项离线评测通过。
-- 未测 TUI 首次可输入、首次实际交互反馈和其他平台。帮助基准需要 PATH 中的 zimo 指向当前构建。
+- 帮助基准需要 PATH 中的 zimo 指向当前构建。交互启动另见 [TUI 首次交互](#tui-首次交互)，尚未跨平台复测。
 
 ### F2 · 运行中 Host 的响应能力
 
@@ -223,7 +223,24 @@ Host 每 10 ms 上报，Runner 同时取自身 RSS 和各后代最近样本求�
 
 含预热共 330 轮，记录并核对 825 个 Worker 和 825 个辅助进程退出。取消、超时在关闭 Host 前检查，崩溃在重启前检查。仅以信号 0 探活，强杀只使用当前 Host 的子进程句柄。66 轮恢复中，165 次原派发各保留一条同 ID 的 UNKNOWN 记录，独立 Node 对照进程仍存活。此检查只覆盖进程存活，尚未验证其他真实会话可继续工作。
 
-下一步单列 TUI 启动至首次可输入、首次输入至可见响应。真实 CLI、脱离父进程的后代和其他平台仍需单独验证。
+真实 Worker CLI、脱离父进程的后代和其他平台仍需单独验证。
+
+#### TUI 首次交互
+
+第 5 节同一台 Windows 机器，Node 24.3.0，`pnpm build` 后运行 [bench-tui.mjs](../scripts/bench-tui.mjs)。每轮启动新的 CLI 和 Host，使用空工作区、独立用户目录和预配置的本机模型。关闭自动更新，启用 mock Worker。通过管道模拟 120 列、36 行的终端，走实际 CLI、编辑器和模型请求路径。本机 HTTP 服务立即返回一段固定文本。首次值取正式命令的第一轮，预热 3 轮后统计 30 轮，单位 ms。
+
+| 观测区间 | JSON 字段 | 首次 | P50 | P95 |
+|---|---|---:|---:|---:|
+| 启动至首屏 Ready 文本 | firstFrameMs | 448.40 | 442.98 | 466.57 |
+| 启动至确认输入回显 | inputReadyMs | 451.83 | 446.26 | 470.87 |
+| 输入探针至编辑器回显 | echoMs | 3.44 | 3.24 | 4.30 |
+| 回车至用户消息卡片 | feedbackMs | 1.54 | 1.52 | 1.84 |
+| 回车至首段模拟回复 | answerMs | 196.80 | 153.74 | 164.37 |
+| 输入探针至首段模拟回复 | inputToAnswerMs | 200.24 | 157.50 | 167.63 |
+
+父进程收到首屏后立即写入探针，看到完整回显才按回车。每轮确认仅有一次请求、用户输入完整、消息卡片先于或同时随回复出现，并通过 `/quit` 正常退出。首次可输入取回显时间作为上界。可见时间以父进程收到终端输出为准，未涵盖真实终端绘制、已安装命令包装器、首次配置向导或远程推理。首次值不代表文件系统冷缓存。
+
+首屏出现前占用了大部分启动时间。下一步分开测量模块加载、Host 启动与 Superagent 初始化，再决定优化位置。复测时同时检查首次回复延迟，避免把初始化成本转移到第一次提交。
 
 ### 7.4 每次改动都复跑 Q1，Rust 暂缓
 
@@ -237,6 +254,8 @@ pnpm typecheck
 pnpm test
 pnpm evals
 node scripts/bench-rpc.mjs
+node scripts/bench-tui.mjs --smoke
+node scripts/bench-tui.mjs > eval-reports/tui.jsonl
 node scripts/bench-resources.mjs
 node scripts/bench-resources.mjs --external --smoke
 node scripts/bench-resources.mjs --external > eval-reports/resources-external.jsonl
