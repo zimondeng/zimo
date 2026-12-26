@@ -1,6 +1,6 @@
 # Zimo 性能优化交接 · 2026-12-26
 
-**下一步先做 [C1 返工增量提示对照](#71-c1-先验证返工增量提示)，再补 C2 外部进程测量。** 最近的评测基线为 `78315df`，F2 收尾为 `88f7d29`。主规格见 [性能优化与 Rust 引入规格](./performance-and-rust-spec.md)。当前分支 `main`。
+**下一步先做 [C1 多 Worker 审查对照](#72-c1-再测多-worker-审查)，再补 C2 外部进程测量。** 返工对照基于 `43f2ae6`，F2 收尾为 `d35512e`。主规格见 [性能优化与 Rust 引入规格](./performance-and-rust-spec.md)。当前分支 `main`。
 
 ## 1. 先保护工作区
 
@@ -64,7 +64,7 @@ pnpm --filter @zimo/evals exec vitest run --config vitest.evals.config.ts src/ev
 
 ### 四场景回放
 
-在 `2738999` 的干净快照上加入[场景测试](../packages/evals/src/evals/worker-scenarios.eval.ts)，用 `tsc -b` 构建。A 仅将 `formatHandoffPrompt` 恢复至 `88f7d29`，B 保持当前实现。可在独立临时副本中反向应用 `git diff 88f7d29 f90dc2b -- packages/host/src/control/host-service.ts` 得到 A。每次切换都重建 Host。交替执行三对，每组每轮四个独立的 clamp 仓库和临时主目录，串行、固定 mock 路由、新 Worker 会话、缓存读写为零。每轮保留 `eval-reports/worker-scenarios.json`。运行不调用付费模型。
+在 `95721ab` 的干净快照上加入[场景测试](../packages/evals/src/evals/worker-scenarios.eval.ts)，用 `tsc -b` 构建。A 仅将 `formatHandoffPrompt` 恢复至 `d35512e`，B 保持当前实现。可在独立临时副本中反向应用 `git diff d35512e a40dd99 -- packages/host/src/control/host-service.ts` 得到 A。每次切换都重建 Host。交替执行三对，每组每轮四个独立的 clamp 仓库和临时主目录，串行、固定 mock 路由、新 Worker 会话、缓存读写为零。每轮保留 `eval-reports/worker-scenarios.json`。运行不调用付费模型。
 
 | 场景 | 每轮派发 | A 估算输入 | B 估算输入 | 降幅 |
 |---|---:|---:|---:|---:|
@@ -105,14 +105,29 @@ pnpm --filter @zimo/evals exec vitest run --config vitest.evals.config.ts src/ev
 
 ## 7. 下一位 Agent 的执行顺序
 
-### 7.1 C1 先验证返工增量提示
+### 7.1 C1 返工增量提示对照结果
 
-**第一项交付是可复跑的三组对照和分组报告。** [Host](../packages/host/src/control/host-service.ts) 已支持复用会话时优先使用 `deltaPrompt`。[四场景回放](../packages/evals/src/evals/worker-scenarios.eval.ts) 目前固定 `force_new`，只估算当前提示，无法判断复用历史后的总输入。先补评测，再根据结果决定是否改默认派发逻辑。
+在 `43f2ae6` 上使用本次[四场景回放](../packages/evals/src/evals/worker-scenarios.eval.ts)和恢复修复。Node 24.3.0、Windows x64、mock fixture 模型，固定路由、用户原文、夹具内容、审批和验收要求。每次使用独立临时仓库和主目录，显式设置 `useWorktree: false` 并核对派发路径，避免 mock 绕开实际派发工作区。只有返工第二次写入改变策略。会话复用按上轮提示估算读取，未模拟模型输出历史或真实计价。
 
-1. 保留第 4 节原始基线。固定模型、路由、审批、用户原文、失败证据和验收条件。只改变同任务第二次写入，其他三个场景作为对照。
-2. A 用新会话和完整提示。B 复用同一兼容会话，仍发完整提示。C 沿用 B 的会话策略，只发送失败摘要、变更、证据引用和复验要求。用 A/B 衡量复用，用 B/C 衡量增量提示。核对实际会话 ID 和 Worker 收到的内容，复用失败单列。
-3. 参考 [cache-workflow](../packages/evals/src/harness/cache-workflow.ts) 模拟历史读取消耗，分列新增提示、缓存读写和归一化总输入。B/C 需验证旧上下文加本轮增量仍包含完整任务要求。另测会话不兼容、恢复失败和证据缺失，确认能安全回退到完整提示或明确失败，不能丢失约束、绕过审批或重复写入。
-4. 离线各跑三轮，交替顺序，每组独立报告。保留失败、超时和返工。列出每轮覆盖率、每成功任务输入、首交通过率、成功率、返工和审批次数。覆盖不足 100% 或无成功案例时不判定收益。估算与实测分列，未获授权不跑付费评测。
+| 组别 | 返工策略 | 两次新增输入 | 缓存读 / 写 | 返工合计 | 四任务总量 | 每成功任务 |
+|---|---|---:|---:|---:|---:|---:|
+| A | 新会话，完整提示 | 158 | 0 / 0 | 158 | 629 | 157.25 |
+| B | 复用，完整提示 | 158 | 66 / 0 | 224 | 695 | 173.75 |
+| C | 复用，增量提示 | 92 | 66 / 0 | 158 | 629 | 157.25 |
+
+三轮顺序依次为 ABC、BCA、CAB。九份报告各自覆盖 8/8，成功 4/4，首交 3/4，返工 1 次，模拟审批 5 次。各组跨轮波动为零。其余场景分别为 66、248、157。B 相对 A 每成功任务增加 10.49%，C 相对 B 降低 9.50%，C 与 A 持平。保留现有默认策略。增量减少了新发内容，尚无实际总费用降低的证据。
+
+`pnpm build` 后用以下命令复跑。A 沿用 `eval-reports/worker-scenarios.json`，B、C 分别添加 `-B`、`-C` 后缀。每次另在 history 中归档。回退测试独立于计量组，验证不兼容会话使用完整提示、加载失败后重建完整交接、夹具缺失失败证据时在再次审批前中止。证据检查仅在本评测夹具中执行。
+
+```powershell
+foreach ($order in 'ABC','BCA','CAB') {
+  foreach ($group in $order.ToCharArray()) {
+    pnpm --filter @zimo/evals exec vitest run --config vitest.evals.config.ts src/evals/worker-scenarios.eval.ts -t "group $group "
+    if ($LASTEXITCODE) { throw "Group $group failed" }
+  }
+}
+pnpm --filter @zimo/evals exec vitest run --config vitest.evals.config.ts src/evals/worker-scenarios.eval.ts -t "requires evidence"
+```
 
 **为什么还要做审查场景**　原四任务共 701 个估算 Token，去重后为 629。按相同口径且四项均成功计算，下降 30% 要降到 490 个以内，还需节省至少 139 个。当前返工案例的第二次输入约为 92 个（158 减去相同的首轮 66），仅优化该次派发不足以达标。若调整历史计量方式，须对所有组重新测量，不能直接沿用这个预算。
 

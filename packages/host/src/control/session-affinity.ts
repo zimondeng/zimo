@@ -32,9 +32,11 @@ export function selectReusableSession(sessions: readonly SessionRecord[], target
 }
 
 export function buildFallbackHandoffPrompt(originalPrompt: string, planVersion: number,
-  summary: string, artifactRefs: string[], deltaPrompt: string) {
-  return [originalPrompt, `Frozen planVersion=${planVersion} ${summary.slice(0, 800)}`,
-    `artifactRefs: ${artifactRefs.slice(0, 8).join(", ")}`, deltaPrompt].join("\n");
+  summary: string, artifactRefs: string[], instructions: string) {
+  const refs = artifactRefs.filter(id => !instructions.includes(id)).slice(0, 8);
+  return [instructions.includes(originalPrompt) ? "" : originalPrompt,
+    `Frozen planVersion=${planVersion}` + (summary && !instructions.includes(summary) ? " " + summary.slice(0, 800) : ""),
+    refs.length ? `artifactRefs: ${refs.join(", ")}` : "", instructions].filter(Boolean).join("\n");
 }
 
 // The local token-optimizer parsers are absent. Verify total_input_tokens for

@@ -57,12 +57,16 @@ it("isolates sessions, serializes dispatch, deduplicates L0 and falls back once"
     await host.waitForAllActive();
     expect(prompts.at(-1)).toBe("changed\nfull");
     vi.spyOn(adapter, "resume").mockRejectedValueOnce(new Error("load rejected"));
-    const retry = await host.dispatchTask({ ...params, idempotencyKey: "4", deltaPrompt: "fix" });
+    const retry = await host.dispatchTask({ ...params, idempotencyKey: "4", deltaPrompt: "fix",
+      handoff: { goal: "investigate", constraints: ["read only"], acceptanceCriteria: ["verify bounds"],
+        context: "prior evidence prefix", artifactRefs: ["ref-A", "ref-A"] } });
     await host.waitForAllActive();
     expect(retry.sessionReuseReason).toBe("resume_failed_fallback");
     expect(retry.sessionId).not.toBe(first.sessionId);
     expect(host.db.getSession(first.sessionId)?.status).toBe("CLOSED");
-    expect(prompts.at(-1)).toMatch(/changed.*original.*planVersion.*artifactRefs.*fix/s);
+    for (const text of ["changed", "original", "full", "investigate", "read only", "verify bounds",
+      "prior evidence", "ref-A"]) expect(prompts.at(-1)?.split(text), text).toHaveLength(2);
+    expect(prompts.at(-1)).toMatch(/\nfix$/);
     vi.spyOn(adapter, "resume").mockRejectedValueOnce(new Error("load rejected"));
     await expect(host.dispatchTask({ ...params, idempotencyKey: "5", sessionPolicy: "require_resume" })).rejects.toThrow();
     expect(prompts).toHaveLength(4);

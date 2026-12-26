@@ -249,6 +249,7 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
                 worker: "codex",
                 role: "developer",
                 mode: "workspace-write",
+                useWorktree: false, // The injected defect lives in this isolated fixture's dirty checkout.
                 prompt: "Fix truncate for short limits.",
                 approvalId: approvalIds[0]!,
                 planVersion: 1,
@@ -353,6 +354,7 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
       role: "developer",
       workspace,
       mode: "workspace-write",
+      useWorktree: false,
       approvalId: apr2.approvalId,
       planVersion: 2,
       sessionPolicy: "force_new",
@@ -573,6 +575,7 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
       role: "developer",
       workspace,
       mode: "workspace-write",
+      useWorktree: false, // Verify the pre-existing README change in this checkout.
       approvalId: apr.approvalId,
       planVersion: 1,
       prompt: "edit",

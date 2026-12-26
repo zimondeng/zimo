@@ -1668,9 +1668,12 @@ export class HostService {
           throw new ZimoRpcError("APPROVAL_MISMATCH", "Frozen plan content changed");
         summary = content.toString("utf8");
       }
+      const full = basePromptText ? promptText : worktreeContextNote;
+      const delta = params.deltaPrompt;
+      const instructions = delta && delta !== full && delta !== params.prompt
+        ? [full, delta].filter(Boolean).join("\n\n") : full;
       return buildFallbackHandoffPrompt(task.originalPrompt ?? task.goal, task.planVersion,
-        summary, [...(params.handoff?.artifactRefs ?? []), ...artifacts.reverse().map(a => a.artifactId)],
-        params.deltaPrompt ?? promptText);
+        summary, artifacts.reverse().map(a => a.artifactId), instructions);
     };
     const launched = await this.startLaunch({
       ...(input.dispatchId ? { dispatchId: input.dispatchId } : {}),
@@ -1686,7 +1689,7 @@ export class HostService {
       mode: params.mode,
       workspace: effectiveWorkspace,
       prompt: session ? params.deltaPrompt ?? promptText :
-        promptText || fallback(),
+        basePromptText ? promptText : fallback(),
       idempotencyKey: params.idempotencyKey,
       planVersion:
         params.planVersion ??
