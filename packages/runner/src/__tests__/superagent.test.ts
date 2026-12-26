@@ -128,6 +128,12 @@ function createMockHostClient(
     async memoryQuerySql() {
       return { columns: [], rows: [], rowCount: 0, truncated: false, truncationReason: null, durationMs: 0 };
     },
+    async mergeAuthorize() {
+      return { authorizations: [] };
+    },
+    async mergeManage() {
+      return { integrations: [] };
+    },
     async memoryBackfill() {
       throw new Error("not used");
     },
@@ -320,6 +326,46 @@ describe("CC Switch importer & openai-responses provider", () => {
 });
 
 describe("Superagent store, 0.6E compaction, and L0/L1/L2 attention gate", () => {
+  it("indexes old and new turns and deduplicates sessions within the workspace", () => {
+    const dir = makeTempDir("zimo-search-");
+    const file = path.join(dir, "runner.sqlite");
+    const db = new DatabaseSync(file);
+    db.exec(`
+      CREATE TABLE conversations (
+        conversation_id TEXT PRIMARY KEY, workspace TEXT, title TEXT, summary_checkpoint TEXT,
+        checkpoint_before_turn_id INTEGER, total_input_tokens INTEGER, total_output_tokens INTEGER,
+        created_at TEXT, updated_at TEXT
+      );
+      CREATE TABLE conversation_turns (
+        id INTEGER PRIMARY KEY, conversation_id TEXT, role TEXT, content TEXT,
+        message_json TEXT, est_tokens INTEGER, created_at TEXT
+      );
+      INSERT INTO conversation_turns VALUES(1,'saved','user','SQLite 登录连续失败','{}',1,'2026');
+    `);
+    db.prepare("INSERT INTO conversations VALUES('saved',?,'历史记录',NULL,0,0,0,'2026','2026')")
+      .run(process.platform === "win32" ? dir.toLowerCase() : dir);
+    db.close();
+    const store = new SuperagentSessionStore(file);
+    try {
+      const ids = (q: string) => store.listConversations(dir, 20, q).map(c => c.conversationId);
+      expect(ids("登录失败")).toEqual(["saved"]);
+      const other = store.createConversation(path.join(dir, "other"), "登录");
+      for (const conversationId of ["saved", other.conversationId]) {
+        store.appendTurn({ conversationId, role: "user", content: "再次登录 abcdef", messageJson: "{}", estTokens: 1 });
+      }
+      for (const q of ["登录", "SQLite 登录", "bcd", "bcd 登录", "历史", "再"]) {
+        expect(ids(q)).toEqual(["saved"]);
+      }
+      expect(ids("SQLite 配置")).toEqual([]);
+      expect(ids("bcd 配置")).toEqual([]);
+      expect(ids("SQLite abcdef")).toEqual([]);
+      expect(ids("%")).toEqual([]);
+      expect(ids("_")).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
   it("persists default 1-on-1 conversation, supports /new isolation, and compacts at 0.6E", () => {
     const dir = makeTempDir("zimo-store-");
     const dbPath = path.join(dir, "runner.sqlite");

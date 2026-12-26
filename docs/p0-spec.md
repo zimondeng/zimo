@@ -247,6 +247,13 @@ CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id);
 CREATE INDEX IF NOT EXISTS idx_events_task_id ON events(task_id);
 ```
 
+#### Host 事务与会话查询的不变量
+
+- **事务深度**。设同步调用入口深度为整数 `d ≥ 0`，回调不直接操纵事务边界。若开启事务或保存点失败，深度未变。否则进入回调前设为 `d+1`。以嵌套调用树的高度归纳，叶节点退出时必经 `finally`，恢复为 `d`。非叶节点的每个子调用由归纳假设恢复为 `d+1`，本层同样恢复为 `d`。提交、释放、回滚抛错时也经过这一出口，所以每次重试的入口深度相等。该结论只涉及计数器，不保证外部副作用可以回滚。
+- **旧实现的反例**。开启延迟外键检查，插入引用不存在父行的记录。回调正常返回，提交失败。旧实现提交前和异常处理中各减一次，得到 `0 → 1 → 0 → -1`。下一次调用生成非法的 `SAVEPOINT sp_-1`。[回归测试](../packages/host/src/__tests__/sqlite.test.ts)覆盖嵌套层数 0 至 5、提交失败、回调异常与后续写入。
+- **会话顺序**。固定任务后，按 `(last_used_at, rowid)` 降序排列，空时间排在有时间的记录之后。由于同一快照内 `rowid` 唯一，任意两行的排序键不同，结果顺序唯一。迁移补齐列后再创建索引。复用查询语句，每次执行重新读取当前事务可见的行。[基准](../scripts/bench-sessions.mjs)用同一内存库比较有无索引的查询，逐批核对完整结果。运行 `pnpm build` 后执行 `node scripts/bench-sessions.mjs`。
+- **跨进程可见性**。执行记录已提交不能推出 Runner 已收到通知。合法顺序为 Host 提交、另一个连接读到成功、Runner 收到 `worker.finished`、渠道发送 L2。[跨设备测试](../packages/runner/src/__tests__/channels.test.ts)分别检查通知与执行状态。
+
 ### 4.2 状态转换与重启对账规则
 
 - **Task 状态**：

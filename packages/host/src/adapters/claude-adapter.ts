@@ -3,7 +3,6 @@ import fs from "node:fs";
 import path from "node:path";
 import type * as acp from "@agentclientprotocol/sdk";
 import type {
-  AcpCapabilities,
   AuthStatus,
   ExecutionMode,
   WorkerAdapter,
@@ -12,10 +11,8 @@ import type {
   WorkerProbeResult,
   WorkerRole,
   WorkerRunHandle,
-  WorkerTransport,
 } from "@zimo/protocol";
 import {
-  probeAcpAgent,
   selectDefaultAcpMode,
 } from "./acp-client.js";
 import {
@@ -38,6 +35,8 @@ export function buildClaudeNativeArgs(
   req: WorkerDispatchRequest,
   defaultModel?: string,
 ): string[] {
+  const model = req.target?.model ?? defaultModel;
+  const effort = req.target?.effort;
   const args: string[] = [
     "-p",
     "--output-format",
@@ -50,9 +49,10 @@ export function buildClaudeNativeArgs(
     "--add-dir",
     req.workspace,
   ];
-  if (defaultModel) {
-    args.push("--model", defaultModel);
+  if (model) {
+    args.push("--model", model);
   }
+  if (effort) args.push("--effort", effort);
   if (req.nativeSessionId) {
     args.push("--resume", req.nativeSessionId);
   }
@@ -227,37 +227,9 @@ export class ClaudeWorkerAdapter extends WorkerTransportAdapter implements Worke
       }
     }
 
-    let transport: WorkerTransport = "native-cli";
-    let acpCapabilities: AcpCapabilities | undefined;
-    let supportsResume = nativeBinary !== null;
-    let reason: string | undefined;
-
-    if (this.preferAcp && acpBin) {
-      const acpProbe = await probeAcpAgent({
-        command: acpBin.command,
-        args: [...acpBin.argsPrefix],
-        env: this.env,
-        timeoutMs: 12_000,
-      });
-      if (acpProbe.ok) {
-        this.cachedAcpVerified = true;
-        transport = "acp";
-        acpCapabilities = acpProbe.capabilities;
-        supportsResume = Boolean(
-          acpProbe.capabilities?.resumeSession ||
-            acpProbe.capabilities?.loadSession,
-        );
-      } else {
-        this.cachedAcpVerified = false;
-        transport = "native-cli";
-        reason = `acp_unavailable_fallback_native_cli: ${acpProbe.error ?? "handshake failed"}`;
-      }
-    } else {
-      this.cachedAcpVerified = false;
-      transport = "native-cli";
-    }
-
-    this.activeTransport = transport;
+    const { transport, acpCapabilities, supportsResume, reason } = await this.probeTransport(
+      acpBin?.command, [...(acpBin?.argsPrefix ?? [])], nativeBinary !== null,
+    );
 
     return {
       name: this.name,
@@ -288,7 +260,7 @@ export class ClaudeWorkerAdapter extends WorkerTransportAdapter implements Worke
     const realWorkspace = fs.realpathSync(path.resolve(req.workspace));
     const acpBin = this.resolveAcpBinary();
 
-    if (this.preferAcp && this.cachedAcpVerified !== false && acpBin) {
+    if (!req.target && this.preferAcp && this.cachedAcpVerified !== false && acpBin) {
       this.activeTransport = "acp";
       const handle = await this.acpRunner.dispatch(
         {

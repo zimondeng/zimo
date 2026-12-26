@@ -71,6 +71,7 @@ it("sends compact bounded wait results and retains the full output reference", a
   for (const name of ["dispatch_task", "message_worker"]) {
     const tool = tools.find(t => t.name === name)!;
     const reply = await tool.execute("test", { taskId: "t", sessionId: "s", wait: true,
+      worker: "codex", role: "developer", mode: "read-only", workspace: "/repo",
       sessionPolicy: "auto", preferredSessionId: "s", deltaPrompt: "fix" });
     expect(reply.details).toMatchObject({ result: { outputText: "a".repeat(1500),
       outputTruncated: true, outputRef: result.outputRef } });

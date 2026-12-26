@@ -1,4 +1,15 @@
+import { ModelTargetSchema } from "./config.js";
 import * as memory from "./memory.js";
+import {
+  BaselineDraftInfoSchema,
+  CleanupStatusSchema,
+  IntegrationCheckCommandSchema,
+  IntegrationRecordSchema,
+  IntegrationStageSchema,
+  MergeAuthorizationRecordSchema,
+  MergeScopeSchema,
+  TaskDeliveryRecordSchema,
+} from "./worktree-merge.js";
 import { z } from "zod";
 import {
   DEFAULT_CANCEL_GRACE_PERIOD_MS,
@@ -78,6 +89,7 @@ export const TaskBudgetSchema = z.object({
   maxDurationMs: z.number().int().positive().optional(),
   maxCostUsd: z.number().nonnegative().optional(),
   maxConsecutiveNoProgress: z.number().int().positive().optional(),
+  maxReworkAttempts: z.number().int().positive().optional(),
 });
 export type TaskBudget = z.infer<typeof TaskBudgetSchema>;
 
@@ -100,6 +112,7 @@ export const AcceptanceCheckSchema = z.object({
   dispatchId: z.string().min(1).nullable().optional(),
   planVersion: z.number().int().nonnegative(),
   writeDispatchId: z.string().min(1).nullable().optional(),
+  headCommit: z.string().min(1).nullable().optional(),
   recordedAt: z.iso.datetime({ offset: true }),
 });
 export type AcceptanceCheck = z.infer<typeof AcceptanceCheckSchema>;
@@ -118,6 +131,8 @@ export const TaskRecordSchema = z.object({
   version: z.number().int().positive(),
   budget: TaskBudgetSchema.nullable().optional(),
   stopReason: z.string().min(1).nullable().optional(),
+  targetBranch: z.string().min(1).nullable().optional(),
+  integrationChecks: z.array(IntegrationCheckCommandSchema).optional(),
   createdAt: z.iso.datetime({ offset: true }),
   updatedAt: z.iso.datetime({ offset: true }),
 });
@@ -171,6 +186,8 @@ export const CreateTaskParamsSchema = z.object({
   constraints: z.array(z.string()).default([]),
   acceptance: z.array(z.string()).default([]),
   budget: TaskBudgetSchema.optional(),
+  targetBranch: z.string().min(1).optional(),
+  integrationChecks: z.array(IntegrationCheckCommandSchema).optional(),
 });
 export type CreateTaskParams = z.infer<typeof CreateTaskParamsSchema>;
 
@@ -218,6 +235,11 @@ export const DecideApprovalParamsSchema = z.object({
   decidedBy: z.string().min(1).default("cli-user"),
   comment: z.string().optional(),
   nextTaskStatus: z.enum(["READY", "BLOCKED"]).optional(),
+  authorizeAutoMerge: z.boolean().optional(),
+  targetBranch: z.string().min(1).optional(),
+  mergeScope: MergeScopeSchema.optional(),
+  mergeTaskIds: z.array(z.string().min(1)).optional(),
+  integrationChecks: z.array(IntegrationCheckCommandSchema).optional(),
 });
 export type DecideApprovalParams = z.infer<typeof DecideApprovalParamsSchema>;
 
@@ -230,6 +252,7 @@ export const DecideApprovalResultSchema = z.object({
   decidedBy: z.string().min(1),
   decidedAt: z.iso.datetime({ offset: true }),
   comment: z.string().nullable(),
+  mergeAuthorization: MergeAuthorizationRecordSchema.nullable().optional(),
 });
 export type DecideApprovalResult = z.infer<typeof DecideApprovalResultSchema>;
 
@@ -240,6 +263,7 @@ export const DispatchTaskParamsSchema = z
     idempotencyKey: z.string().min(1),
     taskId: z.string().min(1),
     worker: WorkerNameSchema,
+    target: ModelTargetSchema.optional(),
     role: WorkerRoleSchema,
     workspace: z.string().min(1),
     prompt: z.string().min(1).optional(),
@@ -249,6 +273,10 @@ export const DispatchTaskParamsSchema = z
     deltaPrompt: z.string().min(1).optional(),
     mode: ExecutionModeSchema,
     useWorktree: z.boolean().optional(),
+    targetBranch: z.string().min(1).optional(),
+    includeBaselineDrafts: z.boolean().optional(),
+    baselineDraftPaths: z.array(z.string().min(1)).optional(),
+    dependsOnDrafts: z.boolean().optional(),
     queueOnConflict: z.boolean().optional(),
     priority: z.number().int().optional(),
     dependsOn: z.array(z.string().min(1)).optional(),
@@ -278,6 +306,10 @@ export const DispatchTaskResultSchema = z.object({
   idempotentHit: z.boolean(),
   worktreePath: z.string().min(1).nullable().optional(),
   worktreeBranch: z.string().min(1).nullable().optional(),
+  baseCommit: z.string().min(1).nullable().optional(),
+  repoCommonDir: z.string().min(1).nullable().optional(),
+  targetBranch: z.string().min(1).nullable().optional(),
+  baseline: BaselineDraftInfoSchema.nullable().optional(),
   startedAt: z.iso.datetime({ offset: true }),
 });
 export type DispatchTaskResult = z.infer<typeof DispatchTaskResultSchema>;
@@ -293,6 +325,7 @@ export type QueryTaskParams = z.infer<typeof QueryTaskParamsSchema>;
 
 export const SessionSummarySchema = z.object({
   sessionId: z.string(), worker: WorkerNameSchema, role: WorkerRoleSchema.nullable(),
+  target: ModelTargetSchema.optional(),
   mode: ExecutionModeSchema.nullable(), model: z.string().nullable(), status: SessionStatusSchema,
   resumable: z.boolean(), reuseCount: z.number().int().nonnegative(), lastUsedAt: z.string().nullable(),
 });
@@ -309,6 +342,11 @@ export const QueryTaskResultSchema = z.object({
   approvals: z.array(ApprovalRecordSchema),
   latestApproval: ApprovalRecordSchema.nullable(),
   artifacts: z.array(ArtifactRefSchema),
+  worktree: z.lazy(() => WorktreeRecordSchema).nullable().optional(),
+  baseline: BaselineDraftInfoSchema.nullable().optional(),
+  delivery: TaskDeliveryRecordSchema.nullable().optional(),
+  integration: IntegrationRecordSchema.nullable().optional(),
+  mergeAuthorizations: z.array(MergeAuthorizationRecordSchema).optional(),
 });
 export type QueryTaskResult = z.infer<typeof QueryTaskResultSchema>;
 
@@ -469,6 +507,7 @@ export const EnrichedExecutionUsageItemSchema = z.object({
   status: ExecutionStatusSchema,
   nativeSessionId: z.string().min(1).nullable(),
   model: z.string().min(1).nullable(),
+  target: ModelTargetSchema.optional(),
   durationMs: z.number().int().nonnegative().nullable(),
   startedAt: z.iso.datetime({ offset: true }),
   endedAt: z.iso.datetime({ offset: true }).nullable(),
@@ -515,6 +554,9 @@ export const CompleteTaskParamsSchema = z.object({
   taskId: z.string().min(1),
   checks: z.array(AcceptanceCheckInputSchema).default([]),
   reviewerSummary: z.string().optional(),
+  noChangesReason: z.string().min(1).optional(),
+  integrationChecks: z.array(IntegrationCheckCommandSchema).optional(),
+  autoProcessMerge: z.boolean().optional(),
 });
 export type CompleteTaskParams = z.infer<typeof CompleteTaskParamsSchema>;
 
@@ -524,6 +566,12 @@ export const CompleteTaskResultSchema = z.object({
   taskStatus: TaskStatusSchema,
   runStatus: RunStatusSchema,
   completed: z.boolean(),
+  acceptancePassed: z.boolean().optional(),
+  integrationStage: IntegrationStageSchema.nullable().optional(),
+  deliveryId: z.string().min(1).nullable().optional(),
+  mergedCommit: z.string().min(1).nullable().optional(),
+  reason: z.string().min(1).nullable().optional(),
+  integration: IntegrationRecordSchema.nullable().optional(),
   missingCriteria: z.array(z.string()),
   failedCriteria: z.array(z.string()),
   acceptanceResults: z.array(AcceptanceCheckSchema),
@@ -543,6 +591,9 @@ export const RecoveryStatusResultSchema = z.object({
   approvedUnconsumed: z.array(ApprovalRecordSchema),
   explicitlyCancelledTasks: z.array(TaskRecordSchema),
   blockedTasks: z.array(TaskRecordSchema),
+  pendingIntegrations: z.array(IntegrationRecordSchema).optional(),
+  blockedIntegrations: z.array(IntegrationRecordSchema).optional(),
+  interruptedMerges: z.array(IntegrationRecordSchema).optional(),
 });
 export type RecoveryStatusResult = z.infer<typeof RecoveryStatusResultSchema>;
 
@@ -554,6 +605,13 @@ export const WorktreeRecordSchema = z.object({
   branch: z.string().min(1),
   baseCommit: z.string().min(1),
   createdAt: z.iso.datetime({ offset: true }),
+  repoCommonDir: z.string().min(1).optional(),
+  relativeSubdir: z.string().optional(),
+  targetBranch: z.string().min(1).optional(),
+  effectiveWorkspace: z.string().min(1).optional(),
+  baselineSnapshotId: z.string().min(1).nullable().optional(),
+  cleanupStatus: CleanupStatusSchema.optional(),
+  cleanupError: z.string().nullable().optional(),
 });
 export type WorktreeRecord = z.infer<typeof WorktreeRecordSchema>;
 
@@ -573,6 +631,63 @@ export const WorktreeManageResultSchema = z.object({
 });
 export type WorktreeManageResult = z.infer<typeof WorktreeManageResultSchema>;
 
+// 15. merge_authorize (CLI-only privileged; grant/revoke/list local auto-merge authorizations)
+export const MergeAuthorizeParamsSchema = z.object({
+  schemaVersion: SchemaVersionSchema,
+  action: z.enum(["grant", "revoke", "list"]),
+  workspace: z.string().min(1).optional(),
+  repoCommonDir: z.string().min(1).optional(),
+  targetBranch: z.string().min(1).optional(),
+  scope: MergeScopeSchema.optional(),
+  taskId: z.string().min(1).optional(),
+  taskIds: z.array(z.string().min(1)).optional(),
+  runId: z.string().min(1).optional(),
+  authorizationId: z.string().min(1).optional(),
+  approvalId: z.string().min(1).optional(),
+  integrationChecks: z.array(IntegrationCheckCommandSchema).optional(),
+  authorizedBy: z.string().min(1).default("cli-user"),
+  reason: z.string().optional(),
+});
+export type MergeAuthorizeParams = z.infer<typeof MergeAuthorizeParamsSchema>;
+
+export const MergeAuthorizeResultSchema = z.object({
+  authorization: MergeAuthorizationRecordSchema.nullable().optional(),
+  authorizations: z.array(MergeAuthorizationRecordSchema).optional(),
+  revokedCount: z.number().int().nonnegative().optional(),
+});
+export type MergeAuthorizeResult = z.infer<typeof MergeAuthorizeResultSchema>;
+
+// 16. merge_manage (status/process/retry/cancel local integration queue; not in RUNNER_TOOL_METHODS)
+export const MergeManageParamsSchema = z.object({
+  schemaVersion: SchemaVersionSchema,
+  action: z.enum(["status", "process", "retry", "cancel"]),
+  taskId: z.string().min(1).optional(),
+  runId: z.string().min(1).optional(),
+  workspace: z.string().min(1).optional(),
+  repoCommonDir: z.string().min(1).optional(),
+  targetBranch: z.string().min(1).optional(),
+  reason: z.string().optional(),
+  retryCleanup: z.boolean().optional(),
+});
+export type MergeManageParams = z.infer<typeof MergeManageParamsSchema>;
+
+export const MergeManageResultSchema = z.object({
+  integrations: z.array(IntegrationRecordSchema).optional(),
+  processed: z.array(IntegrationRecordSchema).optional(),
+  cancelled: z.boolean().optional(),
+  mergedCommit: z.string().min(1).nullable().optional(),
+  reason: z.string().min(1).nullable().optional(),
+  cleanup: z
+    .object({
+      removed: z.boolean(),
+      reason: z.string(),
+      dirtyPaths: z.array(z.string()).optional(),
+      message: z.string().optional(),
+    })
+    .optional(),
+});
+export type MergeManageResult = z.infer<typeof MergeManageResultSchema>;
+
 export const RpcMethodNameSchema = z.enum([
   "host.info",
   "list_workers",
@@ -587,6 +702,8 @@ export const RpcMethodNameSchema = z.enum([
   "complete_task",
   "recovery_status",
   "worktree_manage",
+  "merge_authorize",
+  "merge_manage",
   "usage_summary",
   "memory_search",
   "memory_read",
@@ -652,6 +769,14 @@ export const RPC_METHOD_SCHEMAS = {
     params: WorktreeManageParamsSchema,
     result: WorktreeManageResultSchema,
   },
+  merge_authorize: {
+    params: MergeAuthorizeParamsSchema,
+    result: MergeAuthorizeResultSchema,
+  },
+  merge_manage: {
+    params: MergeManageParamsSchema,
+    result: MergeManageResultSchema,
+  },
   usage_summary: {
     params: UsageSummaryParamsSchema,
     result: UsageSummaryResultSchema,
@@ -705,6 +830,7 @@ export type RunnerToolMethod = (typeof RUNNER_TOOL_METHODS)[number];
 
 export const CLI_ONLY_RPC_METHODS = [
   "decide_approval",
+  "merge_authorize",
 ] as const satisfies readonly RpcMethodName[];
 
 export type RpcParamsByMethod = {

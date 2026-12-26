@@ -20,6 +20,7 @@ import {
   loadZimoConfig,
   resolveDefaultHostScriptPath,
   resolveModelChoice,
+  resolvePiProvider,
   runInitWizard,
   runZimoCli,
   type HostRpcClient,
@@ -222,6 +223,12 @@ function createMockHost(options: {
     async completeTask() {
       throw new Error("not used");
     },
+    async mergeAuthorize() {
+      return { authorizations: [] };
+    },
+    async mergeManage() {
+      return { integrations: [] };
+    },
     async recoveryStatus() {
       return {
         liveExternalCount: 0,
@@ -291,6 +298,39 @@ describe("Pi-like Agent core: fork, model switch, skills, extensions", () => {
     // Original remains intact.
     expect(store.getAllTurns(conv.conversationId)).toHaveLength(8);
     store.close();
+  });
+
+  it("switches only on an empty quota failure and preserves routes across restarts", async () => {
+    const dir = makeTempDir("zimo-model-fallback-");
+    const primary = { provider: "one", model: "a", apiKeyEnv: "KEY_A", effort: "medium" };
+    const backup = { provider: "two", model: "b", apiKeyEnv: "KEY_B", effort: "high" };
+    fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+      runner: primary, fallbackProfile: "backup",
+      modelProfiles: [{ id: "primary", ...primary }, { id: "backup", ...backup }],
+    }));
+    const env = { KEY_A: "first", KEY_B: "second", ZIMO_LLM_API_KEY: "other" };
+    const load = () => loadZimoConfig({ zimoHome: dir, env });
+    const sa = new SuperagentRunner({ hostClient: createMockHost(), workspace: dir, config: load(),
+      zimoHome: dir, env, model: resolvePiProvider(load().runner!, env).model,
+      streamFn: createScriptedRunnerStreamFn([
+        { text: "partial", stopReason: "error", errorMessage: "status 429" },
+        { stopReason: "error", errorMessage: "status 429" },
+        { text: "recovered" },
+      ]) });
+    try {
+      await sa.init();
+      sa.setModelRoute("planner agy/neon@high");
+      await sa.sendMessage("first attempt");
+      expect(sa.getModelInfo().model).toBe("a");
+      expect((await sa.sendMessage("second attempt")).finalText).toBe("recovered");
+      expect(sa.getModelInfo()).toMatchObject({ model: "b", effort: "high" });
+      expect(sa.getActiveTurns().filter(t => t.content === "second attempt")).toHaveLength(1);
+      expect(load().runner?.model).toBe("a");
+      await sa.switchModel("primary", { persist: true });
+      await sa.switchModel("backup", { persist: true });
+      expect(load().runner).toMatchObject({ model: "b", effort: "high", apiKeyEnv: "KEY_B" });
+      expect(load().config.modelRoutes?.planner?.[0]?.model).toBe("neon");
+    } finally { sa.close(); }
   });
 
   it("switches model mid-conversation without losing history or leaking secrets into config.json", async () => {
@@ -1293,6 +1333,16 @@ describe("Streaming Pi-TUI & bare `zimo` CLI entrypoint", () => {
     app.tui.renderNow(true);
     expect(term.output).toContain("Zimo Superagent");
     expect(term.output).toContain("Pi-TUI");
+
+    await app.handleSlashCommand("/routes");
+    app.tui.renderNow(true);
+    expect(app.tui.hasOverlay()).toBe(true);
+    term.sendInput("\r");
+    expect(app.tui.hasOverlay()).toBe(false);
+    expect(app["editor"].getText()).toBe("/routes planner ");
+    app["editor"].setText("");
+    await app.handleSlashCommand("/routes planner agy/neon@medium agy/neon@high");
+    expect(app.superagent.getModelRoutes().planner?.map(item => item.effort)).toEqual(["medium", "high"]);
 
     // Simulate active ACP worker progress
     app.superagent.bindTask("task_42");

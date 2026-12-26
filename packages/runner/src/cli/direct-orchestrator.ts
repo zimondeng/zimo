@@ -14,7 +14,10 @@ import {
   type Usage as PiUsage,
 } from "@earendil-works/pi-ai";
 import {
+  type BaselineDraftInfo,
   type ExecutionMode,
+  type IntegrationCheckCommand,
+  type ModelTarget,
   type ReadResultResult,
   type RequestApprovalResult,
   type WorkerName,
@@ -26,87 +29,10 @@ import {
   type HostRpcClient,
 } from "../rpc/host-client.js";
 
-export const DEFAULT_ROLE_ROUTING: Readonly<
-  Record<WorkerRole, readonly WorkerName[]>
-> = {
-  planner: ["agy", "claude"],
-  developer: ["codex", "claude"],
-  reviewer: ["claude", "agy"],
-  researcher: ["grok", "agy"],
-};
+import { selectWorkerForRole, type RoutingOptions } from "../agent/model-routing.js";
+export { DEFAULT_ROLE_ROUTING, selectWorkerForRole, type WorkerSelectionResult } from "../agent/model-routing.js";
 
-export interface WorkerSelectionResult {
-  worker: WorkerProbeResult | null;
-  fallbackUsed: boolean;
-  reason?: string;
-}
-
-export function selectWorkerForRole(
-  workers: readonly WorkerProbeResult[],
-  role: WorkerRole,
-  preferredWorker?: WorkerName,
-  strictPreferred = false,
-): WorkerSelectionResult {
-  const byName = new Map<WorkerName, WorkerProbeResult>();
-  for (const worker of workers) {
-    byName.set(worker.name, worker);
-  }
-
-  if (preferredWorker) {
-    const chosen = byName.get(preferredWorker);
-    if (chosen && chosen.available && chosen.authStatus !== "unauthenticated") {
-      return { worker: chosen, fallbackUsed: false };
-    }
-    if (strictPreferred) {
-      const detail = chosen
-        ? `available=${String(chosen.available)}, authStatus=${chosen.authStatus}${chosen.reason ? ` (${chosen.reason})` : ""}`
-        : "not reported by host";
-      return {
-        worker: null,
-        fallbackUsed: false,
-        reason: `Requested worker "${preferredWorker}" is unavailable: ${detail}`,
-      };
-    }
-  }
-
-  const candidates = DEFAULT_ROLE_ROUTING[role];
-  for (let i = 0; i < candidates.length; i += 1) {
-    const candidateName = candidates[i]!;
-    const candidate = byName.get(candidateName);
-    if (
-      candidate &&
-      candidate.available &&
-      candidate.authStatus !== "unauthenticated"
-    ) {
-      const isPreferred = preferredWorker
-        ? candidateName === preferredWorker
-        : i === 0;
-      return {
-        worker: candidate,
-        fallbackUsed: !isPreferred,
-        ...(!isPreferred
-          ? {
-              reason: `Preferred worker "${preferredWorker ?? candidates[0]!}" unavailable; fell back to "${candidateName}"`,
-            }
-          : {}),
-      };
-    }
-  }
-
-  const summary = workers
-    .map(
-      (w) =>
-        `${w.name}(available=${String(w.available)}, auth=${w.authStatus}${w.reason ? `, ${w.reason}` : ""})`,
-    )
-    .join("; ");
-  return {
-    worker: null,
-    fallbackUsed: false,
-    reason: `No available worker for role "${role}". Probed: ${summary || "none"}`,
-  };
-}
-
-export interface DirectRunOptions {
+export interface DirectRunOptions extends RoutingOptions {
   prompt?: string;
   workspace: string;
   runId?: string;
@@ -120,6 +46,15 @@ export interface DirectRunOptions {
   timeoutMs?: number;
   continueTaskId?: string;
   approvalId?: string;
+  useWorktree?: boolean;
+  targetBranch?: string;
+  includeBaselineDrafts?: boolean;
+  baselineDraftPaths?: string[];
+  dependsOnDrafts?: boolean;
+  dependsOn?: string[];
+  queueOnConflict?: boolean;
+  priority?: number;
+  integrationChecks?: IntegrationCheckCommand[];
 }
 
 export interface DirectRunResult {
@@ -128,12 +63,18 @@ export interface DirectRunResult {
   taskId: string;
   status: string;
   workerUsed: WorkerName | null;
+  target?: ModelTarget;
   roleUsed: WorkerRole | null;
   fallbackNotice?: string;
   approval?: RequestApprovalResult;
   planSummary?: string;
   planResult?: ReadResultResult;
   executionResult?: ReadResultResult;
+  worktreePath?: string | null;
+  worktreeBranch?: string | null;
+  baseCommit?: string | null;
+  targetBranch?: string | null;
+  baseline?: BaselineDraftInfo | null;
   error?: string;
 }
 
@@ -192,6 +133,7 @@ export async function runDirectTask(
     role,
     options.worker,
     Boolean(options.worker),
+    options,
   );
 
   if (!selection.worker) {
@@ -212,6 +154,8 @@ export async function runDirectTask(
     workspace: options.workspace,
     constraints: options.constraints ?? [],
     acceptance: options.acceptance ?? [],
+    ...(options.targetBranch ? { targetBranch: options.targetBranch } : {}),
+    ...(options.integrationChecks ? { integrationChecks: options.integrationChecks } : {}),
   });
 
   const mode: ExecutionMode = options.mode ?? defaultModeForRole(role);
@@ -219,10 +163,19 @@ export async function runDirectTask(
     idempotencyKey: `direct_${created.taskId}_${selection.worker.name}_${randomUUID()}`,
     taskId: created.taskId,
     worker: selection.worker.name,
+    target: selection.target,
     role,
     workspace: created.workspace,
     prompt,
     mode,
+    ...(options.useWorktree !== undefined ? { useWorktree: options.useWorktree } : {}),
+    ...(options.targetBranch ? { targetBranch: options.targetBranch } : {}),
+    ...(options.includeBaselineDrafts !== undefined ? { includeBaselineDrafts: options.includeBaselineDrafts } : {}),
+    ...(options.baselineDraftPaths ? { baselineDraftPaths: options.baselineDraftPaths } : {}),
+    ...(options.dependsOnDrafts !== undefined ? { dependsOnDrafts: options.dependsOnDrafts } : {}),
+    ...(options.dependsOn?.length ? { dependsOn: options.dependsOn } : {}),
+    ...(options.queueOnConflict !== undefined ? { queueOnConflict: options.queueOnConflict } : {}),
+    ...(options.priority !== undefined ? { priority: options.priority } : {}),
     ...(options.approvalId ? { approvalId: options.approvalId } : {}),
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
   });
@@ -238,11 +191,17 @@ export async function runDirectTask(
     taskId: created.taskId,
     status: result.status,
     workerUsed: selection.worker.name,
+    target: selection.target,
     roleUsed: role,
     ...(selection.fallbackUsed && selection.reason
       ? { fallbackNotice: selection.reason }
       : {}),
     executionResult: result,
+    ...(dispatch.worktreePath !== undefined ? { worktreePath: dispatch.worktreePath } : {}),
+    ...(dispatch.worktreeBranch !== undefined ? { worktreeBranch: dispatch.worktreeBranch } : {}),
+    ...(dispatch.baseCommit !== undefined ? { baseCommit: dispatch.baseCommit } : {}),
+    ...(dispatch.targetBranch !== undefined ? { targetBranch: dispatch.targetBranch } : {}),
+    ...(dispatch.baseline !== undefined ? { baseline: dispatch.baseline } : {}),
     ...(result.errorMessage ? { error: result.errorMessage } : {}),
   };
 }
@@ -258,6 +217,7 @@ async function runPlanThenCodePhase1(
     "planner",
     options.worker,
     Boolean(options.worker),
+    options,
   );
 
   if (!selection.worker) {
@@ -307,6 +267,7 @@ async function runPlanThenCodePhase1(
     idempotencyKey: `plan_${created.taskId}_${selection.worker.name}_${randomUUID()}`,
     taskId: created.taskId,
     worker: selection.worker.name,
+    target: selection.target,
     role: "planner",
     workspace: created.workspace,
     prompt: plannerPrompt,
@@ -326,6 +287,7 @@ async function runPlanThenCodePhase1(
       taskId: created.taskId,
       status: planResult.status,
       workerUsed: selection.worker.name,
+      target: selection.target,
       roleUsed: "planner",
       ...(selection.fallbackUsed && selection.reason
         ? { fallbackNotice: selection.reason }
@@ -356,6 +318,7 @@ async function runPlanThenCodePhase1(
     taskId: created.taskId,
     status: approval.taskStatus,
     workerUsed: selection.worker.name,
+    target: selection.target,
     roleUsed: "planner",
     ...(selection.fallbackUsed && selection.reason
       ? { fallbackNotice: selection.reason }
@@ -411,6 +374,7 @@ async function continueApprovedDirectTask(
     role,
     options.worker,
     Boolean(options.worker),
+    options,
   );
 
   if (!selection.worker) {
@@ -429,9 +393,18 @@ async function continueApprovedDirectTask(
     idempotencyKey: `exec_${queried.task.taskId}_v${planVersion}_${selection.worker.name}_${randomUUID()}`,
     taskId: queried.task.taskId,
     worker: selection.worker.name,
+    target: selection.target,
     role,
     workspace: options.workspace || queried.task.workspace,
     mode: options.mode ?? "workspace-write",
+    ...(options.useWorktree !== undefined ? { useWorktree: options.useWorktree } : {}),
+    ...(options.targetBranch ? { targetBranch: options.targetBranch } : {}),
+    ...(options.includeBaselineDrafts !== undefined ? { includeBaselineDrafts: options.includeBaselineDrafts } : {}),
+    ...(options.baselineDraftPaths ? { baselineDraftPaths: options.baselineDraftPaths } : {}),
+    ...(options.dependsOnDrafts !== undefined ? { dependsOnDrafts: options.dependsOnDrafts } : {}),
+    ...(options.dependsOn?.length ? { dependsOn: options.dependsOn } : {}),
+    ...(options.queueOnConflict !== undefined ? { queueOnConflict: options.queueOnConflict } : {}),
+    ...(options.priority !== undefined ? { priority: options.priority } : {}),
     approvalId,
     planVersion,
     requireApproval: true,
@@ -457,12 +430,18 @@ async function continueApprovedDirectTask(
     taskId: queried.task.taskId,
     status: executionResult.status,
     workerUsed: selection.worker.name,
+    target: selection.target,
     roleUsed: role,
     ...(selection.fallbackUsed && selection.reason
       ? { fallbackNotice: selection.reason }
       : {}),
     planSummary,
     executionResult,
+    ...(dispatch.worktreePath !== undefined ? { worktreePath: dispatch.worktreePath } : {}),
+    ...(dispatch.worktreeBranch !== undefined ? { worktreeBranch: dispatch.worktreeBranch } : {}),
+    ...(dispatch.baseCommit !== undefined ? { baseCommit: dispatch.baseCommit } : {}),
+    ...(dispatch.targetBranch !== undefined ? { targetBranch: dispatch.targetBranch } : {}),
+    ...(dispatch.baseline !== undefined ? { baseline: dispatch.baseline } : {}),
     ...(executionResult.errorMessage
       ? { error: executionResult.errorMessage }
       : {}),
@@ -486,7 +465,7 @@ function inferRoleFromWorker(
   }
 }
 
-export interface ParallelBranchSpec {
+export interface ParallelBranchSpec extends Pick<RoutingOptions, "complexity" | "candidate"> {
   id: string;
   prompt: string;
   worker?: WorkerName;
@@ -497,9 +476,18 @@ export interface ParallelBranchSpec {
   constraints?: string[];
   acceptance?: string[];
   timeoutMs?: number;
+  useWorktree?: boolean;
+  targetBranch?: string;
+  includeBaselineDrafts?: boolean;
+  baselineDraftPaths?: string[];
+  dependsOnDrafts?: boolean;
+  dependsOn?: string[];
+  queueOnConflict?: boolean;
+  priority?: number;
+  integrationChecks?: IntegrationCheckCommand[];
 }
 
-export interface ParallelSynthesizeSpec {
+export interface ParallelSynthesizeSpec extends Pick<RoutingOptions, "complexity" | "candidate"> {
   prompt: string;
   worker?: WorkerName;
   role?: WorkerRole;
@@ -512,7 +500,7 @@ export interface ParallelSynthesizeSpec {
   maxBranchChars?: number;
 }
 
-export interface ParallelDirectRunOptions {
+export interface ParallelDirectRunOptions extends RoutingOptions {
   workspace: string;
   runId?: string;
   goal?: string;
@@ -528,6 +516,7 @@ export interface ParallelBranchResult {
   taskId: string;
   dispatchId: string | null;
   workerUsed: WorkerName | null;
+  target?: ModelTarget;
   roleUsed: WorkerRole;
   mode: ExecutionMode;
   status: string;
@@ -535,6 +524,11 @@ export interface ParallelBranchResult {
   endedAt: string;
   durationMs: number;
   executionResult?: ReadResultResult;
+  worktreePath?: string | null;
+  worktreeBranch?: string | null;
+  baseCommit?: string | null;
+  targetBranch?: string | null;
+  baseline?: BaselineDraftInfo | null;
   error?: string;
 }
 
@@ -562,6 +556,7 @@ function buildSynthesisPrompt(
         : raw;
     return [
       `### Branch \`${b.id}\` (${b.workerUsed ?? "none"} / ${b.roleUsed} / ${b.status})`,
+      ...(b.target ? [`- requested model: ${b.target.model} (${b.target.effort ?? "default"})`] : []),
       `- taskId: ${b.taskId || "(none)"}`,
       `- dispatchId: ${b.dispatchId ?? "(none)"}`,
       `- durationMs: ${b.durationMs}`,
@@ -631,11 +626,32 @@ export async function runParallelDirectWorkflow(
       role,
       branch.worker,
       Boolean(branch.worker),
+      { modelRoutes: options.modelRoutes, complexity: branch.complexity ?? options.complexity, candidate: branch.candidate ?? options.candidate },
     );
     return { branch, role, mode, selection };
   });
 
   const wallStartMs = Date.now();
+  const taskByBranchId = new Map<string, { taskId: string; workspace: string }>();
+  for (const { branch, selection } of preparedBranches) {
+    if (!selection.worker || !branch.dependsOn?.length) continue;
+    // Pre-create tasks when any branch declares dependencies so sibling branch IDs resolve cleanly.
+    for (const depSpec of preparedBranches) {
+      if (!depSpec.selection.worker || taskByBranchId.has(depSpec.branch.id)) continue;
+      const created = await client.createTask({
+        runId,
+        goal: depSpec.branch.goal ?? depSpec.branch.prompt,
+        workspace: depSpec.branch.workspace ?? options.workspace,
+        constraints: depSpec.branch.constraints ?? [],
+        acceptance: depSpec.branch.acceptance ?? [],
+        ...(depSpec.branch.targetBranch ? { targetBranch: depSpec.branch.targetBranch } : {}),
+        ...(depSpec.branch.integrationChecks ? { integrationChecks: depSpec.branch.integrationChecks } : {}),
+      });
+      taskByBranchId.set(depSpec.branch.id, { taskId: created.taskId, workspace: created.workspace });
+    }
+    break;
+  }
+
   const branches = await runWithConcurrency(
     preparedBranches,
     options.maxConcurrency,
@@ -662,23 +678,39 @@ export async function runParallelDirectWorkflow(
 
       try {
         const workspace = branch.workspace ?? options.workspace;
-        const created = await client.createTask({
-          runId,
-          goal: branch.goal ?? branch.prompt,
-          workspace,
-          constraints: branch.constraints ?? [],
-          acceptance: branch.acceptance ?? [],
-        });
+        const created =
+          taskByBranchId.get(branch.id) ??
+          (await client.createTask({
+            runId,
+            goal: branch.goal ?? branch.prompt,
+            workspace,
+            constraints: branch.constraints ?? [],
+            acceptance: branch.acceptance ?? [],
+            ...(branch.targetBranch ? { targetBranch: branch.targetBranch } : {}),
+            ...(branch.integrationChecks ? { integrationChecks: branch.integrationChecks } : {}),
+          }));
+        const resolvedDeps = branch.dependsOn?.map(
+          (dep) => taskByBranchId.get(dep)?.taskId ?? dep,
+        );
 
         const timeoutMs = branch.timeoutMs ?? options.timeoutMs;
         const dispatch = await client.dispatchTask({
           idempotencyKey: `par_${created.taskId}_${branch.id}_${selection.worker.name}_${randomUUID()}`,
           taskId: created.taskId,
           worker: selection.worker.name,
+          target: selection.target,
           role,
           workspace: created.workspace,
           prompt: branch.prompt,
           mode,
+          ...(branch.useWorktree !== undefined ? { useWorktree: branch.useWorktree } : {}),
+          ...(branch.targetBranch ? { targetBranch: branch.targetBranch } : {}),
+          ...(branch.includeBaselineDrafts !== undefined ? { includeBaselineDrafts: branch.includeBaselineDrafts } : {}),
+          ...(branch.baselineDraftPaths ? { baselineDraftPaths: branch.baselineDraftPaths } : {}),
+          ...(branch.dependsOnDrafts !== undefined ? { dependsOnDrafts: branch.dependsOnDrafts } : {}),
+          ...(resolvedDeps?.length ? { dependsOn: resolvedDeps } : {}),
+          ...(branch.queueOnConflict !== undefined ? { queueOnConflict: branch.queueOnConflict } : {}),
+          ...(branch.priority !== undefined ? { priority: branch.priority } : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         });
 
@@ -693,6 +725,7 @@ export async function runParallelDirectWorkflow(
           taskId: created.taskId,
           dispatchId: result.dispatchId,
           workerUsed: selection.worker.name,
+          target: selection.target,
           roleUsed: role,
           mode,
           status: result.status,
@@ -700,6 +733,11 @@ export async function runParallelDirectWorkflow(
           endedAt,
           durationMs: Date.now() - branchStartMs,
           executionResult: result,
+          ...(dispatch.worktreePath !== undefined ? { worktreePath: dispatch.worktreePath } : {}),
+          ...(dispatch.worktreeBranch !== undefined ? { worktreeBranch: dispatch.worktreeBranch } : {}),
+          ...(dispatch.baseCommit !== undefined ? { baseCommit: dispatch.baseCommit } : {}),
+          ...(dispatch.targetBranch !== undefined ? { targetBranch: dispatch.targetBranch } : {}),
+          ...(dispatch.baseline !== undefined ? { baseline: dispatch.baseline } : {}),
           ...(result.errorMessage ? { error: result.errorMessage } : {}),
         };
       } catch (err) {
@@ -709,6 +747,7 @@ export async function runParallelDirectWorkflow(
           taskId: "",
           dispatchId: null,
           workerUsed: selection.worker.name,
+          target: selection.target,
           roleUsed: role,
           mode,
           status: "FAILED",
@@ -737,10 +776,11 @@ export async function runParallelDirectWorkflow(
       spec.role ?? inferRoleFromWorker(spec.worker) ?? "planner";
     const mode: ExecutionMode = spec.mode ?? "read-only";
     const selection = selectWorkerForRole(
-      workers,
+      (await client.listWorkers()).workers,
       role,
       spec.worker,
       Boolean(spec.worker),
+      { modelRoutes: options.modelRoutes, complexity: spec.complexity ?? options.complexity, candidate: spec.candidate ?? options.candidate },
     );
     const synthStartMs = Date.now();
     const startedAt = new Date(synthStartMs).toISOString();
@@ -774,6 +814,7 @@ export async function runParallelDirectWorkflow(
           idempotencyKey: `syn_${created.taskId}_${selection.worker.name}_${randomUUID()}`,
           taskId: created.taskId,
           worker: selection.worker.name,
+          target: selection.target,
           role,
           workspace: created.workspace,
           prompt: promptText,
@@ -789,6 +830,7 @@ export async function runParallelDirectWorkflow(
           taskId: created.taskId,
           dispatchId: result.dispatchId,
           workerUsed: selection.worker.name,
+          target: selection.target,
           roleUsed: role,
           mode,
           status: result.status,
@@ -804,6 +846,7 @@ export async function runParallelDirectWorkflow(
           taskId: "",
           dispatchId: null,
           workerUsed: selection.worker.name,
+          target: selection.target,
           roleUsed: role,
           mode,
           status: "FAILED",

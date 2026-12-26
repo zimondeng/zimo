@@ -64,6 +64,10 @@ function makeHostRpcBridge(host: HostService): HostRpcClient {
     completeTask: (p) => host.completeTask({ ...p, schemaVersion: SCHEMA_VERSION }),
     recoveryStatus: () => host.recoveryStatus({ schemaVersion: SCHEMA_VERSION }),
     worktreeManage: (p) => host.worktreeManage({ ...p, schemaVersion: SCHEMA_VERSION }),
+    mergeAuthorize: (p) =>
+      host.invoke("merge_authorize", { ...p, schemaVersion: SCHEMA_VERSION }),
+    mergeManage: (p) =>
+      host.invoke("merge_manage", { ...p, schemaVersion: SCHEMA_VERSION }),
     memorySearch: (p) =>
       host.invoke("memory_search", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
     memoryRead: (p) =>

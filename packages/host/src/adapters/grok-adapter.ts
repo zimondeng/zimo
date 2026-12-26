@@ -1,22 +1,15 @@
-import { WorkerTransportAdapter } from "./worker-transport.js";
+import { BuiltinAcpAdapter } from "./worker-transport.js";
 import fs from "node:fs";
 import path from "node:path";
 import type {
-  AcpCapabilities,
-  AuthStatus,
   WorkerAdapter,
   WorkerDispatchRequest,
   WorkerHooks,
-  WorkerProbeResult,
   WorkerRole,
   WorkerRunHandle,
-  WorkerTransport,
 } from "@zimo/protocol";
-import { probeAcpAgent } from "./acp-client.js";
 import {
   extractUsageFromObject,
-  resolveExecutable,
-  runCommandCapture,
 } from "./process-utils.js";
 
 export interface GrokAdapterOptions {
@@ -39,6 +32,8 @@ export function buildGrokNativeArgs(
   req: WorkerDispatchRequest,
   defaultModel?: string,
 ): string[] {
+  const model = req.target?.model ?? defaultModel;
+  const effort = req.target?.effort;
   const args: string[] = [
     "-p",
     req.prompt,
@@ -50,9 +45,10 @@ export function buildGrokNativeArgs(
     req.mode === "workspace-write" ? "acceptEdits" : "plan",
     "--no-memory",
   ];
-  if (defaultModel) {
-    args.push("-m", defaultModel);
+  if (model) {
+    args.push("-m", model);
   }
+  if (effort) args.push("--reasoning-effort", effort);
   if (req.nativeSessionId) {
     args.push("-r", req.nativeSessionId);
   }
@@ -134,7 +130,7 @@ export function parseGrokStreamEvent(
   };
 }
 
-export class GrokWorkerAdapter extends WorkerTransportAdapter implements WorkerAdapter {
+export class GrokWorkerAdapter extends BuiltinAcpAdapter implements WorkerAdapter {
   readonly name = "grok" as const;
   readonly defaultRoles: WorkerRole[] = ["researcher", "reviewer"];
 
@@ -142,102 +138,8 @@ export class GrokWorkerAdapter extends WorkerTransportAdapter implements WorkerA
     super(options);
   }
 
-  private resolveBinary(): string | null {
-    const candidates = this.binaryOverride
-      ? [this.binaryOverride]
-      : process.platform === "win32"
-        ? ["grok.exe", "grok"]
-        : ["grok"];
-    return resolveExecutable(candidates);
-  }
-
-  async probe(): Promise<WorkerProbeResult> {
-    const binaryPath = this.resolveBinary();
-    if (!binaryPath) {
-      this.activeTransport = "native-cli";
-      return {
-        name: this.name,
-        available: false,
-        version: null,
-        authStatus: "unknown",
-        roles: [...this.defaultRoles],
-        supportsResume: false,
-        binaryPath: null,
-        transport: "native-cli",
-        reason: "grok binary not found on PATH",
-      };
-    }
-
-    const versionRes = await runCommandCapture(binaryPath, ["--version"], {
-      env: this.env,
-      timeoutMs: 8_000,
-    });
-    const vText = (versionRes.stdout || versionRes.stderr).trim();
-    const version =
-      versionRes.exitCode === 0 && vText.length > 0
-        ? vText.split(/\r?\n/)[0]?.trim() ?? null
-        : null;
-    this.cachedVersion = version;
-
-    const modelsRes = await runCommandCapture(binaryPath, ["models"], {
-      env: this.env,
-      timeoutMs: 12_000,
-    });
-    const modelsOut = `${modelsRes.stdout}\n${modelsRes.stderr}`.trim();
-    let authStatus: AuthStatus = "unknown";
-    if (modelsRes.exitCode === 0 && modelsOut.length > 0) {
-      authStatus = "authenticated";
-    } else if (/login|unauth|api key|not authenticated/i.test(modelsOut)) {
-      authStatus = "unauthenticated";
-    }
-
-    let transport: WorkerTransport = "native-cli";
-    let acpCapabilities: AcpCapabilities | undefined;
-    let supportsResume = true;
-    let reason: string | undefined;
-
-    if (this.preferAcp) {
-      const acpProbe = await probeAcpAgent({
-        command: binaryPath,
-        args: buildGrokAcpArgs(this.defaultModel),
-        env: this.env,
-        timeoutMs: 12_000,
-      });
-      if (acpProbe.ok) {
-        this.cachedAcpVerified = true;
-        transport = "acp";
-        acpCapabilities = acpProbe.capabilities;
-        supportsResume = Boolean(
-          acpProbe.capabilities?.resumeSession ||
-            acpProbe.capabilities?.loadSession,
-        );
-      } else {
-        this.cachedAcpVerified = false;
-        transport = "native-cli";
-        reason = `acp_unavailable_fallback_native_cli: ${acpProbe.error ?? "handshake failed"}`;
-      }
-    } else {
-      this.cachedAcpVerified = false;
-      transport = "native-cli";
-    }
-
-    this.activeTransport = transport;
-
-    return {
-      name: this.name,
-      available: version !== null && authStatus !== "unauthenticated",
-      version,
-      authStatus,
-      roles: [...this.defaultRoles],
-      supportsResume,
-      binaryPath,
-      transport,
-      acpCapabilities,
-      reason:
-        authStatus === "unauthenticated"
-          ? "grok is not authenticated"
-          : reason,
-    };
+  probe() {
+    return this.probeModels(buildGrokAcpArgs(this.defaultModel), /login|unauth|api key|not authenticated/i);
   }
 
   async dispatch(
@@ -251,7 +153,7 @@ export class GrokWorkerAdapter extends WorkerTransportAdapter implements WorkerA
 
     const realWorkspace = fs.realpathSync(path.resolve(req.workspace));
 
-    if (this.preferAcp && this.cachedAcpVerified !== false) {
+    if (!req.target && this.preferAcp && this.cachedAcpVerified !== false) {
       this.activeTransport = "acp";
       const handle = await this.acpRunner.dispatch(
         {

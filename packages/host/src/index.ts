@@ -12,6 +12,7 @@ export * from "./control/host-service.js";
 export * from "./control/verification.js";
 export * from "./control/scheduler.js";
 export * from "./control/worktree-manager.js";
+export * from "./control/merge-integrator.js";
 export * from "./control/recovery.js";
 export * from "./control/worker-health.js";
 export * from "./adapters/mock-adapter.js";

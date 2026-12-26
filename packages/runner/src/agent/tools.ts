@@ -1,3 +1,4 @@
+import { selectWorkerForRole } from "./model-routing.js";
 import { createHash, randomUUID } from "node:crypto";
 import type {
   AgentTool,
@@ -9,6 +10,7 @@ import {
   CLI_ONLY_RPC_METHODS,
   RUNNER_TOOL_METHODS,
   ZimoRpcError,
+  type ModelRoutes,
   type CancelTaskResult,
   type CreateTaskResult,
   type DispatchTaskResult,
@@ -46,6 +48,7 @@ const NON_TERMINAL_STATUSES: ReadonlySet<ExecutionStatus> = new Set([
 ]);
 
 export interface BuildRunnerToolsOptions {
+  modelRoutes?: ModelRoutes;
   enableMemoryTools?: boolean;
   /**
    * Optional extension-registered tools. Must NOT collide with built-in tools
@@ -68,6 +71,8 @@ export interface BuildRunnerToolsOptions {
 }
 
 export interface DispatchToolDetails {
+  target?: import("@zimo/protocol").ModelTarget;
+  fallbackNotice?: string;
   dispatch: DispatchTaskResult;
   result?: ReadResultResult;
 }
@@ -185,6 +190,13 @@ const createTaskParams = obj({
       description: "Observable acceptance criteria for verifying completion.",
     }),
   ),
+  targetBranch: opt(
+    str({
+      minLength: 1,
+      description:
+        "Optional target local branch to pin for isolated Git Worktree delivery (defaults to current branch).",
+    }),
+  ),
 });
 
 const requestApprovalParams = obj({
@@ -242,10 +254,9 @@ const dispatchTaskParams = obj({
     }),
   ),
   taskId: str({ minLength: 1, description: "Target taskId." }),
-  worker: oneOf(WORKER_NAMES, {
-    description:
-      "Worker CLI to invoke: agy (planner), codex (developer), claude (developer/reviewer), grok (researcher).",
-  }),
+  worker: opt(oneOf(WORKER_NAMES, { description: "CLI for roles without a configured model route." })),
+  complexity: opt(oneOf(["simple", "complex"] as const, { description: "Developer task complexity, defaults to complex." })),
+  candidate: opt(int({ minimum: 1, description: "1-based position within this route for a specific model and effort. Omit for first available." })),
   role: oneOf(WORKER_ROLES, {
     description: "Worker role for this dispatch.",
   }),
@@ -267,7 +278,32 @@ const dispatchTaskParams = obj({
   useWorktree: opt(
     bool({
       description:
-        "Opt-in: allocate an isolated managed Git Worktree for parallel workspace-write tasks on the same repository (default false).",
+        "Optional: when omitted, workspace-write tasks on valid Git repositories default to isolated managed Git Worktrees. Pass true to require isolation or false to force shared-directory write lock.",
+    }),
+  ),
+  targetBranch: opt(
+    str({
+      minLength: 1,
+      description:
+        "Optional target local branch for isolated Git Worktree tasks (defaults to current checked-out branch).",
+    }),
+  ),
+  includeBaselineDrafts: opt(
+    bool({
+      description:
+        "Explicitly capture local drafts into a task-private baseline snapshot (excluded from auto-merge) without modifying the main working tree or index.",
+    }),
+  ),
+  baselineDraftPaths: opt(
+    arr(str({ minLength: 1 }), {
+      description:
+        "Optional subset of repo-relative draft paths to include in the private baseline snapshot.",
+    }),
+  ),
+  dependsOnDrafts: opt(
+    bool({
+      description:
+        "Set true if the task depends on uncommitted local drafts; Host requires baseline confirmation before starting.",
     }),
   ),
   queueOnConflict: opt(
@@ -462,7 +498,7 @@ export function buildRunnerTools(
         const result = await client.listWorkers(
           params.refresh !== undefined ? { refresh: params.refresh } : {},
         );
-        return okResult(result);
+        return okResult({ ...result, modelRoutes: options.modelRoutes });
       } catch (err) {
         return errorResult(err);
       }
@@ -485,6 +521,7 @@ export function buildRunnerTools(
           workspace,
           constraints: params.constraints ?? [],
           acceptance: params.acceptance ?? [],
+          ...(params.targetBranch ? { targetBranch: params.targetBranch } : {}),
         });
         options.onTaskBound?.(result.taskId, result.runId);
         return okResult(result);
@@ -532,10 +569,17 @@ export function buildRunnerTools(
     name: "dispatch_task",
     label: "Dispatch Task",
     description:
-      "Dispatch a bounded task to a specific Worker CLI (agy, codex, claude, or grok). Host enforces idempotency, single-active-execution per task, workspace containment, and approval gates for workspace-write dispatches.",
+      "Dispatch by role. Use modelRoutes from list_workers when present. For developer choose simple for bounded routine work, complex for risky or cross-module work. Omit worker for configured routes. Host enforces idempotency, single-active-execution per task, workspace containment, and approval gates for workspace-write dispatches.",
     parameters: dispatchTaskParams,
     execute: async (toolCallId, params, signal) => {
       try {
+        const category = params.role === "developer" ? params.complexity ?? "complex" : params.role;
+        const selection = options.modelRoutes?.[category] || params.candidate !== undefined
+          ? selectWorkerForRole((await client.listWorkers()).workers, params.role, undefined, false,
+              { modelRoutes: options.modelRoutes, complexity: params.complexity, candidate: params.candidate })
+          : undefined;
+        const worker = selection ? selection.worker?.name : params.worker;
+        if (!worker) throw new Error(selection?.reason ?? "Specify worker for a role without a configured route");
         options.onTaskBound?.(params.taskId);
         const idempotencyKey =
           params.idempotencyKey ??
@@ -543,13 +587,14 @@ export function buildRunnerTools(
             "disp",
             params.taskId,
             toolCallId,
-            `${params.worker}:${params.role}:${params.mode}`,
+            `${worker}:${params.role}:${params.mode}` + (selection?.target ? ":" + JSON.stringify(selection.target) : ""),
           );
         const workspace = params.workspace || options.defaultWorkspace || "";
         const dispatch = await client.dispatchTask({
           idempotencyKey,
           taskId: params.taskId,
-          worker: params.worker,
+          worker,
+          target: selection?.target,
           role: params.role,
           workspace,
           ...(params.prompt !== undefined ? { prompt: params.prompt } : {}),
@@ -560,6 +605,18 @@ export function buildRunnerTools(
           mode: params.mode,
           ...(params.useWorktree !== undefined
             ? { useWorktree: params.useWorktree }
+            : {}),
+          ...(params.targetBranch !== undefined
+            ? { targetBranch: params.targetBranch }
+            : {}),
+          ...(params.includeBaselineDrafts !== undefined
+            ? { includeBaselineDrafts: params.includeBaselineDrafts }
+            : {}),
+          ...(params.baselineDraftPaths !== undefined
+            ? { baselineDraftPaths: params.baselineDraftPaths }
+            : {}),
+          ...(params.dependsOnDrafts !== undefined
+            ? { dependsOnDrafts: params.dependsOnDrafts }
             : {}),
           ...(params.queueOnConflict !== undefined
             ? { queueOnConflict: params.queueOnConflict }
@@ -582,20 +639,16 @@ export function buildRunnerTools(
             : {}),
         });
 
-        const shouldWait =
-          resolveWait(params.wait) &&
-          NON_TERMINAL_STATUSES.has(dispatch.status);
-
-        if (shouldWait) {
+        const details: DispatchToolDetails = { dispatch, target: selection?.target, fallbackNotice: selection?.reason };
+        if (resolveWait(params.wait) && NON_TERMINAL_STATUSES.has(dispatch.status)) {
           const result = await client.waitForDispatch(dispatch.dispatchId, {
             taskId: params.taskId,
             timeoutMs: dispatchWaitMs(params.timeoutMs),
             ...(signal ? { signal } : {}),
           });
-          return okResult<DispatchToolDetails>({ dispatch, result: boundedOutput(result) });
+          details.result = boundedOutput(result);
         }
-
-        return okResult<DispatchToolDetails>({ dispatch });
+        return okResult(details);
       } catch (err) {
         return errorResult(err);
       }

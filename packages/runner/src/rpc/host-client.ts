@@ -44,6 +44,10 @@ import {
   type MemoryBackfillResult,
   type MemoryStatsParams,
   type MemoryStatsResult,
+  type MergeAuthorizeParams,
+  type MergeAuthorizeResult,
+  type MergeManageParams,
+  type MergeManageResult,
   type MessageWorkerParams,
   type MessageWorkerResult,
   type QueryTaskParams,
@@ -141,6 +145,14 @@ export interface HostRpcClient {
   worktreeManage(
     params: Omit<WorktreeManageParams, "schemaVersion">,
   ): Promise<WorktreeManageResult>;
+  mergeAuthorize(
+    params: Omit<MergeAuthorizeParams, "schemaVersion" | "authorizedBy"> & {
+      authorizedBy?: string;
+    },
+  ): Promise<MergeAuthorizeResult>;
+  mergeManage(
+    params: Omit<MergeManageParams, "schemaVersion">,
+  ): Promise<MergeManageResult>;
   memorySearch(params?: Omit<MemorySearchParams, "schemaVersion">): Promise<MemorySearchResult>;
   memoryRead(params?: Omit<MemoryReadParams, "schemaVersion">): Promise<MemoryReadResult>;
   memoryGetBrief(params?: Omit<MemoryGetBriefParams, "schemaVersion">): Promise<MemoryGetBriefResult>;
@@ -529,6 +541,23 @@ export class HostClient implements HostRpcClient {
     params: Omit<WorktreeManageParams, "schemaVersion">,
   ): Promise<WorktreeManageResult> {
     return this.call("worktree_manage", params);
+  }
+
+  async mergeAuthorize(
+    params: Omit<MergeAuthorizeParams, "schemaVersion" | "authorizedBy"> & {
+      authorizedBy?: string;
+    },
+  ): Promise<MergeAuthorizeResult> {
+    return this.call("merge_authorize", {
+      ...params,
+      authorizedBy: params.authorizedBy ?? "cli-user",
+    });
+  }
+
+  async mergeManage(
+    params: Omit<MergeManageParams, "schemaVersion">,
+  ): Promise<MergeManageResult> {
+    return this.call("merge_manage", params);
   }
 
   /**

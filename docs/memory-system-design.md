@@ -12,7 +12,7 @@ The Host owns SQLite and the [schema](../packages/host/src/db/schema.ts). Each Z
 | L1 decisions | `memory_notes` | Upsert by scope and slug, increment the version and keep source entry IDs. Manual input creates an L2 source. Active, superseded and archived notes remain searchable. |
 | L0 context | `memory_profiles`, `memory_brief_cache` | Combine unexpired scoped preferences, active rules and decisions, pitfalls, open questions and recent evidence. Reuse a brief only when its source watermark, including output options, matches. |
 
-Search combines FTS5 `unicode61` token matching and trigram substring matching where available. Short queries (under three characters), short CJK terms and systems without FTS5 use escaped `LIKE`. Punctuation-heavy misses can retry with `LIKE`. Follow an L2 hit's `id` or an L1 hit's `sourceEntryIds` with a bounded read to check the original text.
+Memory and conversation turns share SQLite FTS5 search. The original `unicode61` and `trigram` indexes support word and substring matches. A separate `unicode61` index uses Node’s `Intl.Segmenter("zh")` and adjacent Han character pairs. This lets `登录失败` match `登录连续失败` and keeps two-character queries indexed across word boundaries. The first Chinese search processes existing and pending rows in a transaction. Updates queue changed rows and deletes remove index entries. The API reports both word indexes as `fts_u61`. Single characters, other unsupported short terms and systems without FTS5 use escaped `LIKE`. Memory can also retry punctuation-heavy misses with `LIKE`. Follow an L2 hit's `id` or an L1 hit's `sourceEntryIds` with a bounded read to check the original text.
 
 ## Access
 

@@ -78,6 +78,8 @@ describe("P0-F Live: single-agent baseline vs Zimo benchmark", () => {
         memoryQuerySql: (p) => host.invoke("memory_query_sql", { ...p, schemaVersion: SCHEMA_VERSION }),
         memoryBackfill: (p) => host.invoke("memory_backfill", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
         memoryStats: (p) => host.invoke("memory_stats", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
+        mergeAuthorize: (p) => host.invoke("merge_authorize", { ...p, schemaVersion: SCHEMA_VERSION }),
+        mergeManage: (p) => host.invoke("merge_manage", { ...p, schemaVersion: SCHEMA_VERSION }),
         usageSummary: (p) => host.usageSummary({ ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
         waitForDispatch: async () => {
           throw new Error("waitForDispatch unused");

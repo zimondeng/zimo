@@ -4,6 +4,7 @@ import type { SessionRecord } from "../db/sqlite.js";
 
 type Target = Pick<SessionRecord, "taskId" | "worker" | "mode" | "role" | "model" | "transport"> & {
   workspace: string;
+  targetJson?: string | null;
   supportsResume: boolean;
   preferredSessionId?: string;
   sessionPolicy?: "force_new" | "auto" | "require_resume";
@@ -21,6 +22,7 @@ export function selectReusableSession(sessions: readonly SessionRecord[], target
     if (mismatch) reason = mismatch + "_mismatch";
     else if (!session.workspace || path.resolve(session.workspace) !== path.resolve(target.workspace))
       reason = "workspace_mismatch";
+    else if ((session.targetJson ?? null) !== (target.targetJson ?? null)) reason = "model_target_mismatch";
     else if (target.model && session.model !== target.model) reason = "model_mismatch";
     else if (session.status !== "ACTIVE") reason = "session_inactive";
     else if (!session.nativeSessionId) reason = "missing_native_session";

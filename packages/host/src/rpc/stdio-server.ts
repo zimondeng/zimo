@@ -1,4 +1,5 @@
 import {
+  CLI_ONLY_RPC_METHODS,
   JSONRPC_VERSION,
   JsonRpcRequestSchema,
   RpcMethodNameSchema,
@@ -182,11 +183,14 @@ export class StdioRpcServer {
 
     const method: RpcMethodName = methodParsed.data;
 
-    if (method === "decide_approval" && !this.privilegedCli) {
+    if (
+      (CLI_ONLY_RPC_METHODS as readonly string[]).includes(method) &&
+      !this.privilegedCli
+    ) {
       this.writeError(
         req.id,
         "APPROVAL_MISMATCH",
-        "decide_approval is restricted to privileged CLI sessions",
+        `${method} is restricted to privileged CLI sessions`,
       );
       return;
     }

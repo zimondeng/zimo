@@ -66,6 +66,42 @@ it("isolates sessions, serializes dispatch, deduplicates L0 and falls back once"
     vi.spyOn(adapter, "resume").mockRejectedValueOnce(new Error("load rejected"));
     await expect(host.dispatchTask({ ...params, idempotencyKey: "5", sessionPolicy: "require_resume" })).rejects.toThrow();
     expect(prompts).toHaveLength(4);
+
+    const routed = { ...params, target: { model: "v1", effort: "high" }, idempotencyKey: "6" };
+    const pinned = await host.dispatchTask(routed);
+    await host.waitForAllActive();
+    expect(pinned.sessionReused).toBe(false);
+    const changed = { ...routed, target: { model: "v1", effort: "medium" } };
+    await expect(host.dispatchTask(changed)).rejects.toMatchObject({ errorCode: "DUPLICATE_DISPATCH" });
+    await expect(host.dispatchTask({ ...changed, idempotencyKey: "7", sessionPolicy: "require_resume" }))
+      .rejects.toMatchObject({ errorCode: "UNSUPPORTED_CAPABILITY" });
+  } finally {
+    await host.close();
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+it("keeps healthy models on the same CLI available after a quota failure", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-cooldown-"));
+  const adapter = new MockWorkerAdapter({ name: "agy",
+    handler: async req => req.target?.model === "one"
+      ? { status: "FAILED", errorMessage: "status 429 retry after 90s" } : {} });
+  const host = createHostService({ zimoHome: workspace, allowedWorkspaces: [workspace], adapters: [adapter] });
+  try {
+    const dispatch = async (model: string, effort: string) => {
+      const { taskId } = await host.createTask({ schemaVersion, workspace, goal: "test" });
+      return host.dispatchTask({ taskId, schemaVersion, workspace, role: "planner", worker: "agy",
+        target: { model, effort }, mode: "read-only", prompt: "plan", idempotencyKey: taskId });
+    };
+    await dispatch("one", "medium");
+    await host.waitForAllActive();
+    await expect(dispatch("one", "high")).rejects.toMatchObject({ errorCode: "WORKER_UNAVAILABLE" });
+    await dispatch("two", "high");
+    await host.waitForAllActive();
+    expect((await host.listWorkers({ schemaVersion })).workers[0]).toMatchObject({
+      available: true, modelCooldowns: [{ model: "one" }],
+    });
+    expect(host.workerCooldowns.listActiveCooldowns(Date.now() + 100_000)).toHaveLength(0);
   } finally {
     await host.close();
     fs.rmSync(workspace, { recursive: true, force: true });

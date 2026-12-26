@@ -1,15 +1,19 @@
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import {
   DEFAULT_CANCEL_GRACE_PERIOD_MS,
   DEFAULT_DISPATCH_TIMEOUT_MS,
+  RouteCategorySchema,
+  ModelRoutesSchema,
   RunnerLlmApiSchema,
   SCHEMA_VERSION,
   ZimoConfigSchema,
   type ModelProfileConfig,
   type RunnerLlmApi,
   type RunnerLlmConfig,
+  type WorkerProbeResult,
   type ZimoConfig,
 } from "@zimo/protocol";
 
@@ -24,6 +28,8 @@ export const RUNNER_NON_SECRET_ENV_KEYS = [
 ] as const;
 
 export interface ResolvedRunnerLlmConfig {
+  profileKeyOnly?: boolean;
+  effort?: RunnerLlmConfig["effort"];
   provider: string;
   model: string;
   api?: RunnerLlmApi;
@@ -50,7 +56,56 @@ export interface LoadedZimoConfig {
   apiKeyConfigured: boolean;
 }
 
+export function updateConfigFile(loaded: LoadedZimoConfig, edit: (config: ZimoConfig) => void) {
+  const { configPath, zimoHome } = loaded;
+  const raw = fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, "utf8")) : {};
+  const config = ZimoConfigSchema.parse(raw);
+  edit(config);
+  ZimoConfigSchema.parse(config);
+  fs.mkdirSync(zimoHome, { recursive: true });
+  const tmp = configPath + "." + randomUUID();
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+    fs.renameSync(tmp, configPath);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  return config;
+}
+
+export function editModelRoute(loaded: LoadedZimoConfig, arg: string) {
+  const [name, ...tokens] = arg.trim().split(/\s+/);
+  const category = RouteCategorySchema.parse(name);
+  if (!tokens.length) throw new Error("Use /routes <category> <worker/model@effort ...> or /routes <category> clear");
+  const clear = tokens.length === 1 && tokens[0] === "clear";
+  const candidates = clear ? [] : tokens.map(token => {
+    const match = /^([^/]+)\/([^@]+)(?:@([^@]+))?$/.exec(token);
+    if (!match) throw new Error("Expected worker/model@effort, e.g. agy/agy-neon@high");
+    return { worker: match[1], model: match[2], effort: match[3] };
+  });
+  const saved = updateConfigFile(loaded, config => {
+    const routes = config.modelRoutes ?? {};
+    if (clear) delete routes[category];
+    else Object.assign(routes, ModelRoutesSchema.parse({ [category]: candidates }));
+    config.modelRoutes = routes;
+  });
+  loaded.config.modelRoutes = saved.modelRoutes;
+  return formatModelRoutes(saved).join("\n") || "Using default worker routing.";
+}
+
+export function formatModelRoutes(config: Pick<ZimoConfig, "modelRoutes">, workers: WorkerProbeResult[] = []): string[] {
+  return Object.entries(config.modelRoutes ?? {}).map(([category, candidates]) =>
+    `  ${category}: ${candidates.map(({ worker, model, effort }) => {
+      const probe = workers.find(w => w.name === worker);
+      const cooldown = probe?.modelCooldowns?.find(c => c.model === model);
+      const status = cooldown ? ` [until ${cooldown.until}]` :
+        probe && (!probe.available || probe.authStatus === "unauthenticated") ? " [unavailable]" : "";
+      return `${worker}/${model}${effort ? ` (${effort})` : ""}${status}`;
+    }).join(" → ")}`);
+}
+
 export interface RedactedConfigSummary {
+  modelRoutes?: ZimoConfig["modelRoutes"];
   zimoHome: string;
   configPath: string;
   configFileExists: boolean;
@@ -58,6 +113,7 @@ export interface RedactedConfigSummary {
   envFileExists: boolean;
   allowedWorkspaces: string[];
   runner: {
+    effort?: RunnerLlmConfig["effort"];
     configured: boolean;
     provider: string | null;
     model: string | null;
@@ -177,6 +233,18 @@ export function initZimoConfig(options: InitZimoConfigOptions = {}): {
       pluginsConfigPath: options.pluginsConfigPath,
     },
   );
+  if (exists) {
+    // Preserve hand-edited routes when re-running setup.
+    let previous: ZimoConfig | undefined;
+    try {
+      previous = ZimoConfigSchema.safeParse(JSON.parse(fs.readFileSync(configPath, "utf8"))).data;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+    if (previous?.fallbackProfile) config.fallbackProfile = previous.fallbackProfile;
+    if (previous?.modelRoutes) config.modelRoutes = previous.modelRoutes;
+    if (!config.modelProfiles && previous?.modelProfiles) config.modelProfiles = previous.modelProfiles;
+  }
   fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
   return { zimoHome, configPath, created: true, config };
 }
@@ -375,6 +443,16 @@ export function loadZimoConfig(
     effectiveEnv,
   );
 
+  // A named profile must never send another provider's default key to its endpoint.
+  const saved = fileConfig.runner;
+  if (runner && saved && saved.apiKeyEnv !== DEFAULT_LLM_API_KEY_ENV &&
+      fileConfig.modelProfiles?.some(p => p.provider === runner.provider && p.model === runner.model &&
+        p.apiKeyEnv === saved.apiKeyEnv && p.baseUrl === runner.baseUrl)) {
+    runner.apiKeyEnv = saved.apiKeyEnv;
+    runner.apiKeyConfigured = Boolean(effectiveEnv[saved.apiKeyEnv]?.trim());
+    runner.profileKeyOnly = true;
+  }
+
   return {
     zimoHome,
     configPath,
@@ -402,6 +480,7 @@ export function resolveRunnerApiKey(
   if (!runner) {
     return undefined;
   }
+  if (runner.profileKeyOnly) return env[runner.apiKeyEnv]?.trim() || undefined;
   const directOverride = env[DEFAULT_LLM_API_KEY_ENV]?.trim();
   if (directOverride) {
     return directOverride;
@@ -430,9 +509,11 @@ export function redactConfigForDisplay(
     envFilePath: loaded.envFilePath,
     envFileExists: loaded.envFileExists,
     allowedWorkspaces: [...loaded.allowedWorkspaces],
+    modelRoutes: loaded.config.modelRoutes,
     runner: loaded.runner
       ? {
           configured: true,
+          effort: loaded.runner.effort,
           provider: loaded.runner.provider,
           model: loaded.runner.model,
           api: loaded.runner.api ?? null,
@@ -515,6 +596,7 @@ function resolveRunnerLlmConfig(
     ...(baseUrl ? { baseUrl } : {}),
     apiKeyEnv,
     ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(fileRunner?.effort && { effort: fileRunner.effort }),
     ...(fileRunner?.cacheRetention && { cacheRetention: fileRunner.cacheRetention }),
     ...(fileRunner?.promptCacheKeyMode && { promptCacheKeyMode: fileRunner.promptCacheKeyMode }),
     ...(fileRunner?.softCompactRatio && { softCompactRatio: fileRunner.softCompactRatio }),

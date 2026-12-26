@@ -218,6 +218,37 @@ export function classifyHostEvent(event: TraceEvent): ClassifiedAttentionEvent {
     };
   }
 
+  if (event.eventType === "integration.updated") {
+    const stage = (event.status ?? asString(payload["stage"]) ?? "UNKNOWN").toUpperCase();
+    const targetBranch = asString(payload["targetBranch"]);
+    const mergedCommit = asString(payload["mergedCommit"]);
+    const failureReason = asString(payload["failureReason"]);
+    const nextAction = asString(payload["nextAction"]);
+    const conflicts = Array.isArray(payload["conflictFiles"])
+      ? payload["conflictFiles"].filter((f): f is string => typeof f === "string")
+      : [];
+    const level: AttentionLevel = stage === "MERGING" ? "L1" : "L2";
+    const summary = formatPyramidSummary(
+      `Integration ${stage}${targetBranch ? ` (${targetBranch})` : ""}`,
+      [
+        taskId ? `task=${taskId}` : "",
+        mergedCommit ? `merged=${mergedCommit.slice(0, 12)}` : "",
+        conflicts.length > 0 ? `conflicts=${conflicts.join(",")}` : "",
+        failureReason ? `reason=${failureReason}` : "",
+      ],
+      nextAction ?? undefined,
+    );
+    return {
+      level,
+      kind: event.eventType,
+      taskId,
+      dispatchId,
+      dedupeKey: `integration.updated:${event.eventId}`,
+      summary,
+      payload,
+    };
+  }
+
   if (event.eventType === "error") {
     const msg = asString(payload["message"]) ?? asString(payload["error"]) ?? "Host error";
     return {

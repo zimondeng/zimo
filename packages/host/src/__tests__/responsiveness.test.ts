@@ -123,7 +123,7 @@ it("cancels a launch during git baseline without consuming approval or leaving g
     });
     const write = host.dispatchTask({
       schemaVersion, taskId, workspace, worker: "codex", role: "developer",
-      mode: "workspace-write", prompt: "edit", idempotencyKey: "write",
+      mode: "workspace-write", useWorktree: false, prompt: "edit", idempotencyKey: "write",
       approvalId: approval.approvalId, planVersion: approval.planVersion,
     });
     const pid = await waitForPid(pidFile);
@@ -162,7 +162,7 @@ it("aborts baseline git when the host closes", async () => {
     const { taskId } = await host.createTask({ schemaVersion, workspace, goal: "write" });
     const pending = host.dispatchTask({
       schemaVersion, taskId, workspace, worker: "codex", role: "developer",
-      mode: "workspace-write", prompt: "edit", idempotencyKey: "write",
+      mode: "workspace-write", useWorktree: false, prompt: "edit", idempotencyKey: "write",
     });
     const pid = await waitForPid(pidFile);
     const closed = await Promise.race([
@@ -208,7 +208,7 @@ it("joins a repeated dispatch during git baseline into one execution", async () 
     const { taskId } = await host.createTask({ schemaVersion, workspace, goal: "write" });
     const params = {
       schemaVersion, taskId, workspace, worker: "codex" as const, role: "developer" as const,
-      mode: "workspace-write" as const, prompt: "edit", idempotencyKey: "same",
+      mode: "workspace-write" as const, useWorktree: false, prompt: "edit", idempotencyKey: "same",
     };
     const first = host.dispatchTask(params);
     await waitForPid(pidFile);
@@ -305,7 +305,7 @@ it("does not publish file evidence or complete the task when final git status fa
     const { taskId } = await host.createTask({ schemaVersion, workspace, goal: "write" });
     await host.dispatchTask({
       schemaVersion, taskId, workspace, worker: "codex", role: "developer",
-      mode: "workspace-write", prompt: "edit", idempotencyKey: "write",
+      mode: "workspace-write", useWorktree: false, prompt: "edit", idempotencyKey: "write",
     });
     await host.waitForAllActive();
     const state = await host.invoke("query_task", { schemaVersion, taskId });
@@ -389,7 +389,7 @@ it.each(["cancel", "finish"])("keeps RPC responsive during Git checks (%s)", asy
   await host.dispatchTask({ ...params, taskId: reader.taskId, worker: "agy", role: "planner",
     mode: "read-only", idempotencyKey: "read" });
   const write = host.dispatchTask({ ...params, taskId: writer.taskId, worker: "codex",
-    role: "developer", mode: "workspace-write", idempotencyKey: "write" });
+    role: "developer", mode: "workspace-write", useWorktree: false, idempotencyKey: "write" });
   try {
     for (const phase of ["before", "after"]) {
       const deadline = Date.now() + 3000;
@@ -410,7 +410,7 @@ it.each(["cancel", "finish"])("keeps RPC responsive during Git checks (%s)", asy
         expect(state.executions[0]?.status).toBe("RUNNING");
         const conflict = await host.createTask(task);
         await expect(host.dispatchTask({ ...params, taskId: conflict.taskId, worker: "codex",
-          role: "developer", mode: "workspace-write", idempotencyKey: "conflict" }))
+          role: "developer", mode: "workspace-write", useWorktree: false, idempotencyKey: "conflict" }))
           .rejects.toMatchObject({ errorCode: "WORKSPACE_WRITE_CONFLICT" });
         const cancel = await host.invoke("cancel_task", { schemaVersion, taskId: reader.taskId });
         expect(cancel.status).toBe("CANCELLED");

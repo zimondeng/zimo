@@ -1,3 +1,4 @@
+import { initializeSearch, literalPattern, searchRows } from "@zimo/host/search";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -306,6 +307,7 @@ export class SuperagentSessionStore {
     this.db.exec("PRAGMA synchronous = NORMAL;");
     this.db.exec(RUNNER_SQLITE_DDL);
     this.runMigrations();
+    initializeSearch(this.db, "conversation_turns");
   }
 
   private runMigrations(): void {
@@ -758,27 +760,28 @@ export class SuperagentSessionStore {
     return row ? mapConversation(row) : null;
   }
 
-  listConversations(workspace?: string, limit = 20): StoredConversation[] {
+  listConversations(workspace?: string, limit = 20, query = ""): StoredConversation[] {
     const safeLimit = Math.max(1, Math.min(200, Math.round(limit)));
+    const clauses: string[] = [];
+    const args: string[] = [];
     if (workspace) {
-      const wsKey = normalizeWorkspaceKey(workspace);
-      const rows = this.db
-        .prepare(
-          `SELECT * FROM conversations
-           WHERE workspace = ?
-           ORDER BY updated_at DESC
-           LIMIT ?`,
-        )
-        .all(wsKey, safeLimit) as RawRow[];
-      return rows.map(mapConversation);
+      clauses.push("workspace = ?");
+      args.push(normalizeWorkspaceKey(workspace));
     }
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM conversations
-         ORDER BY updated_at DESC
-         LIMIT ?`,
-      )
-      .all(safeLimit) as RawRow[];
+    query = query.trim();
+    if (query) {
+      const search = searchRows(this.db, "conversation_turns", query);
+      const terms = query.split(/\s+/u);
+      const title = terms.map(() => "title LIKE ? ESCAPE '\\'").join(" AND ");
+      clauses.push(`((${title}) OR conversation_id IN (
+        SELECT conversation_id FROM conversation_turns JOIN (${search.sql}) ON rid=id
+      ))`);
+      args.push(...terms.map(literalPattern), ...search.args);
+    }
+    const rows = this.db.prepare(`
+      SELECT * FROM conversations
+      ${clauses.length ? "WHERE " + clauses.join(" AND ") : ""}
+      ORDER BY updated_at DESC LIMIT ?`).all(...args, safeLimit) as RawRow[];
     return rows.map(mapConversation);
   }
 

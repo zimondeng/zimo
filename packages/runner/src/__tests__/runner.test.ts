@@ -18,6 +18,7 @@ import {
   assertRunnerToolBoundary,
   buildRunnerTools,
   buildRunnerSystemPrompt,
+  buildSuperagentSystemPrompt,
   checkProxyEnvironment,
   createScriptedRunnerStreamFn,
   getLastToolResultJson,
@@ -602,6 +603,20 @@ function makeFakeHostClientOptions(
 }
 
 describe("Runner tool security boundary", () => {
+  it("keeps one delivery policy across modes and scopes background instructions to Superagent", () => {
+    const runner = buildRunnerSystemPrompt();
+    const interactive = buildSuperagentSystemPrompt({ defaultWorkspace: "/project" });
+    expect(buildRunnerSystemPrompt({ systemPrompt: interactive })).toBe(interactive);
+    for (const prompt of [runner, interactive]) {
+      expect(prompt.match(/## Own the outcome/g)).toHaveLength(1);
+      expect(prompt).toContain("WAITING_USER");
+      expect(prompt).toContain("read_result");
+      expect(prompt).toContain("deltaPrompt");
+    }
+    expect(runner).not.toContain("## Background coordination");
+    expect(interactive).toContain("## Background coordination");
+  });
+
   it("exports ONLY the exact 8 RUNNER_TOOL_METHODS and NEVER decide_approval", () => {
     const dummyClient = new HostClient({ privilegedCli: false });
     const tools = buildRunnerTools(dummyClient);
@@ -1592,6 +1607,8 @@ describe("zimo CLI (doctor, direct plan-then-code + approve + continue, trace)",
       readResult: async () => {
         throw new Error("unexpected");
       },
+      mergeAuthorize: async () => ({ authorizations: [] }),
+      mergeManage: async () => ({ integrations: [] }),
       ...unusedMemoryMethods,
       usageSummary: async () => ({
         generatedAt: new Date().toISOString(),
@@ -1817,6 +1834,8 @@ describe("zimo CLI (doctor, direct plan-then-code + approve + continue, trace)",
           backfilledCount: 1,
         };
       },
+      mergeAuthorize: async () => ({ authorizations: [] }),
+      mergeManage: async () => ({ integrations: [] }),
     });
 
     const invoke = async (args: string[]) => {
@@ -1919,6 +1938,8 @@ describe("P1-2: deterministic idempotency keys on tool replay", () => {
       messageWorker: async () => { throw new Error("unexpected"); },
       cancelTask: async () => { throw new Error("unexpected"); },
       readResult: async () => { throw new Error("unexpected"); },
+      mergeAuthorize: async () => ({ authorizations: [] }),
+      mergeManage: async () => ({ integrations: [] }),
       usageSummary: async () => { throw new Error("unexpected"); },
       waitForDispatch: async () => { throw new Error("unexpected"); },
       close: async () => {},

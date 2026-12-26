@@ -16,7 +16,9 @@ import {
   type SlashCommand,
   type Terminal,
 } from "@earendil-works/pi-tui";
-import type { LoadedZimoConfig } from "../config/config.js";
+import { RouteCategorySchema } from "@zimo/protocol";
+import { formatModelRoutes, type LoadedZimoConfig } from "../config/config.js";
+import { formatRecoveryLines, formatTaskPhase, formatTaskStatusLines } from "../cli/task-format.js";
 import type { HostRpcClient } from "../rpc/host-client.js";
 import type {
   ActiveWorkerSnapshot,
@@ -165,9 +167,10 @@ class ResizeCoalescingTui extends TuiMainScreen {
 
 const BUILTIN_SLASH_COMMANDS: readonly SlashCommand[] = [
   { name: "help", description: "Show commands and shortcuts" },
+  { name: "routes", description: "Edit model order and effort by task" },
   { name: "model", description: "Switch active LLM model (opens picker)" },
   { name: "fork", description: "Fork conversation from latest or earlier turn" },
-  { name: "sessions", description: "List & switch saved conversations" },
+  { name: "sessions", description: "Search & switch saved conversations", argumentHint: "[query]" },
   { name: "resume", description: "Resume conversation by ID", argumentHint: "<id>" },
   { name: "new", description: "Start a fresh conversation", argumentHint: "[title]" },
   { name: "skills", description: "List discovered SKILL.md skills (opens picker)" },
@@ -179,6 +182,9 @@ const BUILTIN_SLASH_COMMANDS: readonly SlashCommand[] = [
   { name: "workers", description: "List local worker CLI availability" },
   { name: "tasks", description: "List recent tasks from Host SQLite", argumentHint: "[runId]" },
   { name: "status", description: "Query task status details", argumentHint: "[taskId]" },
+  { name: "recovery", description: "Inspect restart recovery and pending/blocked merges" },
+  { name: "merge", description: "Inspect/authorize/process local merge queue", argumentHint: "[status|authorize|revoke|process|retry|cancel]" },
+  { name: "worktree", description: "List or remove managed task worktrees", argumentHint: "[list|remove <taskId>]" },
   { name: "inbox", description: "Show recent L2 outbox events" },
   { name: "usage", description: "Show ACP token & cost summary" },
   { name: "memory", description: "Search SQLite memory (L1/L2)", argumentHint: "<query>" },
@@ -579,19 +585,51 @@ export class ZimoTuiApp {
       this.appendSystemNotice(
         [
           "Commands:",
+          "  /routes                 Edit model routes by task",
           "  /model [id]             Switch active model (picker or direct ID)",
           "  /fork                   Fork current conversation from latest or earlier turn",
-          "  /sessions               List & switch saved conversations",
+          "  /sessions [query]       Search & switch saved conversations",
           "  /resume <id>            Resume conversation by ID",
           "  /new [title]            Start a fresh conversation",
           "  /skills                 List/activate SKILL.md skills (or /skill:<name>)",
           "  /extensions             List loaded extensions & load errors",
           "  /reload                 Reload skills & extensions from disk",
-          "  /workers /tasks /status /inbox /usage /memory <q> /brief",
+          "  /workers /tasks /status /merge /worktree /inbox /usage /memory <q> /brief",
           "  /context /compact /approve <id> [msg] /reject <id> [msg] /cancel <taskId>",
           "Shortcuts: Ctrl+P model · Alt+F fork · Ctrl+S sessions · Ctrl+O approval · Esc abort · Ctrl+C quit",
         ].join("\n"),
       );
+      return;
+    }
+
+    if (cmd === "routes") {
+      if (arg) {
+        try {
+          this.appendSystemNotice(this.superagent.setModelRoute(arg));
+        } catch (error) {
+          this.appendSystemNotice(style.red(String(error)));
+        }
+      } else {
+        const routes = this.superagent.getModelRoutes();
+        this.showPickerOverlay(new PickerOverlay({
+          title: "Model routes",
+          subtitle: "Select a task to edit. Enter saves. Use clear to restore defaults.",
+          items: RouteCategorySchema.options.map(category => ({
+            label: category, value: category,
+            description: routes[category]?.map(c => c.model + (c.effort ? ` (${c.effort})` : "")).join(" → ") ?? "Default",
+          })),
+          onSelect: item => {
+            this.closeOverlay();
+            const category = RouteCategorySchema.parse(item.value);
+            const choices = routes[category]?.map(c =>
+              `${c.worker}/${c.model}${c.effort ? "@" + c.effort : ""}`).join(" ");
+            this.appendSystemNotice("Enter candidates in order, e.g. agy/agy-neon@high codex/my-model@medium");
+            this.editor.setText(`/routes ${category} ${choices ?? ""}`);
+            this.tui.requestRender();
+          },
+          onCancel: () => this.closeOverlay(),
+        }));
+      }
       return;
     }
 
@@ -610,7 +648,7 @@ export class ZimoTuiApp {
     }
 
     if (cmd === "sessions") {
-      this.openSessionPicker();
+      this.openSessionPicker(arg);
       return;
     }
 
@@ -739,7 +777,7 @@ export class ZimoTuiApp {
           (w) =>
             `  ${w.name.padEnd(7)} available=${String(w.available).padEnd(5)} transport=${w.transport.padEnd(10)} auth=${w.authStatus} ver=${w.version ?? "n/a"}`,
         );
-        this.appendSystemNotice(`Workers:\n${lines.join("\n")}`);
+        this.appendSystemNotice(`Workers:\n${[...formatModelRoutes({ modelRoutes: this.superagent.getModelRoutes() }, workers), ...lines].join("\n")}`);
       } catch (err) {
         this.appendSystemNotice(style.red(err instanceof Error ? err.message : String(err)));
       }
@@ -753,9 +791,20 @@ export class ZimoTuiApp {
         if (tasks.length === 0) {
           this.appendSystemNotice("No tasks recorded yet.");
         } else {
+          const mergeRes = await this.hostClient.mergeManage({
+            action: "status",
+            ...(arg ? { runId: arg } : {}),
+          });
+          const latestInt = new Map<string, NonNullable<typeof mergeRes.integrations>[number]>();
+          for (const item of mergeRes.integrations ?? []) {
+            latestInt.set(item.taskId, item);
+          }
           this.appendSystemNotice(
             tasks
-              .map((t) => `  ${t.taskId} [${t.status}] v${t.planVersion} ${t.goal.slice(0, 64)}`)
+              .map(
+                (t) =>
+                  `  ${t.taskId} [${formatTaskPhase(t, latestInt.get(t.taskId) ?? null)}] v${t.planVersion} ${t.goal.slice(0, 64)}`,
+              )
               .join("\n"),
           );
         }
@@ -768,7 +817,114 @@ export class ZimoTuiApp {
     if (cmd === "status") {
       try {
         const res = await this.hostClient.queryTask(arg ? { taskId: arg } : {});
-        this.appendSystemNotice(JSON.stringify(res, null, 2));
+        this.appendSystemNotice(formatTaskStatusLines(res).join("\n"));
+      } catch (err) {
+        this.appendSystemNotice(style.red(err instanceof Error ? err.message : String(err)));
+      }
+      return;
+    }
+
+    if (cmd === "recovery") {
+      try {
+        const rec = await this.hostClient.recoveryStatus();
+        this.appendSystemNotice(formatRecoveryLines(rec).join("\n"));
+      } catch (err) {
+        this.appendSystemNotice(style.red(err instanceof Error ? err.message : String(err)));
+      }
+      return;
+    }
+
+    if (cmd === "merge") {
+      const parts = arg.split(/\s+/).filter(Boolean);
+      const action = parts[0] ?? "status";
+      const targetId = parts[1];
+      if (action === "authorize" || action === "revoke") {
+        const privClient = this.makePrivilegedClient();
+        try {
+          const res = await privClient.mergeAuthorize({
+            action: action === "authorize" ? "grant" : "revoke",
+            workspace: this.workspace,
+            ...(targetId ? { taskId: targetId } : {}),
+            ...(parts[2] ? { targetBranch: parts[2] } : {}),
+            authorizedBy: "cli-user",
+          });
+          if (action === "authorize" && res.authorization) {
+            this.appendSystemNotice(
+              `Authorized auto-merge ${res.authorization.authorizationId} (target=${res.authorization.targetBranch}, scope=${res.authorization.scope})`,
+            );
+          } else {
+            this.appendSystemNotice(`Revoked ${res.revokedCount ?? 0} merge authorization(s).`);
+          }
+        } catch (err) {
+          this.appendSystemNotice(style.red(err instanceof Error ? err.message : String(err)));
+        } finally {
+          await privClient.close();
+        }
+        return;
+      }
+      if (action !== "status" && action !== "process" && action !== "retry" && action !== "cancel") {
+        this.appendSystemNotice("Usage: /merge [status|authorize <taskId> [branch]|revoke [taskId]|process [taskId]|retry <taskId>|cancel <taskId>]");
+        return;
+      }
+      try {
+        const res = await this.hostClient.mergeManage({
+          action,
+          ...(targetId ? { taskId: targetId } : {}),
+          workspace: this.workspace,
+        });
+        const list = res.processed ?? res.integrations ?? [];
+        if (action === "cancel") {
+          this.appendSystemNotice(
+            `Merge cancel: cancelled=${String(res.cancelled)}${res.mergedCommit ? ` merged=${res.mergedCommit.slice(0, 12)}` : ""}${res.reason ? ` reason=${res.reason}` : ""}`,
+          );
+        } else if (list.length === 0) {
+          this.appendSystemNotice("No merge queue entries.");
+        } else {
+          this.appendSystemNotice(
+            list
+              .map(
+                (i) =>
+                  `  ${i.taskId} [${i.stage}] target=${i.targetBranch}${i.mergedCommit ? ` merged=${i.mergedCommit.slice(0, 12)}` : ""} cleanup=${i.cleanupStatus}${i.failureReason ? ` reason=${i.failureReason}` : ""}${i.nextAction ? ` · ${i.nextAction}` : ""}`,
+              )
+              .join("\n"),
+          );
+        }
+      } catch (err) {
+        this.appendSystemNotice(style.red(err instanceof Error ? err.message : String(err)));
+      }
+      return;
+    }
+
+    if (cmd === "worktree") {
+      const parts = arg.split(/\s+/).filter(Boolean);
+      const action = parts[0] ?? "list";
+      const taskId = parts[1];
+      if (action !== "list" && action !== "remove") {
+        this.appendSystemNotice("Usage: /worktree [list | remove <taskId>]");
+        return;
+      }
+      try {
+        const res = await this.hostClient.worktreeManage({
+          action,
+          ...(taskId ? { taskId } : {}),
+        });
+        if (action === "list") {
+          const list = res.worktrees ?? [];
+          this.appendSystemNotice(
+            list.length === 0
+              ? "No managed worktrees."
+              : list
+                  .map(
+                    (wt) =>
+                      `  ${wt.taskId}  ${wt.branch}${wt.targetBranch ? ` -> ${wt.targetBranch}` : ""}  cleanup=${wt.cleanupStatus ?? "PENDING"}  ${wt.effectiveWorkspace ?? wt.path}`,
+                  )
+                  .join("\n"),
+          );
+        } else {
+          this.appendSystemNotice(
+            `Worktree ${taskId}: removed=${String(res.removed)} reason=${res.reason ?? "unknown"}${res.dirtyPaths?.length ? ` dirty=[${res.dirtyPaths.join(", ")}]` : ""}`,
+          );
+        }
       } catch (err) {
         this.appendSystemNotice(style.red(err instanceof Error ? err.message : String(err)));
       }
@@ -952,8 +1108,12 @@ export class ZimoTuiApp {
     );
   }
 
-  openSessionPicker(): void {
-    const sessions = this.superagent.listConversations(30);
+  openSessionPicker(query = ""): void {
+    const sessions = this.superagent.listConversations(30, query);
+    if (query && !sessions.length) {
+      this.appendSystemNotice("No matching conversations in this workspace.");
+      return;
+    }
     const currentId = this.superagent.getConversation().conversationId;
     const items: SelectItem[] = sessions.map((s) => ({
       value: s.conversationId,
@@ -1096,7 +1256,8 @@ export class ZimoTuiApp {
           approval.approvalId,
           decision,
           undefined,
-          action === "approve-continue",
+          action === "approve-continue" || action === "approve-merge-continue",
+          action === "approve-merge-continue",
         );
       },
     });
@@ -1114,6 +1275,7 @@ export class ZimoTuiApp {
     decision: "APPROVED" | "REJECTED",
     comment: string | undefined,
     autoContinue: boolean,
+    authorizeAutoMerge = false,
   ): Promise<void> {
     const privClient = this.makePrivilegedClient();
     try {
@@ -1122,6 +1284,7 @@ export class ZimoTuiApp {
         decision,
         decidedBy: "cli-user",
         ...(comment ? { comment } : {}),
+        ...(authorizeAutoMerge && decision === "APPROVED" ? { authorizeAutoMerge: true } : {}),
       });
       this.resolvedApprovalIds.add(approvalId);
       const outcome = await this.superagent.handleApprovalDecision({
@@ -1134,7 +1297,7 @@ export class ZimoTuiApp {
       });
       this.syncWorkerPanel(this.superagent.getActiveWorkers());
       this.appendSystemNotice(
-        `Approval ${res.approvalId}: ${res.status} (task ${res.taskId} → ${res.taskStatus}, effect=${outcome.effect})`,
+        `Approval ${res.approvalId}: ${res.status} (task ${res.taskId} → ${res.taskStatus}${res.mergeAuthorization ? `, autoMerge=${res.mergeAuthorization.targetBranch}` : ""}, effect=${outcome.effect})`,
       );
     } catch (err) {
       this.appendSystemNotice(
@@ -1373,7 +1536,7 @@ export class ZimoTuiApp {
       : "";
 
     this.headerText.setText(
-      `${style.bold("Zimo Superagent")}  ${style.gray(this.workspace)}  ·  ${style.brightCyan(`${model.provider}/${model.model}`)}  ·  ${style.dim(`${conv.conversationId}${forkTag}`)}  ·  ${style.green("memory:on")}  ·  skills:${activeSkillsCount}/${skillsCount}  ext:${extCount}${extraBadges ? `  ${extraBadges}` : ""}`,
+      `${style.bold("Zimo Superagent")}  ${style.gray(this.workspace)}  ·  ${style.brightCyan(`${model.provider}/${model.model}${model.effort ? ` (${model.effort})` : ""}`)}  ·  ${style.dim(`${conv.conversationId}${forkTag}`)}  ·  ${style.green("memory:on")}  ·  skills:${activeSkillsCount}/${skillsCount}  ext:${extCount}${extraBadges ? `  ${extraBadges}` : ""}`,
     );
 
     const fillPct = Math.round(fill.fillRatio * 100);
@@ -1384,7 +1547,7 @@ export class ZimoTuiApp {
         : `ctx:${fillPct}%`;
 
     const footerRaw = style.dim(
-      `${model.provider}/${model.model} │ ${fillLabel} (0.6E) │ workers:${activeWorkers}${pendingApprovals > 0 ? style.brightYellow(` │ approvals:${pendingApprovals}`) : ""} │ Ctrl+P model · Alt+F fork · Ctrl+S sessions · Ctrl+O approve · Esc abort`,
+      `${model.provider}/${model.model}${model.effort ? ` (${model.effort})` : ""} │ ${fillLabel} (0.6E) │ workers:${activeWorkers}${pendingApprovals > 0 ? style.brightYellow(` │ approvals:${pendingApprovals}`) : ""} │ Ctrl+P model · Alt+F fork · Ctrl+S sessions · Ctrl+O approve · Esc abort`,
     );
     this.footerText = this.promptQueue.length
       ? `queued:${this.promptQueue.length} │ ${footerRaw}`

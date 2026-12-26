@@ -47,20 +47,22 @@ import {
 } from "../index.js";
 
 describe("@zimo/protocol schemas and framing", () => {
-  it("exports schema version 1 and all 22 RPC methods with proper privilege separation", () => {
+  it("exports schema version 1 and all 24 RPC methods with proper privilege separation", () => {
     expect(SCHEMA_VERSION).toBe(1);
-    expect(RpcMethodNameSchema.options).toHaveLength(22);
-    expect(Object.keys(RPC_METHOD_SCHEMAS)).toHaveLength(22);
+    expect(RpcMethodNameSchema.options).toHaveLength(24);
+    expect(Object.keys(RPC_METHOD_SCHEMAS)).toHaveLength(24);
 
-    // decide_approval, complete_task, recovery_status, worktree_manage, and usage_summary must NEVER be in RUNNER_TOOL_METHODS
+    // decide_approval, merge_authorize, merge_manage, complete_task, recovery_status, worktree_manage, and usage_summary must NEVER be in RUNNER_TOOL_METHODS
     expect(RUNNER_TOOL_METHODS).toHaveLength(8);
     expect(RUNNER_TOOL_METHODS).not.toContain("decide_approval");
+    expect(RUNNER_TOOL_METHODS).not.toContain("merge_authorize");
+    expect(RUNNER_TOOL_METHODS).not.toContain("merge_manage");
     expect(RUNNER_TOOL_METHODS).not.toContain("complete_task");
     expect(RUNNER_TOOL_METHODS).not.toContain("recovery_status");
     expect(RUNNER_TOOL_METHODS).not.toContain("worktree_manage");
     expect(RUNNER_TOOL_METHODS).not.toContain("usage_summary");
     expect(RUNNER_TOOL_METHODS.some((m) => m.startsWith("memory_"))).toBe(false);
-    expect(CLI_ONLY_RPC_METHODS).toEqual(["decide_approval"]);
+    expect(CLI_ONLY_RPC_METHODS).toEqual(["decide_approval", "merge_authorize"]);
   });
 
   it("requires note provenance and bounds memory queries and reads", () => {
@@ -272,7 +274,7 @@ describe("@zimo/protocol schemas and framing", () => {
   });
 
   it("validates TraceEventSchema and event notifications", () => {
-    expect(TraceEventTypeSchema.options).toHaveLength(11);
+    expect(TraceEventTypeSchema.options).toHaveLength(12);
 
     const event = TraceEventSchema.parse({
       schemaVersion: 1,

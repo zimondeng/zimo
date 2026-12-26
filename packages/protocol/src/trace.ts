@@ -14,6 +14,7 @@ export const TraceEventTypeSchema = z.enum([
   "worker.progress",
   "worker.finished",
   "artifact.registered",
+  "integration.updated",
   "error",
 ]);
 

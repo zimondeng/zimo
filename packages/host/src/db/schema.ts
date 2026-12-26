@@ -1,3 +1,4 @@
+import { initializeSearch } from "./search.js";
 import type { DatabaseSync } from "node:sqlite";
 
 export const HOST_SQLITE_PRAGMAS = `
@@ -8,9 +9,10 @@ PRAGMA foreign_keys = ON;
 `.trim();
 
 /**
- * Language-neutral 7-table SQLite DDL aligned with docs/p0-spec.md §4.1,
- * plus the `transport` and `host_pid` columns on `executions` for ACP tracking
- * and multi-process startup reconciliation safety.
+ * Language-neutral SQLite DDL aligned with docs/p0-spec.md §4.1 and
+ * docs/worktree-auto-merge-spec.md (11 core tables including task_worktrees,
+ * merge_authorizations, task_deliveries, and merge_queue), plus `transport`
+ * and `host_pid` columns on `executions`.
  */
 export const HOST_SQLITE_DDL = `
 CREATE TABLE IF NOT EXISTS runs (
@@ -36,6 +38,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   version           INTEGER NOT NULL DEFAULT 1,
   budget_json       TEXT,
   stop_reason       TEXT,
+  target_branch     TEXT,
+  integration_checks_json TEXT,
   created_at        TEXT NOT NULL,
   updated_at        TEXT NOT NULL
 );
@@ -128,8 +132,103 @@ CREATE TABLE IF NOT EXISTS task_acceptance (
   dispatch_id           TEXT REFERENCES executions(dispatch_id),
   plan_version          INTEGER NOT NULL DEFAULT 0,
   write_dispatch_id     TEXT,
+  head_commit           TEXT,
   recorded_at           TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS task_worktrees (
+  task_id               TEXT PRIMARY KEY REFERENCES tasks(task_id),
+  repo_root             TEXT NOT NULL,
+  repo_common_dir       TEXT NOT NULL,
+  relative_subdir       TEXT NOT NULL DEFAULT '',
+  target_branch         TEXT NOT NULL,
+  worktree_path         TEXT NOT NULL,
+  effective_workspace   TEXT NOT NULL,
+  branch                TEXT NOT NULL,
+  base_commit           TEXT NOT NULL,
+  baseline_json         TEXT,
+  baseline_snapshot_id  TEXT,
+  cleanup_status        TEXT NOT NULL DEFAULT 'PENDING',
+  cleanup_error         TEXT,
+  created_at            TEXT NOT NULL,
+  updated_at            TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS merge_authorizations (
+  authorization_id      TEXT PRIMARY KEY,
+  repo_common_dir       TEXT NOT NULL,
+  target_branch         TEXT NOT NULL,
+  scope                 TEXT NOT NULL,
+  run_id                TEXT,
+  allowed_task_ids_json TEXT NOT NULL DEFAULT '[]',
+  strategy              TEXT NOT NULL DEFAULT 'squash',
+  integration_checks_json TEXT NOT NULL DEFAULT '[]',
+  approval_id           TEXT REFERENCES approvals(approval_id),
+  authorized_by         TEXT NOT NULL,
+  active                INTEGER NOT NULL DEFAULT 1,
+  created_at            TEXT NOT NULL,
+  revoked_at            TEXT,
+  revoked_by            TEXT,
+  revoke_reason         TEXT
+);
+
+CREATE TABLE IF NOT EXISTS task_deliveries (
+  delivery_id           TEXT PRIMARY KEY,
+  task_id               TEXT NOT NULL REFERENCES tasks(task_id),
+  run_id                TEXT NOT NULL REFERENCES runs(run_id),
+  dispatch_id           TEXT,
+  plan_version          INTEGER NOT NULL DEFAULT 0,
+  repo_common_dir       TEXT NOT NULL,
+  repo_root             TEXT NOT NULL,
+  relative_subdir       TEXT NOT NULL DEFAULT '',
+  target_branch         TEXT NOT NULL,
+  worktree_branch       TEXT NOT NULL,
+  worktree_path         TEXT NOT NULL,
+  base_commit           TEXT NOT NULL,
+  head_commit           TEXT NOT NULL,
+  changed_files_json    TEXT NOT NULL DEFAULT '[]',
+  no_changes            INTEGER NOT NULL DEFAULT 0,
+  no_changes_reason     TEXT,
+  diff_artifact_id      TEXT REFERENCES artifacts(artifact_id),
+  evidence_artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+  created_at            TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS merge_queue (
+  queue_id              TEXT PRIMARY KEY,
+  task_id               TEXT NOT NULL REFERENCES tasks(task_id),
+  run_id                TEXT NOT NULL REFERENCES runs(run_id),
+  delivery_id           TEXT NOT NULL REFERENCES task_deliveries(delivery_id),
+  plan_version          INTEGER NOT NULL DEFAULT 0,
+  repo_common_dir       TEXT NOT NULL,
+  target_branch         TEXT NOT NULL,
+  worktree_branch       TEXT NOT NULL,
+  head_commit           TEXT NOT NULL,
+  strategy              TEXT NOT NULL DEFAULT 'squash',
+  stage                 TEXT NOT NULL,
+  authorization_id      TEXT REFERENCES merge_authorizations(authorization_id),
+  expected_target_commit TEXT,
+  candidate_commit      TEXT,
+  merged_commit         TEXT,
+  merge_intent_phase    TEXT NOT NULL DEFAULT 'NONE',
+  attempt               INTEGER NOT NULL DEFAULT 0,
+  max_attempts          INTEGER NOT NULL DEFAULT 3,
+  conflict_files_json   TEXT NOT NULL DEFAULT '[]',
+  failed_checks_json    TEXT NOT NULL DEFAULT '[]',
+  check_results_json    TEXT NOT NULL DEFAULT '[]',
+  failure_reason        TEXT,
+  next_action           TEXT,
+  cleanup_status        TEXT NOT NULL DEFAULT 'PENDING',
+  cleanup_error         TEXT,
+  enqueued_at           TEXT NOT NULL,
+  updated_at            TEXT NOT NULL,
+  UNIQUE(task_id, plan_version, head_commit, target_branch)
+);
+
+CREATE INDEX IF NOT EXISTS idx_merge_queue_repo_branch ON merge_queue(repo_common_dir, target_branch, stage, enqueued_at);
+CREATE INDEX IF NOT EXISTS idx_merge_queue_task_id ON merge_queue(task_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_task_deliveries_task_id ON task_deliveries(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_merge_auth_repo_branch ON merge_authorizations(repo_common_dir, target_branch, active);
 
 CREATE INDEX IF NOT EXISTS idx_tasks_run_id ON tasks(run_id);
 CREATE INDEX IF NOT EXISTS idx_task_acceptance_task_id ON task_acceptance(task_id, id);
@@ -198,51 +297,6 @@ CREATE INDEX IF NOT EXISTS idx_memory_notes_status ON memory_notes(status, categ
 CREATE INDEX IF NOT EXISTS idx_memory_profiles_expires_at ON memory_profiles(expires_at);
 `;
 
-function initializeFts(
-  db: DatabaseSync,
-  suffix: "u61" | "tri",
-  tokenizer: string,
-) {
-  db.exec("SAVEPOINT memory_fts");
-  try {
-    for (const table of ["memory_entries", "memory_notes"]) {
-      const name = `${table}_fts_${suffix}`;
-      const columns =
-        table === "memory_notes"
-          ? ["title", "body", "tags_json"]
-          : suffix === "u61"
-            ? ["title", "content", "kind", "workspace"]
-            : ["title", "content"];
-      const fields = columns.map((c, i) =>
-        table === "memory_entries" && i >= 2 ? c + " UNINDEXED" : c,
-      );
-      const exists = db
-        .prepare("SELECT 1 FROM sqlite_master WHERE name=?")
-        .get(name);
-      const insert = `INSERT INTO ${name}(rowid,${columns})
-        VALUES(new.seq,${columns.map((c) => "new." + c)});`;
-      const remove = `INSERT INTO ${name}(${name},rowid,${columns})
-        VALUES('delete',old.seq,${columns.map((c) => "old." + c)});`;
-      db.exec(`
-        CREATE VIRTUAL TABLE IF NOT EXISTS ${name} USING fts5(
-          ${fields}, content='${table}', content_rowid='seq', tokenize='${tokenizer}');
-        CREATE TRIGGER IF NOT EXISTS trg_${name}_ai AFTER INSERT ON ${table} BEGIN ${insert} END;
-        CREATE TRIGGER IF NOT EXISTS trg_${name}_ad AFTER DELETE ON ${table} BEGIN ${remove} END;
-      `);
-      if (table === "memory_notes") {
-        db.exec(`CREATE TRIGGER IF NOT EXISTS trg_${name}_au AFTER UPDATE ON ${table}
-          BEGIN ${remove} ${insert} END;`);
-      }
-      if (!exists) db.exec(`INSERT INTO ${name}(${name}) VALUES('rebuild')`);
-    }
-  } catch {
-    // Each tokenizer is optional. Never leave a partially installed trigger set.
-    db.exec("ROLLBACK TO memory_fts");
-  } finally {
-    db.exec("RELEASE memory_fts");
-  }
-}
-
 export function initializeHostSchema(db: DatabaseSync): void {
   db.exec("PRAGMA busy_timeout = 15000;");
   db.exec("PRAGMA foreign_keys = ON;");
@@ -257,18 +311,18 @@ export function initializeHostSchema(db: DatabaseSync): void {
 
   db.exec(HOST_SQLITE_DDL);
   db.exec(HOST_MEMORY_SQLITE_DDL);
-  initializeFts(db, "u61", "unicode61 remove_diacritics 2");
-  initializeFts(db, "tri", "trigram case_sensitive 0");
+  initializeSearch(db, "memory_entries");
+  initializeSearch(db, "memory_notes");
 
   // Forward-compatible migrations for existing state.sqlite files.
-  const columns = db.prepare("PRAGMA table_info(executions)").all() as Array<{
-    name?: unknown;
-  }>;
   for (const [table, additions] of Object.entries({
-    sessions: ["workspace TEXT", "role TEXT", "mode TEXT", "model TEXT", "transport TEXT",
+    sessions: ["target_json TEXT", "workspace TEXT", "role TEXT", "mode TEXT", "model TEXT", "transport TEXT",
       "memory_watermark TEXT", "last_used_at TEXT", "reuse_count INTEGER NOT NULL DEFAULT 0",
       "last_usage_snapshot_json TEXT"],
-    executions: ["session_reused INTEGER", "session_reuse_reason TEXT"],
+    executions: ["session_reused INTEGER", "session_reuse_reason TEXT",
+      "transport TEXT NOT NULL DEFAULT 'native-cli'", "host_pid INTEGER", "workspace TEXT"],
+    tasks: ["original_prompt TEXT", "budget_json TEXT", "stop_reason TEXT", "target_branch TEXT", "integration_checks_json TEXT"],
+    task_acceptance: ["head_commit TEXT"],
   })) {
     const existing = db.prepare(`PRAGMA table_info(${table})`).all();
     for (const column of additions) {
@@ -276,30 +330,5 @@ export function initializeHostSchema(db: DatabaseSync): void {
         db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
     }
   }
-  const hasTransport = columns.some((col) => col.name === "transport");
-  if (!hasTransport) {
-    db.exec(
-      "ALTER TABLE executions ADD COLUMN transport TEXT NOT NULL DEFAULT 'native-cli'",
-    );
-  }
-  const hasHostPid = columns.some((col) => col.name === "host_pid");
-  if (!hasHostPid) {
-    db.exec("ALTER TABLE executions ADD COLUMN host_pid INTEGER");
-  }
-  if (!columns.some((col) => col.name === "workspace")) {
-    db.exec("ALTER TABLE executions ADD COLUMN workspace TEXT");
-  }
-  const taskColumns = db.prepare("PRAGMA table_info(tasks)").all() as Array<{
-    name?: unknown;
-  }>;
-  const hasOriginalPrompt = taskColumns.some((col) => col.name === "original_prompt");
-  if (!hasOriginalPrompt) {
-    db.exec("ALTER TABLE tasks ADD COLUMN original_prompt TEXT");
-  }
-  if (!taskColumns.some((col) => col.name === "budget_json")) {
-    db.exec("ALTER TABLE tasks ADD COLUMN budget_json TEXT");
-  }
-  if (!taskColumns.some((col) => col.name === "stop_reason")) {
-    db.exec("ALTER TABLE tasks ADD COLUMN stop_reason TEXT");
-  }
+  db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_task_used ON sessions(task_id, last_used_at)");
 }

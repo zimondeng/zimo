@@ -1,22 +1,15 @@
-import { WorkerTransportAdapter } from "./worker-transport.js";
+import { BuiltinAcpAdapter } from "./worker-transport.js";
 import fs from "node:fs";
 import path from "node:path";
 import type {
-  AcpCapabilities,
-  AuthStatus,
   WorkerAdapter,
   WorkerDispatchRequest,
   WorkerHooks,
-  WorkerProbeResult,
   WorkerRole,
   WorkerRunHandle,
-  WorkerTransport,
 } from "@zimo/protocol";
-import { probeAcpAgent } from "./acp-client.js";
 import {
   extractUsageFromObject,
-  resolveExecutable,
-  runCommandCapture,
 } from "./process-utils.js";
 
 export interface AgyAdapterOptions {
@@ -34,6 +27,8 @@ export function buildAgyNativeArgs(
   req: WorkerDispatchRequest,
   defaultModel?: string,
 ): string[] {
+  const model = req.target?.model ?? defaultModel;
+  const effort = req.target?.effort;
   const args: string[] = [
     "--print",
     "--output-format",
@@ -44,9 +39,10 @@ export function buildAgyNativeArgs(
     "--add-dir",
     req.workspace,
   ];
-  if (defaultModel) {
-    args.push("--model", defaultModel);
+  if (model) {
+    args.push("--model", model);
   }
+  if (effort) args.push("--effort", effort);
   if (req.nativeSessionId) {
     args.push("--resume", req.nativeSessionId);
   }
@@ -96,7 +92,7 @@ function extractAgyStreamText(obj: Record<string, unknown>): string | null {
   return null;
 }
 
-export class AgyWorkerAdapter extends WorkerTransportAdapter implements WorkerAdapter {
+export class AgyWorkerAdapter extends BuiltinAcpAdapter implements WorkerAdapter {
   readonly name = "agy" as const;
   readonly defaultRoles: WorkerRole[] = ["planner", "reviewer", "researcher"];
 
@@ -104,102 +100,8 @@ export class AgyWorkerAdapter extends WorkerTransportAdapter implements WorkerAd
     super(options);
   }
 
-  private resolveBinary(): string | null {
-    const candidates = this.binaryOverride
-      ? [this.binaryOverride]
-      : process.platform === "win32"
-        ? ["agy.exe", "agy"]
-        : ["agy"];
-    return resolveExecutable(candidates);
-  }
-
-  async probe(): Promise<WorkerProbeResult> {
-    const binaryPath = this.resolveBinary();
-    if (!binaryPath) {
-      this.activeTransport = "native-cli";
-      return {
-        name: this.name,
-        available: false,
-        version: null,
-        authStatus: "unknown",
-        roles: [...this.defaultRoles],
-        supportsResume: false,
-        binaryPath: null,
-        transport: "native-cli",
-        reason: "agy binary not found on PATH",
-      };
-    }
-
-    const versionRes = await runCommandCapture(binaryPath, ["--version"], {
-      env: this.env,
-      timeoutMs: 8_000,
-    });
-    const versionText = (versionRes.stdout || versionRes.stderr).trim();
-    const version =
-      versionRes.exitCode === 0 && versionText.length > 0
-        ? versionText.split(/\r?\n/)[0]?.trim() ?? null
-        : null;
-    this.cachedVersion = version;
-
-    const modelsRes = await runCommandCapture(binaryPath, ["models"], {
-      env: this.env,
-      timeoutMs: 12_000,
-    });
-    const modelsOut = `${modelsRes.stdout}\n${modelsRes.stderr}`.trim();
-    let authStatus: AuthStatus = "unknown";
-    if (modelsRes.exitCode === 0 && modelsOut.length > 0) {
-      authStatus = "authenticated";
-    } else if (/login|unauth|not authenticated|sign in/i.test(modelsOut)) {
-      authStatus = "unauthenticated";
-    }
-
-    let acpCapabilities: AcpCapabilities | undefined;
-    let transport: WorkerTransport = "native-cli";
-    let supportsResume = true;
-    let reason: string | undefined;
-
-    if (this.preferAcp) {
-      const acpProbe = await probeAcpAgent({
-        command: binaryPath,
-        args: ["acp", "--stdio"],
-        env: this.env,
-        timeoutMs: 12_000,
-      });
-      if (acpProbe.ok) {
-        this.cachedAcpVerified = true;
-        transport = "acp";
-        acpCapabilities = acpProbe.capabilities;
-        supportsResume = Boolean(
-          acpProbe.capabilities?.resumeSession ||
-            acpProbe.capabilities?.loadSession,
-        );
-      } else {
-        this.cachedAcpVerified = false;
-        transport = "native-cli";
-        reason = `acp_unavailable_fallback_native_cli: ${acpProbe.error ?? "handshake failed"}`;
-      }
-    } else {
-      this.cachedAcpVerified = false;
-      transport = "native-cli";
-    }
-
-    this.activeTransport = transport;
-
-    return {
-      name: this.name,
-      available: version !== null && authStatus !== "unauthenticated",
-      version,
-      authStatus,
-      roles: [...this.defaultRoles],
-      supportsResume,
-      binaryPath,
-      transport,
-      acpCapabilities,
-      reason:
-        authStatus === "unauthenticated"
-          ? "agy is not authenticated"
-          : reason,
-    };
+  probe() {
+    return this.probeModels(["acp", "--stdio"], /login|unauth|not authenticated|sign in/i);
   }
 
   async dispatch(
@@ -212,7 +114,7 @@ export class AgyWorkerAdapter extends WorkerTransportAdapter implements WorkerAd
     }
 
     const realWorkspace = fs.realpathSync(path.resolve(req.workspace));
-    const useAcp = this.preferAcp && this.cachedAcpVerified !== false;
+    const useAcp = !req.target && this.preferAcp && this.cachedAcpVerified !== false;
 
     if (useAcp) {
       this.activeTransport = "acp";

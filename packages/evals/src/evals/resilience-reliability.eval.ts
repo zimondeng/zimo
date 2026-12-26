@@ -253,7 +253,7 @@ describe("Layer 4.5: Resilience, Timeout Flush, Trace Coalescing & Partial Paral
     }
   });
 
-  it("records structured ACP tool_call and tool_call_update activity even with zero text chunks", async () => {
+  it.each([1, 3, 12])("preserves all %i ACP tool lifecycles without text chunks", async (count) => {
     const root = makeTempDir("zimo-resil-acp-activity-");
     const zimoHome = path.join(root, "home");
     const workspace = path.join(root, "ws");
@@ -273,7 +273,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
     return send({ id, result: { sessionId: "act-sess-1" } });
   }
   if (method === "session/prompt") {
-    for (const toolCallId of ["tc-1", "tc-2", "tc-3"]) {
+    for (let i = 1; i <= ${count}; i++) {
+      const toolCallId = "tc-" + i;
       const update = data => send({ method: "session/update", params: { sessionId: "act-sess-1", update: data } });
       update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } });
       update({ sessionUpdate: "tool_call", toolCallId, title: "Inspect repo", status: "pending", kind: "read" });
@@ -337,10 +338,12 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
       const events = readTraceEvents(
         path.join(zimoHome, "logs", created.runId, "trace.jsonl"),
       );
-      const progressKinds = events
+      const activity = events
         .filter((e) => e.eventType === "worker.progress")
-        .map((e) => e.payload?.["kind"]);
-      expect(progressKinds).toEqual(["thought", ...Array(3).fill(["tool_call", "tool_call_update"]).flat()]);
+        .map((e) => [e.payload?.["kind"], e.payload?.["toolCallId"]]);
+      expect(activity).toEqual([["thought", null], ...Array.from({ length: count }, (_, i) =>
+        ["tool_call", "tool_call_update"].map(kind => [kind, "tc-" + (i + 1)]),
+      ).flat()]);
     } finally {
       await host.close();
     }

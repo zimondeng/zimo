@@ -33,6 +33,8 @@ import {
   initZimoConfig,
   loadZimoConfig,
   redactConfigForDisplay,
+  editModelRoute,
+  formatModelRoutes,
   removeZimoEnvKeys,
   resolveEffectiveZimoEnv,
   resolveZimoHome,
@@ -86,6 +88,11 @@ import {
   setAutoUpdateEnabled,
   type UpdateStatusReport,
 } from "../update/index.js";
+import {
+  formatRecoveryLines,
+  formatTaskPhase,
+  formatTaskStatusLines,
+} from "./task-format.js";
 import { VALUE_FLAGS, type ParsedArgs } from "./entry.js";
 
 export interface ZimoCliDependencies {
@@ -484,6 +491,27 @@ export async function runCommand(
         return await handleWorktree(
           makeHostClient,
           restArgs,
+          jsonOutput,
+          writeOut,
+          writeErr,
+        );
+
+      case "complete":
+        return await handleComplete(
+          makeHostClient,
+          restArgs,
+          parsed,
+          jsonOutput,
+          writeOut,
+          writeErr,
+        );
+
+      case "merge":
+        return await handleMerge(
+          makeHostClient,
+          restArgs,
+          parsed,
+          cwd,
           jsonOutput,
           writeOut,
           writeErr,
@@ -931,7 +959,7 @@ function handleInit(
   }
 
   const runnerSummary = redacted.runner.configured
-    ? `${redacted.runner.provider}/${redacted.runner.model}${redacted.runner.api ? ` [${redacted.runner.api}]` : ""}${redacted.runner.baseUrl ? ` @ ${redacted.runner.baseUrl}` : ""}${redacted.runner.contextWindow ? ` ctx=${redacted.runner.contextWindow}` : ""} (apiKeyEnv=${redacted.runner.apiKeyEnv}, apiKeyConfigured=${String(redacted.runner.apiKeyConfigured)})`
+    ? `${redacted.runner.provider}/${redacted.runner.model}${redacted.runner.effort ? ` (${redacted.runner.effort})` : ""}${redacted.runner.api ? ` [${redacted.runner.api}]` : ""}${redacted.runner.baseUrl ? ` @ ${redacted.runner.baseUrl}` : ""}${redacted.runner.contextWindow ? ` ctx=${redacted.runner.contextWindow}` : ""} (apiKeyEnv=${redacted.runner.apiKeyEnv}, apiKeyConfigured=${String(redacted.runner.apiKeyConfigured)})`
     : "not configured yet — run `zimo init --from-ccswitch --overwrite` or `zimo init --overwrite --provider <name> --model <id>`";
 
   const lines: string[] = [
@@ -1205,7 +1233,7 @@ async function handleDoctor(
     `  .env:              ${redacted.envFilePath} (${redacted.envFileExists ? "loaded" : "not present"})`,
     `  Runner LLM:        ${
       redacted.runner.configured
-        ? `${redacted.runner.provider}/${redacted.runner.model}${redacted.runner.api ? ` [${redacted.runner.api}]` : ""}${redacted.runner.baseUrl ? ` @ ${redacted.runner.baseUrl}` : ""}${redacted.runner.contextWindow ? ` ctx=${redacted.runner.contextWindow}` : ""} (apiKeyEnv=${redacted.runner.apiKeyEnv}, apiKeyConfigured=${String(redacted.runner.apiKeyConfigured)})`
+        ? `${redacted.runner.provider}/${redacted.runner.model}${redacted.runner.effort ? ` (${redacted.runner.effort})` : ""}${redacted.runner.api ? ` [${redacted.runner.api}]` : ""}${redacted.runner.baseUrl ? ` @ ${redacted.runner.baseUrl}` : ""}${redacted.runner.contextWindow ? ` ctx=${redacted.runner.contextWindow}` : ""} (apiKeyEnv=${redacted.runner.apiKeyEnv}, apiKeyConfigured=${String(redacted.runner.apiKeyConfigured)})`
         : "not configured (run `zimo init --from-ccswitch --overwrite`, `zimo init --provider <p> --model <m>`, set ZIMO_LLM_*, or use `zimo run --direct`)"
     }`,
     `  AllowedWorkspaces: ${
@@ -1250,7 +1278,7 @@ async function handleDoctor(
   );
 
   if (workers && workers.length > 0) {
-    lines.push("", "Workers:");
+    lines.push("", "Workers:", ...formatModelRoutes(loadedConfig.config, workers));
     for (const w of workers) {
       lines.push(
         `  - ${w.name.padEnd(7)} available=${String(w.available).padEnd(5)} transport=${w.transport.padEnd(10)} auth=${w.authStatus.padEnd(15)} resume=${String(w.supportsResume).padEnd(5)} version=${w.version ?? "n/a"}${w.reason ? ` (${w.reason})` : ""}`,
@@ -1282,17 +1310,7 @@ async function handleStatus(
         writeOut(`${JSON.stringify(recovery, null, 2)}\n`);
         return 0;
       }
-      writeOut(
-        [
-          "Zimo Recovery Audit",
-          `  Live external PIDs: ${recovery.liveExternalCount}`,
-          `  UNKNOWN executions: ${recovery.unknownExecutions.length}`,
-          `  Pending approvals:  ${recovery.pendingApprovals.length}`,
-          `  Approved unconsumed:${recovery.approvedUnconsumed.length}`,
-          `  Blocked tasks:      ${recovery.blockedTasks.length}`,
-          `  Cancelled tasks:    ${recovery.explicitlyCancelledTasks.length}`,
-        ].join("\n") + "\n",
-      );
+      writeOut(`${formatRecoveryLines(recovery).join("\n")}\n`);
       return 0;
     }
 
@@ -1308,40 +1326,7 @@ async function handleStatus(
     }
 
     if (result.task) {
-      const t = result.task;
-      const lines = [
-        `Task:      ${t.taskId} (run=${t.runId}${result.runStatus ? ` [${result.runStatus}]` : ""})`,
-        `Status:    ${t.status} (version=${t.version}, planVersion=${t.planVersion})${t.stopReason ? ` stopReason=${t.stopReason}` : ""}`,
-        `Workspace: ${t.workspace}`,
-        `Goal:      ${t.goal}`,
-      ];
-      if (result.budgetUsage) {
-        const b = result.budgetUsage;
-        lines.push(
-          `Budget:    attempts=${b.attempts}/${b.limits?.maxAttempts ?? "∞"} activeMs=${b.activeDurationMs} cost=${b.knownCostUsd !== null ? `$${b.knownCostUsd.toFixed(6)}` : "unknown"} noProgress=${b.consecutiveNoProgress}/${b.limits?.maxConsecutiveNoProgress ?? "∞"}`,
-        );
-      }
-      if (result.latestApproval) {
-        const a = result.latestApproval;
-        lines.push(
-          `Approval:  ${a.approvalId} status=${a.status} planVersion=${a.planVersion}${a.comment ? ` comment="${a.comment}"` : ""}`,
-        );
-      }
-      if (result.executions.length > 0) {
-        lines.push("Executions:");
-        for (const e of result.executions) {
-          lines.push(
-            `  - ${e.dispatchId} worker=${e.worker} role=${e.role} mode=${e.mode} status=${e.status} attempt=${e.attempt}`,
-          );
-        }
-      }
-      if (result.artifacts.length > 0) {
-        lines.push("Artifacts:");
-        for (const art of result.artifacts) {
-          lines.push(`  - ${art.artifactId} [${art.kind} v${art.version}] ${art.locator}`);
-        }
-      }
-      writeOut(`${lines.join("\n")}\n`);
+      writeOut(`${formatTaskStatusLines(result).join("\n")}\n`);
       return 0;
     }
 
@@ -1350,10 +1335,19 @@ async function handleStatus(
       writeOut("No tasks found.\n");
       return 0;
     }
+    const mergeStatus = await client.mergeManage({
+      action: "status",
+      ...(runId ? { runId } : {}),
+    });
+    const latestIntByTask = new Map<string, NonNullable<typeof mergeStatus.integrations>[number]>();
+    for (const item of mergeStatus.integrations ?? []) {
+      latestIntByTask.set(item.taskId, item);
+    }
     const lines = ["Tasks:"];
     for (const t of tasks) {
+      const phase = formatTaskPhase(t, latestIntByTask.get(t.taskId) ?? null);
       lines.push(
-        `  - ${t.taskId} [${t.status}] planV=${t.planVersion} run=${t.runId} goal="${t.goal}"`,
+        `  - ${t.taskId} [${phase}] planV=${t.planVersion} run=${t.runId} goal="${t.goal}"`,
       );
     }
     writeOut(`${lines.join("\n")}\n`);
@@ -1391,6 +1385,12 @@ async function handleDecision(
     nextStatusRaw === "READY" || nextStatusRaw === "BLOCKED"
       ? nextStatusRaw
       : undefined;
+  const authorizeAutoMerge = parsed.booleans.has("authorize-merge");
+  const targetBranch = getFlag(parsed, "target-branch");
+  const mergeScopeRaw = getFlag(parsed, "merge-scope");
+  const mergeScope =
+    mergeScopeRaw === "task" || mergeScopeRaw === "run" ? mergeScopeRaw : undefined;
+  const mergeTaskIds = getFlagAll(parsed, "merge-task");
 
   // Privileged CLI Host session ONLY for explicit human CLI approval/rejection!
   const client = makeHostClient(true);
@@ -1405,6 +1405,10 @@ async function handleDecision(
       decidedBy: "cli-user",
       ...(comment ? { comment } : {}),
       ...(nextTaskStatus ? { nextTaskStatus } : {}),
+      ...(authorizeAutoMerge ? { authorizeAutoMerge: true } : {}),
+      ...(targetBranch ? { targetBranch } : {}),
+      ...(mergeScope ? { mergeScope } : {}),
+      ...(mergeTaskIds.length > 0 ? { mergeTaskIds } : {}),
     });
 
     if (jsonOutput) {
@@ -1416,6 +1420,11 @@ async function handleDecision(
           `  Task:        ${result.taskId} -> ${result.taskStatus}`,
           `  PlanVersion: v${result.planVersion}`,
           ...(result.comment ? [`  Comment:     ${result.comment}`] : []),
+          ...(result.mergeAuthorization
+            ? [
+                `  AutoMerge:   ${result.mergeAuthorization.authorizationId} (target=${result.mergeAuthorization.targetBranch}, scope=${result.mergeAuthorization.scope})`,
+              ]
+            : []),
           ...(result.status === "APPROVED"
             ? [
                 `  Next step:   zimo run --direct --continue-task ${result.taskId} --approval ${result.approvalId} --workspace <dir>`,
@@ -1423,6 +1432,170 @@ async function handleDecision(
             : []),
         ].join("\n") + "\n",
       );
+    }
+    return 0;
+  } finally {
+    await client.close();
+  }
+}
+
+async function handleComplete(
+  makeHostClient: (privilegedCli: boolean) => HostRpcClient,
+  restArgs: readonly string[],
+  parsed: ParsedArgs,
+  jsonOutput: boolean,
+  writeOut: (s: string) => void,
+  writeErr: (s: string) => void,
+): Promise<number> {
+  const taskId = restArgs[0] ?? getFlag(parsed, "task");
+  if (!taskId) {
+    writeErr(
+      'Usage: zimo complete <taskId> [--criterion <c>] [--evidence-artifact <id>] [--evidence-summary <s>] [--dispatch <id>] [--no-changes-reason "..."] [--no-auto-merge] [--json]\n',
+    );
+    return 2;
+  }
+  const criteria = getFlagAll(parsed, "criterion");
+  const evidenceArtifacts = getFlagAll(parsed, "evidence-artifact");
+  const evidenceSummaries = getFlagAll(parsed, "evidence-summary");
+  const dispatchId = getFlag(parsed, "dispatch");
+  const noChangesReason = getFlag(parsed, "no-changes-reason");
+  const autoProcessMerge = !parsed.booleans.has("no-auto-merge");
+
+  const checks = criteria.map((criterion, idx) => {
+    const evidenceArtifactId = evidenceArtifacts[idx] ?? evidenceArtifacts[0];
+    const evidenceSummary = evidenceSummaries[idx] ?? evidenceSummaries[0];
+    return {
+      criterion,
+      passed: true,
+      ...(evidenceArtifactId ? { evidenceArtifactId } : {}),
+      ...(evidenceSummary ? { evidenceSummary } : {}),
+      ...(dispatchId ? { dispatchId } : {}),
+      verifiedBy: "cli-user",
+    };
+  });
+
+  const client = makeHostClient(false);
+  try {
+    const res = await client.completeTask({
+      taskId,
+      checks,
+      ...(noChangesReason ? { noChangesReason } : {}),
+      autoProcessMerge,
+    });
+    if (jsonOutput) {
+      writeOut(`${JSON.stringify(res, null, 2)}\n`);
+    } else {
+      const lines = [
+        `Task ${res.taskId}: status=${res.taskStatus} completed=${String(res.completed)}${res.integrationStage ? ` integration=${res.integrationStage}` : ""}${res.mergedCommit ? ` merged=${res.mergedCommit.slice(0, 12)}` : ""}`,
+        ...(res.deliveryId ? [`  Delivery: ${res.deliveryId}`] : []),
+        ...(res.reason ? [`  Reason:   ${res.reason}`] : []),
+        ...(res.missingCriteria.length > 0 ? [`  Missing:  ${res.missingCriteria.join(", ")}`] : []),
+        ...(res.failedCriteria.length > 0 ? [`  Failed:   ${res.failedCriteria.join(", ")}`] : []),
+        ...(res.integration?.conflictFiles?.length ? [`  Conflicts:${res.integration.conflictFiles.join(", ")}`] : []),
+        ...(res.integration?.nextAction ? [`  Next:     ${res.integration.nextAction}`] : []),
+      ];
+      writeOut(`${lines.join("\n")}\n`);
+    }
+    if (res.completed || res.integrationStage === "MERGE_PENDING" || res.integrationStage === "AWAITING_AUTH") {
+      return 0;
+    }
+    return 1;
+  } finally {
+    await client.close();
+  }
+}
+
+async function handleMerge(
+  makeHostClient: (privilegedCli: boolean) => HostRpcClient,
+  restArgs: readonly string[],
+  parsed: ParsedArgs,
+  cwd: () => string,
+  jsonOutput: boolean,
+  writeOut: (s: string) => void,
+  writeErr: (s: string) => void,
+): Promise<number> {
+  const action = restArgs[0] ?? "status";
+  const taskId = getFlag(parsed, "task") ?? (action === "cancel" || action === "retry" ? restArgs[1] : undefined);
+  const runId = getFlag(parsed, "run");
+  const wsFlag = getFlag(parsed, "workspace");
+  const workspace = wsFlag ? path.resolve(wsFlag) : undefined;
+  const targetBranch = getFlag(parsed, "target-branch");
+  const reason = getFlag(parsed, "reason");
+
+  if (action === "authorize" || action === "revoke") {
+    const client = makeHostClient(true);
+    try {
+      const scopeRaw = getFlag(parsed, "scope") ?? getFlag(parsed, "merge-scope");
+      const scope = scopeRaw === "task" || scopeRaw === "run" ? scopeRaw : undefined;
+      const taskIds = getFlagAll(parsed, "merge-task");
+      const authorizationId = getFlag(parsed, "authorization-id");
+      const res = await client.mergeAuthorize({
+        action: action === "authorize" ? "grant" : "revoke",
+        ...(workspace ? { workspace } : action === "authorize" && !taskId ? { workspace: cwd() } : {}),
+        ...(targetBranch ? { targetBranch } : {}),
+        ...(scope ? { scope } : {}),
+        ...(taskId ? { taskId } : {}),
+        ...(taskIds.length > 0 ? { taskIds } : {}),
+        ...(runId ? { runId } : {}),
+        ...(authorizationId ? { authorizationId } : {}),
+        ...(reason ? { reason } : {}),
+        authorizedBy: "cli-user",
+      });
+      if (jsonOutput) {
+        writeOut(`${JSON.stringify(res, null, 2)}\n`);
+      } else if (action === "authorize" && res.authorization) {
+        const a = res.authorization;
+        writeOut(
+          `Authorized auto-merge ${a.authorizationId}: target=${a.targetBranch} scope=${a.scope} run=${a.runId ?? "-"} tasks=[${a.allowedTaskIds.join(", ")}]\n`,
+        );
+      } else {
+        writeOut(`Revoked ${res.revokedCount ?? 0} merge authorization(s).\n`);
+      }
+      return 0;
+    } finally {
+      await client.close();
+    }
+  }
+
+  if (action !== "status" && action !== "process" && action !== "retry" && action !== "cancel") {
+    writeErr("Usage: zimo merge status | authorize | revoke | process | retry | cancel [--task <id>] [--run <id>] [--workspace <dir>] [--target-branch <branch>] [--json]\n");
+    return 2;
+  }
+
+  const client = makeHostClient(false);
+  try {
+    const res = await client.mergeManage({
+      action,
+      ...(taskId ? { taskId } : {}),
+      ...(runId ? { runId } : {}),
+      ...(workspace ? { workspace } : {}),
+      ...(targetBranch ? { targetBranch } : {}),
+      ...(reason ? { reason } : {}),
+      ...(parsed.booleans.has("retry-cleanup") ? { retryCleanup: true } : {}),
+    });
+    if (jsonOutput) {
+      writeOut(`${JSON.stringify(res, null, 2)}\n`);
+    } else {
+      const list = res.processed ?? res.integrations ?? [];
+      if (action === "cancel") {
+        writeOut(
+          `Merge cancel: cancelled=${String(res.cancelled)}${res.mergedCommit ? ` merged=${res.mergedCommit.slice(0, 12)}` : ""}${res.reason ? ` reason=${res.reason}` : ""}\n`,
+        );
+      } else if (list.length === 0) {
+        writeOut("No merge queue entries.\n");
+      } else {
+        for (const item of list) {
+          writeOut(
+            `  ${item.taskId}  ${item.stage}  target=${item.targetBranch}${item.mergedCommit ? `  merged=${item.mergedCommit.slice(0, 12)}` : ""}  cleanup=${item.cleanupStatus}${item.failureReason ? `  reason=${item.failureReason}` : ""}${item.nextAction ? `  next="${item.nextAction}"` : ""}\n`,
+          );
+        }
+      }
+    }
+    if (action === "retry" || action === "process") {
+      const failed = (res.processed ?? []).some(
+        (i) => i.stage === "BLOCKED" || i.stage === "REWORK",
+      );
+      return failed ? 1 : 0;
     }
     return 0;
   } finally {
@@ -1463,7 +1636,9 @@ async function handleWorktree(
         writeOut("No managed worktrees.\n");
       } else {
         for (const wt of list) {
-          writeOut(`  ${wt.taskId}  ${wt.branch}  ${wt.path}\n`);
+          writeOut(
+            `  ${wt.taskId}  ${wt.branch}${wt.targetBranch ? ` -> ${wt.targetBranch}` : ""}  cleanup=${wt.cleanupStatus ?? "PENDING"}  ${wt.effectiveWorkspace ?? wt.path}${wt.cleanupError ? `  err=${wt.cleanupError}` : ""}\n`,
+          );
         }
       }
       return 0;
@@ -1533,6 +1708,28 @@ async function handleRun(
   const workspace = path.resolve(getFlag(parsed, "workspace") ?? cwd());
   const noPlan = parsed.booleans.has("no-plan");
   const direct = parsed.booleans.has("direct");
+  const useWorktree = parsed.booleans.has("no-worktree")
+    ? false
+    : parsed.booleans.has("worktree")
+      ? true
+      : undefined;
+  const targetBranch = getFlag(parsed, "target-branch");
+  const includeBaselineDrafts = parsed.booleans.has("include-drafts") ? true : undefined;
+  const dependsOn = getFlagAll(parsed, "depends-on");
+  const queueOnConflict = parsed.booleans.has("queue-on-conflict") ? true : undefined;
+  const priorityRaw = getFlag(parsed, "priority");
+  const priority = priorityRaw !== undefined ? Number.parseInt(priorityRaw, 10) : undefined;
+  const rawCandidate = getFlag(parsed, "candidate");
+  const candidate = rawCandidate === undefined ? undefined : Number(rawCandidate);
+  if (candidate !== undefined && (!Number.isSafeInteger(candidate) || candidate < 1)) {
+    writeErr("Expected a positive --candidate number.\n");
+    return 2;
+  }
+  const complexity = getFlag(parsed, "complexity");
+  if (complexity !== undefined && complexity !== "simple" && complexity !== "complex") {
+    writeErr("Expected --complexity simple|complex.\n");
+    return 2;
+  }
   const workerRaw = getFlag(parsed, "worker");
   const roleRaw = getFlag(parsed, "role");
   const workflowRaw = getFlag(parsed, "workflow");
@@ -1625,6 +1822,9 @@ async function handleRun(
     const client = makeHostClient(false);
     try {
       const result = await runParallelDirectWorkflow(client, {
+        candidate,
+        modelRoutes: loadedConfig.config.modelRoutes,
+        complexity,
         workspace: baseWorkspace,
         ...(rawSpec.goal ? { goal: rawSpec.goal } : {}),
         branches,
@@ -1652,7 +1852,7 @@ async function handleRun(
 
   if (!prompt && !continueTaskId) {
     writeErr(
-      'Usage: zimo run "<prompt>" --workspace <dir> [--no-plan] [--worker <name>] [--role <role>] [--prompt-file <path>] [--workflow <plan-then-code|single|parallel>] [--direct] [--json]\n',
+      'Usage: zimo run "<prompt>" --workspace <dir> [--no-plan] [--worker <name>] [--role <role>] [--complexity simple|complex] [--candidate <n>] [--prompt-file <path>] [--workflow <plan-then-code|single|parallel>] [--direct] [--json]\n',
     );
     return 2;
   }
@@ -1677,6 +1877,9 @@ async function handleRun(
   try {
     if (useDirect) {
       const result = await runDirectTask(client, {
+        candidate,
+        modelRoutes: loadedConfig.config.modelRoutes,
+        complexity,
         ...(prompt ? { prompt } : {}),
         workspace,
         ...(worker ? { worker } : {}),
@@ -1690,6 +1893,12 @@ async function handleRun(
           : {}),
         ...(continueTaskId ? { continueTaskId } : {}),
         ...(approvalId ? { approvalId } : {}),
+        ...(useWorktree !== undefined ? { useWorktree } : {}),
+        ...(targetBranch ? { targetBranch } : {}),
+        ...(includeBaselineDrafts !== undefined ? { includeBaselineDrafts } : {}),
+        ...(dependsOn.length > 0 ? { dependsOn } : {}),
+        ...(queueOnConflict !== undefined ? { queueOnConflict } : {}),
+        ...(priority !== undefined && !Number.isNaN(priority) ? { priority } : {}),
       });
 
       if (jsonOutput) {
@@ -1712,6 +1921,8 @@ async function handleRun(
       ...(noPlan
         ? ["Planning preference: --no-plan (skip planning approval gate if appropriate)."]
         : ["Planning preference: Plan first and freeze via request_approval before workspace-write implementation."]),
+      ...(candidate ? [`Requested model route candidate: ${candidate}`] : []),
+      ...(complexity ? [`Developer complexity: ${complexity}`] : []),
       ...(worker ? [`Requested worker: ${worker}`] : []),
       ...(role ? [`Requested role: ${role}`] : []),
       ...(constraints.length > 0
@@ -1764,6 +1975,7 @@ function formatDirectResult(
     `Status:   ${result.status}`,
     ...(result.runId ? [`RunId:    ${result.runId}`] : []),
     ...(result.taskId ? [`TaskId:   ${result.taskId}`] : []),
+    ...(result.target ? [`Target:   ${result.target.model} (${result.target.effort ?? "default"})`] : []),
     ...(result.workerUsed
       ? [`Worker:   ${result.workerUsed} (${result.roleUsed ?? "unknown"})`]
       : []),
@@ -1771,6 +1983,16 @@ function formatDirectResult(
 
   if (result.fallbackNotice) {
     lines.push(`Notice:   ${result.fallbackNotice}`);
+  }
+  if (result.worktreePath) {
+    lines.push(
+      `Worktree: ${result.worktreePath} (branch=${result.worktreeBranch ?? "n/a"}, target=${result.targetBranch ?? "n/a"}, base=${result.baseCommit?.slice(0, 12) ?? "n/a"})`,
+    );
+  }
+  if (result.baseline?.warnings?.length) {
+    for (const w of result.baseline.warnings) {
+      lines.push(`Baseline: ${w}`);
+    }
   }
 
   if (result.approval) {
@@ -1824,7 +2046,7 @@ function formatParallelResult(
 
   for (const branch of result.branches) {
     lines.push(
-      `  - ${branch.id}: ${branch.status} (${branch.workerUsed ?? "none"}/${branch.roleUsed}, ${branch.durationMs}ms, taskId=${branch.taskId || "none"}, dispatchId=${branch.dispatchId ?? "none"})`,
+      `  - ${branch.id}: ${branch.status} (${branch.workerUsed ?? "none"}/${branch.roleUsed}${branch.target ? ` ${branch.target.model}@${branch.target.effort ?? "default"}` : ""}, ${branch.durationMs}ms, taskId=${branch.taskId || "none"}, dispatchId=${branch.dispatchId ?? "none"})`,
     );
     if (branch.error) {
       lines.push(`    error: ${branch.error}`);
@@ -1835,7 +2057,7 @@ function formatParallelResult(
     const s = result.synthesis;
     lines.push(
       "",
-      `Synthesis: ${s.status} (${s.workerUsed ?? "none"}/${s.roleUsed}, ${s.durationMs}ms, taskId=${s.taskId || "none"}, dispatchId=${s.dispatchId ?? "none"})`,
+      `Synthesis: ${s.status} (${s.workerUsed ?? "none"}/${s.roleUsed}${s.target ? ` ${s.target.model}@${s.target.effort ?? "default"}` : ""}, ${s.durationMs}ms, taskId=${s.taskId || "none"}, dispatchId=${s.dispatchId ?? "none"})`,
     );
     if (s.executionResult?.outputText) {
       lines.push("", s.executionResult.outputText);
@@ -2009,7 +2231,7 @@ async function handleChat(
     const r = sessionConfig.runner!;
     bannerLines.push(
       `  Session: ${conv.conversationId} (${superagent.resumed ? "resumed" : "new"})`,
-      `  LLM:     ${r.provider}/${r.model}${r.api ? ` [${r.api}]` : ""} ctx=${fill.contextWindow} fill=${Math.round(fill.fillRatio * 100)}%`,
+      `  LLM:     ${r.provider}/${r.model}${r.effort ? ` (${r.effort})` : ""}${r.api ? ` [${r.api}]` : ""} ctx=${fill.contextWindow} fill=${Math.round(fill.fillRatio * 100)}%`,
       `  Tools:   ${superagent.getToolNames().length} (8 orchestration + 4 read-only memory recall + ${superagent.getExtensions().tools.length} ext) | skills=${superagent.getSkills().length}`,
     );
   } else {
@@ -2071,6 +2293,7 @@ async function handleChat(
         writeOut(
           [
             "Slash commands:",
+            "  /routes [category worker/model@effort ... | clear]  View or edit routing",
             "  /workers                     List local worker availability",
             "  /tasks [runId]               List recent tasks from Host SQLite",
             "  /status [taskId]             Query task status details",
@@ -2081,7 +2304,7 @@ async function handleChat(
             "  /compact                     Compact older turns into a checkpoint now",
             "  /new [title]                 Start a fresh 1-on-1 conversation",
             "  /fork [title]                Fork current conversation into a new branch",
-            "  /sessions                    List saved 1-on-1 conversations",
+            "  /sessions [query]            List or search saved conversations",
             "  /resume <conversationId>     Switch to a saved conversation",
             "  /model [id]                  List or switch active LLM model",
             "  /skills                      List discovered SKILL.md skills",
@@ -2101,9 +2324,23 @@ async function handleChat(
         continue;
       }
 
+      if (trimmed === "/routes" || trimmed.startsWith("/routes ")) {
+        const arg = trimmed.slice(7).trim();
+        try {
+          const summary = arg
+            ? (superagent ? superagent.setModelRoute(arg) : editModelRoute(sessionConfig, arg))
+            : formatModelRoutes(superagent ? { modelRoutes: superagent.getModelRoutes() } : sessionConfig.config).join("\n");
+          writeOut((summary || "Using default worker routing.") + "\n");
+        } catch (error) {
+          writeErr(String(error) + "\n");
+        }
+        continue;
+      }
+
       if (trimmed === "/workers") {
         try {
           const { workers } = await client.listWorkers();
+          for (const line of formatModelRoutes(superagent ? { modelRoutes: superagent.getModelRoutes() } : sessionConfig.config, workers)) writeOut(line + "\n");
           for (const w of workers) {
             writeOut(
               `  ${w.name.padEnd(7)} available=${String(w.available).padEnd(5)} transport=${w.transport.padEnd(10)} auth=${w.authStatus} version=${w.version ?? "n/a"}\n`,
@@ -2378,13 +2615,15 @@ async function handleChat(
         continue;
       }
 
-      if (trimmed === "/sessions") {
+      if (/^\/sessions(?:\s|$)/.test(trimmed)) {
         if (!superagent) {
           writeErr("Superagent session not active (configure Runner LLM first).\n");
           continue;
         }
         const currentId = superagent.getConversation().conversationId;
-        const sessions = superagent.listConversations(20);
+        const query = trimmed.slice("/sessions".length).trim();
+        const sessions = superagent.listConversations(20, query);
+        if (query && !sessions.length) writeOut("No matching conversations in this workspace.\n");
         for (const s of sessions) {
           writeOut(
             `  ${s.conversationId}${s.conversationId === currentId ? " *active*" : ""} updated=${s.updatedAt} title=${s.title ?? "(untitled)"}\n`,
@@ -2764,7 +3003,7 @@ function formatUsageSummaryTable(res: UsageSummaryResult): string {
           ? `${u.qualityScore.toFixed(1)}${u.qualityGrade ? `/${u.qualityGrade}` : ""}`
           : "-";
       lines.push(
-        `  - ${item.dispatchId.slice(0, 14)} ${item.worker.padEnd(6)} ${item.transport.padEnd(10)} ${item.status.padEnd(9)} in=${formatNumOrDash(u?.inputTokens).padEnd(8)} out=${formatNumOrDash(u?.outputTokens).padEnd(6)} cacheR=${formatNumOrDash(u?.cacheReadTokens).padEnd(8)} cost=${costStr.padEnd(12)} q=${qStr.padEnd(7)} ${item.model ?? ""}`.trimEnd(),
+        `  - ${item.dispatchId.slice(0, 14)} ${item.worker.padEnd(6)} ${item.transport.padEnd(10)} ${item.status.padEnd(9)} in=${formatNumOrDash(u?.inputTokens).padEnd(8)} out=${formatNumOrDash(u?.outputTokens).padEnd(6)} cacheR=${formatNumOrDash(u?.cacheReadTokens).padEnd(8)} cost=${costStr.padEnd(12)} q=${qStr.padEnd(7)} ms=${item.durationMs ?? "-"} model=${item.model ?? "-"}${item.target ? ` requested=${item.target.model}@${item.target.effort ?? "default"}` : ""}`.trimEnd(),
       );
     }
   }

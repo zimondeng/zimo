@@ -22,13 +22,8 @@ export interface RecoverySummary {
  * mutating tasks, retrying writes, or consuming approvals.
  */
 export function inspectRecoveryState(db: HostDatabase): RecoverySummary {
-  const tasks = db.listTasks({ limit: 500 });
+  const { tasks, approvals, unknownExecutions } = db.listRecoveryRecords();
   const liveExternalExecutions: ExecutionRecord[] = [];
-  const unknownExecutions: ExecutionRecord[] = [];
-  const pendingApprovals: ApprovalRecord[] = [];
-  const approvedUnconsumed: ApprovalRecord[] = [];
-  const explicitlyCancelledTasks: TaskRecord[] = [];
-  const blockedTasks: TaskRecord[] = [];
 
   for (const exec of db.listInFlightExecutions()) {
     if (
@@ -40,34 +35,12 @@ export function inspectRecoveryState(db: HostDatabase): RecoverySummary {
     }
   }
 
-  for (const task of tasks) {
-    if (task.status === "CANCELLED") {
-      explicitlyCancelledTasks.push(task);
-    } else if (task.status === "BLOCKED") {
-      blockedTasks.push(task);
-    }
-
-    for (const exec of db.listExecutionsByTask(task.taskId)) {
-      if (exec.status === "UNKNOWN") {
-        unknownExecutions.push(exec);
-      }
-    }
-
-    for (const apr of db.listApprovalsByTask(task.taskId)) {
-      if (apr.status === "PENDING") {
-        pendingApprovals.push(apr);
-      } else if (apr.status === "APPROVED") {
-        approvedUnconsumed.push(apr);
-      }
-    }
-  }
-
   return {
     liveExternalExecutions,
     unknownExecutions,
-    pendingApprovals,
-    approvedUnconsumed,
-    explicitlyCancelledTasks,
-    blockedTasks,
+    pendingApprovals: approvals.filter((a) => a.status === "PENDING"),
+    approvedUnconsumed: approvals.filter((a) => a.status === "APPROVED"),
+    explicitlyCancelledTasks: tasks.filter((t) => t.status === "CANCELLED"),
+    blockedTasks: tasks.filter((t) => t.status === "BLOCKED"),
   };
 }

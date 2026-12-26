@@ -1,3 +1,5 @@
+import { searchRows } from "../db/search.js";
+export { sanitizeFtsQuery } from "../db/search.js";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -60,15 +62,6 @@ function scopeKey(type: MemoryScopeType, id?: string) {
   if (!id?.trim()) invalid("scopeId required for non-global scope");
   return type + ":" + id.trim();
 }
-export function sanitizeFtsQuery(query: string) {
-  return query
-    .trim()
-    .split(/\s+/u)
-    .filter(Boolean)
-    .map((term) => '"' + term.replaceAll('"', '""') + '"')
-    .join(" AND ");
-}
-
 function filters(
   values: Record<string, string | number | string[] | undefined>,
 ) {
@@ -204,22 +197,11 @@ export class MemoryStore {
 
   search(p: MemorySearchParams): MemorySearchResult {
     const query = p.query.trim();
-    const terms = query.split(/\s+/u);
-    const long = terms.filter((t) => Array.from(t).length >= 3);
-    const short =
-      Array.from(query).length < 3 ||
-      terms.some(
-        (t) =>
-          Array.from(t).length < 3 &&
-          /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(
-            t,
-          ),
-      );
-    const likeOnly = !this.fts5Available || !query || short;
+    let engine: MemorySearchResult["engine"] = "like";
     const hits: MemorySearchHit[] = [];
     let totalMatched = 0;
     const limit = Math.min(p.limit ?? 20, 100);
-    const collect = (notes: boolean, like: boolean) => {
+    const collect = (notes: boolean, fallback: boolean) => {
       const table = notes ? "memory_notes" : "memory_entries";
       const body = notes ? "body" : "content";
       const layer = notes ? "l1" : "l2";
@@ -236,48 +218,20 @@ export class MemoryStore {
             }
           : { workspace: p.workspace, worker: p.worker, kind: p.kinds }),
       });
-      const branches: string[] = [];
-      const bindings: string[] = [];
-      if (!like) {
-        for (const suffix of ["u61", "tri"]) {
-          if (suffix === "tri" && (!this.fts5TrigramAvailable || !long.length))
-            continue;
-          const fts = table + "_fts_" + suffix;
-          branches.push(
-            `SELECT rowid AS rid, ${suffix === "u61" ? 1 : 2} AS priority FROM ${fts} WHERE ${fts} MATCH ?`,
-          );
-          bindings.push(
-            sanitizeFtsQuery(suffix === "tri" ? long.join(" ") : query),
-          );
-        }
-      } else if (query) {
-        for (const term of terms) {
-          const columns = notes
-            ? ["title", "body", "tags_json"]
-            : ["title", "content"];
-          clauses.push(
-            "(" +
-              columns.map((c) => c + " LIKE ? ESCAPE '\\'").join(" OR ") +
-              ")",
-          );
-          for (const _ of columns)
-            args.push("%" + term.replace(/[\\%_]/g, "\\$&") + "%");
-        }
-      }
-      const join = like
-        ? ""
-        : `JOIN (SELECT rid,min(priority) AS source FROM (${branches.join(" UNION ALL ")}) GROUP BY rid) ON rid=seq`;
+      const search = searchRows(this.sql, table, query, fallback);
+      engine = search.engine;
+      const join = query ? `JOIN (${search.sql}) ON rid=seq` : "";
       const fields = notes
         ? "note_id AS id,category,scope_type,scope_id,source_entry_ids_json,updated_at"
         : "entry_id AS id,worker,workspace,kind";
       const rows = this.sql
         .prepare(
           `SELECT ${fields},seq,title,substr(${body},1,320) snippet,run_id,task_id,created_at,
- ${like ? 3 : "source"} AS priority,count(*) OVER() AS total FROM ${table} ${join}
+ ${query ? "priority" : 3} AS priority,count(*) OVER() AS total FROM ${table} ${join}
  ${clauses.length ? "WHERE " + clauses.join(" AND ") : ""}
  ORDER BY priority,${notes ? "version DESC,updated_at DESC," : ""}seq DESC LIMIT ?`,
         )
-        .all(...bindings, ...args, limit);
+        .all(...search.args, ...args, limit);
       const activeSourceCheck = notes && (p.status ?? "active") === "active";
       totalMatched += Number(rows[0]?.total ?? 0);
       for (const row of rows) {
@@ -308,16 +262,9 @@ export class MemoryStore {
       if (p.layer !== "l2" && !p.worker && !p.kinds?.length)
         collect(true, like);
     };
-    run(likeOnly);
-    let engine: MemorySearchResult["engine"] = likeOnly
-      ? "like"
-      : this.fts5TrigramAvailable
-        ? "fts5_dual"
-        : "fts5_u61";
-    if (!likeOnly && !hits.length && /[^\p{L}\p{N}\s]/u.test(query)) {
+    run(false);
+    if (!hits.length && engine !== "like" && /[^\p{L}\p{N}\s]/u.test(query))
       run(true);
-      engine = "like";
-    }
     hits.sort((a, b) => b.score - a.score);
     return { query: p.query, engine, totalMatched, hits: hits.slice(0, limit) };
   }

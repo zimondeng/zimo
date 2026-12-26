@@ -276,7 +276,8 @@
     { "schemaVersion": 1, "eventId": "evt_08", "eventType": "worker.progress", "source": "worker", "timestamp": "2026-12-26T00:00:07.000Z" },
     { "schemaVersion": 1, "eventId": "evt_09", "eventType": "worker.finished", "source": "host", "timestamp": "2026-12-26T00:00:08.000Z", "status": "SUCCEEDED" },
     { "schemaVersion": 1, "eventId": "evt_10", "eventType": "artifact.registered", "source": "host", "timestamp": "2026-12-26T00:00:09.000Z" },
-    { "schemaVersion": 1, "eventId": "evt_11", "eventType": "error", "source": "host", "timestamp": "2026-12-26T00:00:10.000Z", "status": "UNKNOWN" }
+    { "schemaVersion": 1, "eventId": "evt_11", "eventType": "integration.updated", "source": "host", "timestamp": "2026-12-26T00:00:10.000Z", "status": "MERGE_PENDING" },
+    { "schemaVersion": 1, "eventId": "evt_12", "eventType": "error", "source": "host", "timestamp": "2026-12-26T00:00:11.000Z", "status": "UNKNOWN" }
   ],
   "evalReport": {
     "schemaVersion": 1,

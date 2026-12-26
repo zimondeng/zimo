@@ -87,6 +87,8 @@ export function buildCodexNativeExecArgs(
   lastMessagePath: string,
   defaultModel?: string,
 ): string[] {
+  const model = req.target?.model ?? defaultModel;
+  const effort = req.target?.effort;
   if (req.nativeSessionId) {
     const args: string[] = [
       "exec",
@@ -96,9 +98,10 @@ export function buildCodexNativeExecArgs(
       lastMessagePath,
       "--skip-git-repo-check",
     ];
-    if (defaultModel) {
-      args.push("-m", defaultModel);
+    if (model) {
+      args.push("-m", model);
     }
+    if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
     args.push(req.nativeSessionId, "-");
     return args;
   }
@@ -116,9 +119,10 @@ export function buildCodexNativeExecArgs(
     lastMessagePath,
     "--skip-git-repo-check",
   ];
-  if (defaultModel) {
-    args.push("-m", defaultModel);
+  if (model) {
+    args.push("-m", model);
   }
+  if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
   args.push("-");
   return args;
 }
@@ -326,12 +330,12 @@ export class CodexWorkerAdapter extends WorkerTransportAdapter implements Worker
   ): Promise<WorkerRunHandle> {
     const realWorkspace = fs.realpathSync(path.resolve(req.workspace));
 
-    if (this.preferAcp && this.cachedAcpVerified === null) {
+    if (!req.target && this.preferAcp && this.cachedAcpVerified === null) {
       await this.ensureAcpChecked(realWorkspace);
     }
 
     const acpBin = this.resolveAcpBinary();
-    if (this.preferAcp && this.cachedAcpVerified === true && acpBin) {
+    if (!req.target && this.preferAcp && this.cachedAcpVerified === true && acpBin) {
       this.activeTransport = "acp";
       const acpArgs = buildCodexAcpArgs(acpBin, req.mode, this.defaultModel);
       const acpEnv = buildCodexAcpEnv(req.mode, this.env, this.defaultModel);

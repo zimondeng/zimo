@@ -8,6 +8,7 @@ export interface QuotaCooldownDetection {
 }
 
 export interface ActiveWorkerCooldown {
+  model?: string;
   worker: WorkerName;
   cooldownUntilMs: number;
   cooldownUntilIso: string;
@@ -100,12 +101,13 @@ export function detectQuotaCooldown(
 }
 
 export class WorkerCooldownTracker {
-  private readonly cooldowns = new Map<WorkerName, ActiveWorkerCooldown>();
+  private readonly cooldowns = new Map<string, ActiveWorkerCooldown>();
 
   recordFailure(
     worker: WorkerName,
     errorText: string | null | undefined,
     nowMs = Date.now(),
+    model?: string,
   ): ActiveWorkerCooldown | null {
     const detected = detectQuotaCooldown(errorText, nowMs);
     if (!detected) {
@@ -113,28 +115,31 @@ export class WorkerCooldownTracker {
     }
     const entry: ActiveWorkerCooldown = {
       worker,
+      model,
       cooldownUntilMs: detected.cooldownUntilMs,
       cooldownUntilIso: detected.cooldownUntilIso,
       reason: detected.reason,
     };
-    this.cooldowns.set(worker, entry);
+    this.cooldowns.set(worker + ":" + (model ?? ""), entry);
     return entry;
   }
 
-  recordSuccess(worker: WorkerName): void {
-    this.cooldowns.delete(worker);
+  recordSuccess(worker: WorkerName, model?: string): void {
+    this.cooldowns.delete(worker + ":" + (model ?? ""));
   }
 
   getActiveCooldown(
     worker: WorkerName,
     nowMs = Date.now(),
+    model?: string,
   ): ActiveWorkerCooldown | null {
-    const entry = this.cooldowns.get(worker);
+    const key = worker + ":" + (model ?? "");
+    const entry = this.cooldowns.get(key);
     if (!entry) {
       return null;
     }
     if (nowMs >= entry.cooldownUntilMs) {
-      this.cooldowns.delete(worker);
+      this.cooldowns.delete(key);
       return null;
     }
     return entry;
@@ -142,8 +147,8 @@ export class WorkerCooldownTracker {
 
   listActiveCooldowns(nowMs = Date.now()): ActiveWorkerCooldown[] {
     const active: ActiveWorkerCooldown[] = [];
-    for (const worker of [...this.cooldowns.keys()]) {
-      const entry = this.getActiveCooldown(worker, nowMs);
+    for (const { worker, model } of this.cooldowns.values()) {
+      const entry = this.getActiveCooldown(worker, nowMs, model);
       if (entry) {
         active.push(entry);
       }

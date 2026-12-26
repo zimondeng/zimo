@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { searchRows } from "../db/search.js";
 import os from "node:os";
 import path from "node:path";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
@@ -196,8 +198,9 @@ it("deduplicates English and CJK hits and escapes LIKE patterns", async () => {
   });
   for (const [query, matchSource] of [
     ["english", "fts_u61"],
-    ["数据库", "fts_tri"],
-    ["数据", "like"],
+    ["数据库", "fts_u61"],
+    ["级数据", "fts_tri"],
+    ["数据", "fts_u61"],
     ["%", "like"],
     ["", "like"],
   ]) {
@@ -210,6 +213,30 @@ it("deduplicates English and CJK hits and escapes LIKE patterns", async () => {
   expect(
     (await host.invoke("memory_search", { ...base, query: "_" })).totalMatched,
   ).toBe(0);
+});
+
+it("falls back to literal matching when no FTS tables are available", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("CREATE TABLE memory_entries(seq INTEGER, title TEXT, content TEXT)");
+    db.exec("INSERT INTO memory_entries VALUES(1,'登录','失败 10%'),(2,'登录','失败 100')");
+    const search = searchRows(db, "memory_entries", "登录 10%");
+    expect(search.engine).toBe("like");
+    expect(db.prepare(search.sql).all(...search.args)).toEqual([{ rid: 1, priority: 3 }]);
+  } finally {
+    db.close();
+  }
+});
+
+it("matches segmented Chinese across gaps and requires every mixed query term", async () => {
+  host.memoryStore.appendEntry({ ...input, workspace, content: "SQLite 登录连续失败，配置未更新" });
+  for (const query of ["登录失败", "SQLite 配置", "录连"]) {
+    const result = await host.invoke("memory_search", { ...base, query, workspace });
+    expect(result).toMatchObject({ totalMatched: 1, hits: [{ matchSource: "fts_u61" }] });
+  }
+  expect((await host.invoke("memory_search", { ...base, query: "SQLite 部署" })).hits).toEqual([]);
+  host.db.raw.exec("DELETE FROM memory_entries");
+  expect(host.db.raw.prepare("SELECT rowid FROM memory_entries_fts_zh WHERE memory_entries_fts_zh MATCH '登录'").all()).toEqual([]);
 });
 
 const note = {
@@ -234,10 +261,13 @@ it("requires provenance, maintains note FTS and versions and validates supersess
       errorCode: "INVALID_PARAMS",
     });
   expect(host.memoryStore.stats().l2Total).toBe(0);
-  const first = await save({ manualSource });
+  const first = await save({ manualSource, body: "guidance 登录连续失败 SECRET=hidden" });
+  const findLogin = () => host.invoke("memory_search", { ...base, query: "登录失败", layer: "l1" });
+  expect((await findLogin()).hits).toHaveLength(1);
   expect(JSON.stringify(first)).not.toContain("hidden");
   const { noteId, sourceEntryIds } = first.note;
   const updated = await save({ sourceEntryIds, body: "revised" });
+  expect((await findLogin()).hits).toEqual([]);
   expect(updated).toMatchObject({
     created: false,
     note: { version: 2, noteId },

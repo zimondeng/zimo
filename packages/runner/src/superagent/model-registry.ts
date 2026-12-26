@@ -20,6 +20,7 @@ export type ModelSource = "current" | "profile" | "ccswitch" | "builtin";
  * NEVER contains plaintext API keys.
  */
 export interface ModelCatalogEntry {
+  effort?: RunnerLlmConfig["effort"];
   id: string;
   label: string;
   provider: string;
@@ -95,7 +96,7 @@ export function listAvailableModels(
   const entries: ModelCatalogEntry[] = [];
 
   const pushUnique = (entry: ModelCatalogEntry): void => {
-    const key = modelKey(entry.provider, entry.model, entry.baseUrl);
+    const key = modelKey(entry.provider, entry.model, entry.baseUrl) + ":" + (entry.effort ?? "");
     if (seen.has(key)) {
       return;
     }
@@ -107,9 +108,10 @@ export function listAvailableModels(
     const r = loaded.runner;
     pushUnique({
       id: `${r.provider}/${r.model}`,
-      label: `${r.provider}/${r.model} (current)`,
+      label: `${r.provider}/${r.model}${r.effort ? ` (${r.effort})` : ""} (current)`,
       provider: r.provider,
       model: r.model,
+      ...(r.effort && { effort: r.effort }),
       ...(r.api ? { api: r.api } : {}),
       ...(r.baseUrl ? { baseUrl: r.baseUrl } : {}),
       apiKeyEnv: r.apiKeyEnv,
@@ -122,9 +124,10 @@ export function listAvailableModels(
   for (const profile of loaded?.config.modelProfiles ?? []) {
     pushUnique({
       id: profile.id,
-      label: profile.label ?? `${profile.provider}/${profile.model}`,
+      label: profile.label ?? `${profile.provider}/${profile.model}${profile.effort ? ` (${profile.effort})` : ""}`,
       provider: profile.provider,
       model: profile.model,
+      ...(profile.effort && { effort: profile.effort }),
       ...(profile.api ? { api: profile.api } : {}),
       ...(profile.baseUrl ? { baseUrl: profile.baseUrl } : {}),
       apiKeyEnv: profile.apiKeyEnv,
@@ -132,7 +135,7 @@ export function listAvailableModels(
         ? { contextWindow: profile.contextWindow }
         : {}),
       source: "profile",
-      apiKeyConfigured: isKeyConfigured(profile.provider, profile.apiKeyEnv, env),
+      apiKeyConfigured: Boolean(env[profile.apiKeyEnv]?.trim()),
     });
   }
 
@@ -218,8 +221,11 @@ export function resolveModelChoice(
   if (typeof target === "string") {
     const q = target.trim();
     const ql = q.toLowerCase();
-    matched =
-      catalog.find((e) => e.id.toLowerCase() === ql) ??
+    const named = options.loadedConfig?.config.modelProfiles?.find(p => p.id.toLowerCase() === ql);
+    matched = named
+      ? { ...named, source: "profile", label: named.label ?? named.id,
+          apiKeyConfigured: Boolean(env[named.apiKeyEnv]?.trim()) }
+      : catalog.find((e) => e.id.toLowerCase() === ql) ??
       catalog.find((e) => `${e.provider}/${e.model}`.toLowerCase() === ql) ??
       catalog.find((e) => e.label.toLowerCase() === ql) ??
       catalog.find((e) => e.model.toLowerCase() === ql);
@@ -348,6 +354,7 @@ export function resolveModelChoice(
   const rawRunner: RunnerLlmConfig = {
     provider: matched.provider,
     model: matched.model,
+    ...(matched.effort && { effort: matched.effort }),
     ...(matched.api ? { api: matched.api } : {}),
     ...(matched.baseUrl ? { baseUrl: matched.baseUrl } : {}),
     apiKeyEnv: matched.apiKeyEnv,
@@ -356,7 +363,9 @@ export function resolveModelChoice(
       : {}),
   };
 
-  const resolvedApiKey = resolveRunnerApiKey(
+  const profileKeyOnly = matched.source === "profile" ||
+    (matched.source === "current" && options.loadedConfig?.runner?.profileKeyOnly === true);
+  const resolvedApiKey = profileKeyOnly ? env[matched.apiKeyEnv]?.trim() : resolveRunnerApiKey(
     {
       ...rawRunner,
       apiKeyConfigured: matched.apiKeyConfigured,
@@ -370,6 +379,7 @@ export function resolveModelChoice(
     rawRunner,
     runnerConfig: {
       ...rawRunner,
+      profileKeyOnly,
       apiKeyConfigured: Boolean(resolvedApiKey),
       source: "config",
     },

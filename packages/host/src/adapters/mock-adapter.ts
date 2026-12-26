@@ -317,7 +317,7 @@ export class MockWorkerAdapter implements WorkerAdapter {
           model:
             custom?.model !== undefined
               ? custom.model
-              : (this.config.model ?? null),
+              : (req.target?.model ?? this.config.model ?? null),
           errorMessage:
             custom?.errorMessage !== undefined
               ? custom.errorMessage

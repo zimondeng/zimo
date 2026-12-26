@@ -4,6 +4,8 @@ import path from "node:path";
 import type * as acp from "@agentclientprotocol/sdk";
 import type { WorkerDispatchRequest } from "@zimo/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as client from "../adapters/acp-client.js";
+import * as processUtils from "../adapters/process-utils.js";
 import {
   AcpRunner,
   evaluateAcpPermission,
@@ -13,6 +15,7 @@ import {
 import { AgyWorkerAdapter, buildAgyAcpArgs, buildAgyNativeArgs } from "../adapters/agy-adapter.js";
 import {
   buildClaudeNativeArgs,
+  ClaudeWorkerAdapter,
   parseClaudeStreamEvent,
   selectClaudeAcpMode,
 } from "../adapters/claude-adapter.js";
@@ -24,6 +27,7 @@ import {
 } from "../adapters/codex-adapter.js";
 import {
   buildGrokAcpArgs,
+  GrokWorkerAdapter,
   buildGrokNativeArgs,
   parseGrokStreamEvent,
 } from "../adapters/grok-adapter.js";
@@ -593,6 +597,51 @@ describe("NDJSON, usage, and event parsing", () => {
 });
 
 describe("Command builders & registry", () => {
+  it("recomputes transport and resume support on every probe", async () => {
+    const capture = vi.spyOn(processUtils, "runCommandCapture").mockResolvedValue({
+      exitCode: 0, stdout: "v1", stderr: "", timedOut: false, error: null,
+    });
+    const handshake = vi.spyOn(client, "probeAcpAgent");
+    try {
+      for (const Adapter of [AgyWorkerAdapter, GrokWorkerAdapter, ClaudeWorkerAdapter]) {
+        for (const preferAcp of [true, false]) {
+          const adapter = new Adapter({ binaryPath: process.execPath, acpBinaryPath: process.execPath, preferAcp });
+          for (let bits = 0; bits < 8; bits++) {
+            const ok = Boolean(bits & 1);
+            const capabilities = { loadSession: Boolean(bits & 2), resumeSession: Boolean(bits & 4) };
+            handshake.mockClear().mockResolvedValue({
+              ok, capabilities, protocolVersion: 1, agentName: null, agentVersion: null, stderr: "",
+            });
+            const result = await adapter.probe();
+            expect(handshake).toHaveBeenCalledTimes(preferAcp ? 1 : 0);
+            expect(result.transport).toBe(preferAcp && ok ? "acp" : "native-cli");
+            expect(adapter.transport).toBe(result.transport);
+            expect(result.supportsResume).toBe(!preferAcp || !ok || Boolean(bits & 6));
+            expect(result.acpCapabilities).toEqual(preferAcp && ok ? capabilities : undefined);
+          }
+        }
+      }
+    } finally {
+      handshake.mockRestore();
+      capture.mockRestore();
+    }
+  });
+
+  it("applies per-dispatch model and effort ahead of worker defaults", () => {
+    const req = makeDispatchReq("/repo", { target: { model: "custom", effort: "high" } });
+    for (const build of [buildAgyNativeArgs, buildClaudeNativeArgs, buildGrokNativeArgs]) {
+      const args = build(req, "old");
+      expect(args).toContain("custom");
+      expect(args).not.toContain("old");
+      expect(args[args.indexOf(build === buildGrokNativeArgs ? "--reasoning-effort" : "--effort") + 1]).toBe("high");
+    }
+    for (const nativeSessionId of [undefined, "sess"]) {
+      const args = buildCodexNativeExecArgs({ ...req, nativeSessionId }, "/tmp/out", "old");
+      expect(args).toContain('model_reasoning_effort="high"');
+      expect(args[args.indexOf("-m") + 1]).toBe("custom");
+    }
+  });
+
   it("builds safe args for all 4 adapters", () => {
     const reqRo = makeDispatchReq("/repo", { mode: "read-only" });
     const reqRw = makeDispatchReq("/repo", {

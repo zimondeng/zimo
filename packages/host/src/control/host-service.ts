@@ -21,19 +21,26 @@ import {
   type CreateTaskResult,
   type DecideApprovalParams,
   type DecideApprovalResult,
+  ModelTargetSchema,
   type DispatchTaskParams,
   type DispatchTaskResult,
   type ExecutionMode,
   type EnrichedExecutionUsageItem,
+  type BaselineDraftInfo,
   type Handoff,
   type HostImpl,
   type HostInfoParams,
   type HostInfoResult,
+  type IntegrationCheckCommand,
+  type IntegrationRecord,
   type ListWorkersParams,
   type ListWorkersResult,
   type MemoryEntryRecord,
   type MemoryNoteRecord,
   type MemoryUpsertNoteParams,
+  type MergeAuthorizationRecord,
+  type MergeAuthorizeResult,
+  type MergeManageResult,
   type MessageWorkerParams,
   type MessageWorkerResult,
   type QualityGrade,
@@ -50,6 +57,7 @@ import {
   type RunStatus,
   type TaskBudget,
   type TaskBudgetUsage,
+  type TaskDeliveryRecord,
   type TaskRecord,
   type TaskStatus,
   type Usage,
@@ -92,7 +100,29 @@ import {
   computeBaselineDeltaPaths,
   type WorkspaceBaselineSnapshot,
 } from "./verification.js";
-import { GitWorktreeManager } from "./worktree-manager.js";
+import {
+  GitWorktreeManager,
+  applyBaselineSnapshot,
+  buildBaselineDraftInfo,
+  createBaselineSnapshot,
+  getHeadCommit,
+  inspectGitRepo,
+  inspectLocalDrafts,
+  isCommitAncestor,
+  normalizePathCmp,
+  resolveBranchCommit,
+  type RepoInspectionResult,
+} from "./worktree-manager.js";
+import {
+  DEFAULT_MAX_REWORK_ATTEMPTS,
+  advanceTargetBranchConditionally,
+  buildAndVerifySquashCandidate,
+  findMatchingMergeAuthorization,
+  inspectTaskDelivery,
+  integrationQueueKey,
+  isCandidateInTargetBranch,
+  mergeCheckCommands,
+} from "./merge-integrator.js";
 import { inspectRecoveryState } from "./recovery.js";
 import { TaskScheduler } from "./scheduler.js";
 import {
@@ -136,6 +166,7 @@ const WRITE_ALLOWED_APPROVAL_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 
 interface ActiveExecution {
+  target?: DispatchTaskParams["target"];
   dispatchId: string;
   taskId: string;
   runId: string;
@@ -290,8 +321,11 @@ export class HostService {
       queuedAt: string;
       params: DispatchTaskParams;
       canonicalWorkspace: string;
+      wantsWorktree: boolean;
+      targetBranch: string | null;
     }
   >();
+  private readonly mergeQueueLocks = new Map<string, Promise<IntegrationRecord[]>>();
   private drainingQueue = false;
   private drainQueueRequested = false;
   private activeDrainPromise: Promise<void> | null = null;
@@ -360,6 +394,7 @@ export class HostService {
     }
 
     this.reconcileInFlightExecutions();
+    this.reconcileMergeQueueOnStartup();
   }
 
   onEvent(listener: TraceEventListener): () => void {
@@ -539,6 +574,10 @@ export class HostService {
         return (await this.recoveryStatus(rawParams)) as RpcResultByMethod[M];
       case "worktree_manage":
         return (await this.worktreeManage(rawParams)) as RpcResultByMethod[M];
+      case "merge_authorize":
+        return (await this.mergeAuthorize(rawParams)) as RpcResultByMethod[M];
+      case "merge_manage":
+        return (await this.mergeManage(rawParams)) as RpcResultByMethod[M];
       case "usage_summary":
         return (await this.usageSummary(
           rawParams as UsageSummaryParams,
@@ -678,6 +717,8 @@ export class HostService {
         version: 1,
         budget: params.budget ?? null,
         stopReason: null,
+        ...(params.targetBranch ? { targetBranch: params.targetBranch.replace(/^refs\/heads\//, "") } : {}),
+        ...(params.integrationChecks ? { integrationChecks: params.integrationChecks } : {}),
         createdAt: now,
         updatedAt: now,
       });
@@ -978,6 +1019,7 @@ export class HostService {
         ? "READY"
         : (params.nextTaskStatus ?? "BLOCKED");
 
+    let mergeAuthorization: MergeAuthorizationRecord | null = null;
     const { updatedApproval, updatedTask } = this.db.transaction(() => {
       const apr = this.db.updateApprovalStatus(
         approval.approvalId,
@@ -1001,6 +1043,44 @@ export class HostService {
           : null,
         now,
       );
+      if (params.decision === "APPROVED" && params.authorizeAutoMerge === true) {
+        const repo = inspectGitRepo(task.workspace, params.targetBranch ?? task.targetBranch);
+        if (!repo.isGitRepo || repo.errorReason || !repo.targetBranch) {
+          throw new ZimoRpcError(
+            "INVALID_STATE_TRANSITION",
+            `Cannot authorize auto-merge: ${repo.isGitRepo ? (repo.detail ?? repo.errorReason) : repo.reason}`,
+          );
+        }
+        const scope = params.mergeScope ?? "task";
+        const allowedTaskIds =
+          scope === "task"
+            ? [...new Set(params.mergeTaskIds?.length ? params.mergeTaskIds : [task.taskId])]
+            : [];
+        if (!task.targetBranch) {
+          this.db.updateTaskTargetBranch(task.taskId, repo.targetBranch, now);
+        }
+        mergeAuthorization = {
+          authorizationId: generateId("mauth"),
+          repoCommonDir: repo.repoCommonDir,
+          targetBranch: repo.targetBranch,
+          scope,
+          runId: scope === "run" ? task.runId : null,
+          allowedTaskIds,
+          strategy: "squash",
+          integrationChecks: mergeCheckCommands(
+            task.integrationChecks,
+            params.integrationChecks,
+          ),
+          approvalId: apr.approvalId,
+          authorizedBy: params.decidedBy,
+          active: true,
+          createdAt: now,
+          revokedAt: null,
+          revokedBy: null,
+          revokeReason: null,
+        };
+        this.db.insertMergeAuthorization(mergeAuthorization);
+      }
       this.reconcileRunStatus(task.runId, now);
       return { updatedApproval: apr, updatedTask: tsk };
     });
@@ -1079,6 +1159,7 @@ export class HostService {
       decidedBy: updatedApproval.decidedBy ?? params.decidedBy,
       decidedAt: updatedApproval.decidedAt ?? now,
       comment: updatedApproval.comment,
+      ...(mergeAuthorization ? { mergeAuthorization } : {}),
     };
   }
 
@@ -1095,6 +1176,7 @@ export class HostService {
         if (
           queued.params.taskId !== params.taskId ||
           queued.params.worker !== params.worker ||
+          JSON.stringify(queued.params.target) !== JSON.stringify(params.target) ||
           queued.params.role !== params.role ||
           queued.params.mode !== params.mode
         ) {
@@ -1123,6 +1205,7 @@ export class HostService {
       if (
         existingByKey.taskId !== params.taskId ||
         existingByKey.worker !== params.worker ||
+        (existingByKey.sessionId ? this.db.getSession(existingByKey.sessionId)?.targetJson ?? undefined : undefined) !== JSON.stringify(params.target) ||
         existingByKey.role !== params.role ||
         existingByKey.mode !== params.mode
       ) {
@@ -1241,20 +1324,119 @@ export class HostService {
     const checkPendingDeps = () =>
       deps.some((depId) => this.db.getTask(depId)?.status !== "DONE");
 
-    const wantsWorktree =
-      params.useWorktree === true && params.mode === "workspace-write";
-    const initialHasConflict =
+    const existingWt = this.db.getTaskWorktree(task.taskId);
+    let wantsWorktree = false;
+    let resolvedRepo: Extract<RepoInspectionResult, { isGitRepo: true }> | null = null;
+    let pinnedTargetBranch: string | null = existingWt?.targetBranch ?? task.targetBranch ?? null;
+
+    if (params.mode === "workspace-write") {
+      if (existingWt) {
+        const ownership = this.worktreeManager.verifyOwnership(
+          existingWt,
+          existingWt.repoCommonDir,
+        );
+        if (!ownership.ok) {
+          throw new ZimoRpcError(
+            "INVALID_STATE_TRANSITION",
+            `Existing managed worktree for ${task.taskId} failed ownership check (${ownership.reason}): ${ownership.detail ?? ""}`,
+            { reason: ownership.reason, taskId: task.taskId },
+          );
+        }
+        const incomingRepo = inspectGitRepo(canonicalWorkspace, existingWt.targetBranch);
+        if (
+          !incomingRepo.isGitRepo ||
+          normalizePathCmp(incomingRepo.repoCommonDir) !==
+            normalizePathCmp(existingWt.repoCommonDir ?? existingWt.repoRoot)
+        ) {
+          throw new ZimoRpcError(
+            "INVALID_STATE_TRANSITION",
+            `Task ${task.taskId} worktree is bound to repo ${existingWt.repoCommonDir ?? existingWt.repoRoot}; refusing cross-repo reuse for ${canonicalWorkspace}`,
+          );
+        }
+        if (
+          params.targetBranch &&
+          params.targetBranch.replace(/^refs\/heads\//, "") !== existingWt.targetBranch
+        ) {
+          throw new ZimoRpcError(
+            "INVALID_STATE_TRANSITION",
+            `Task ${task.taskId} is already pinned to target branch ${existingWt.targetBranch}; cannot switch to ${params.targetBranch}`,
+          );
+        }
+        if (incomingRepo.errorReason) {
+          throw new ZimoRpcError(
+            "INVALID_STATE_TRANSITION",
+            `Cannot reuse worktree for ${task.taskId}: ${incomingRepo.detail ?? incomingRepo.errorReason}`,
+            { reason: incomingRepo.errorReason },
+          );
+        }
+        wantsWorktree = true;
+        resolvedRepo = incomingRepo;
+        pinnedTargetBranch = existingWt.targetBranch ?? incomingRepo.targetBranch;
+      } else if (params.useWorktree === false) {
+        wantsWorktree = false;
+      } else {
+        const inspected = inspectGitRepo(
+          canonicalWorkspace,
+          params.targetBranch ?? task.targetBranch,
+        );
+        if (!inspected.isGitRepo) {
+          if (params.useWorktree === true) {
+            throw new ZimoRpcError(
+              "INVALID_STATE_TRANSITION",
+              `Cannot create managed git worktree for ${task.taskId}: workspace is not a Git repository (${inspected.reason})`,
+              { reason: inspected.reason },
+            );
+          }
+          wantsWorktree = false;
+        } else if (inspected.errorReason) {
+          throw new ZimoRpcError(
+            "INVALID_STATE_TRANSITION",
+            `Cannot isolate workspace-write for ${task.taskId} (${inspected.errorReason}): ${inspected.detail ?? "repository cannot provide a valid baseline"}`,
+            { reason: inspected.errorReason },
+          );
+        } else {
+          wantsWorktree = true;
+          resolvedRepo = inspected;
+          pinnedTargetBranch = inspected.targetBranch;
+        }
+      }
+    } else if (params.role === "reviewer" && existingWt) {
+      const ownership = this.worktreeManager.verifyOwnership(
+        existingWt,
+        existingWt.repoCommonDir,
+      );
+      if (!ownership.ok) {
+        throw new ZimoRpcError(
+          "INVALID_STATE_TRANSITION",
+          `Review worktree for ${task.taskId} failed ownership check (${ownership.reason}): ${ownership.detail ?? ""}`,
+          { reason: ownership.reason },
+        );
+      }
+    }
+
+    if (wantsWorktree && params.dependsOnDrafts === true && params.includeBaselineDrafts !== true) {
+      throw new ZimoRpcError(
+        "INVALID_STATE_TRANSITION",
+        `Task ${task.taskId} depends on local drafts; confirm baseline by passing includeBaselineDrafts=true or committing drafts first`,
+        { reason: "baseline_confirmation_required" },
+      );
+    }
+
+    const sharedDirConflict =
       !wantsWorktree &&
       params.mode === "workspace-write" &&
       this.hasWorkspaceWriteConflict(canonicalWorkspace);
+    const initialHasPendingDeps = checkPendingDeps();
+    const initialCapacityFull = this.isAtConcurrencyLimit();
     const initialShouldQueue =
-      !wantsWorktree &&
-      ((params.queueOnConflict === true &&
-        (initialHasConflict || this.isAtConcurrencyLimit())) ||
-        checkPendingDeps());
-    if (!wantsWorktree && !initialShouldQueue) {
-      this.assertWorkspaceAvailable(params.mode, canonicalWorkspace);
-      if (this.isAtConcurrencyLimit()) {
+      initialHasPendingDeps ||
+      (params.queueOnConflict === true && (sharedDirConflict || initialCapacityFull));
+
+    if (!initialShouldQueue) {
+      if (sharedDirConflict) {
+        this.assertWorkspaceAvailable(params.mode, canonicalWorkspace);
+      }
+      if (initialCapacityFull) {
         throw new ZimoRpcError(
           "INVALID_STATE_TRANSITION",
           `Host concurrency limit reached (${this.maxConcurrentExecutions} active executions). Retry with queueOnConflict=true or wait for active executions to finish.`,
@@ -1273,7 +1455,7 @@ export class HostService {
     });
     this.enforceBudgetGate(task);
 
-    const adapter = await this.requireAvailableAdapter(params.worker);
+    const adapter = await this.requireAvailableAdapter(params.worker, params.target?.model);
 
     // Re-check active/queued/launching/deps synchronously after async adapter probe.
     if (this.closing || this.closed) {
@@ -1305,18 +1487,22 @@ export class HostService {
     validateDeps();
 
     // Re-check queue conditions synchronously after async adapter probe to close races.
-    const shouldQueueNow =
+    const sharedDirConflictNow =
       !wantsWorktree &&
-      ((params.queueOnConflict === true &&
-        ((params.mode === "workspace-write" &&
-          this.hasWorkspaceWriteConflict(canonicalWorkspace)) ||
-          this.isAtConcurrencyLimit())) ||
-        checkPendingDeps());
+      params.mode === "workspace-write" &&
+      this.hasWorkspaceWriteConflict(canonicalWorkspace);
+    const shouldQueueNow =
+      checkPendingDeps() ||
+      (params.queueOnConflict === true &&
+        (sharedDirConflictNow || this.isAtConcurrencyLimit()));
     if (shouldQueueNow) {
       const queuedDispatchId = generateId("disp");
       const queuedSessionId = `queued:${queuedDispatchId}`;
       const attempt = this.db.getNextAttemptNumber(task.taskId);
       const queuedAt = new Date().toISOString();
+      if (pinnedTargetBranch && !task.targetBranch) {
+        this.db.updateTaskTargetBranch(task.taskId, pinnedTargetBranch, queuedAt);
+      }
       this.queuedDispatches.set(task.taskId, {
         dispatchId: queuedDispatchId,
         sessionId: queuedSessionId,
@@ -1324,6 +1510,8 @@ export class HostService {
         queuedAt,
         params,
         canonicalWorkspace,
+        wantsWorktree,
+        targetBranch: pinnedTargetBranch,
       });
       this.scheduler.enqueue({
         taskId: task.taskId,
@@ -1332,6 +1520,7 @@ export class HostService {
         createdAt: queuedAt,
         dependsOn: deps,
         workspace: canonicalWorkspace,
+        ...(wantsWorktree ? { worktreePath: `pending:${task.taskId}` } : {}),
         mode: params.mode,
         worker: params.worker,
       });
@@ -1344,34 +1533,51 @@ export class HostService {
         worker: adapter.name,
         status: "QUEUED",
         idempotentHit: false,
+        ...(pinnedTargetBranch ? { targetBranch: pinnedTargetBranch } : {}),
+        ...(resolvedRepo ? { repoCommonDir: resolvedRepo.repoCommonDir } : {}),
         startedAt: queuedAt,
       };
     }
 
-    // Create isolated managed Git Worktree only after approval & budget gates pass.
+    // Create isolated managed Git Worktree only after approval, budget, dependency & capacity gates pass.
     if (this.isAtConcurrencyLimit()) {
       throw new ZimoRpcError(
         "INVALID_STATE_TRANSITION",
         `Host concurrency limit reached (${this.maxConcurrentExecutions} active executions). Retry with queueOnConflict=true or wait for active executions to finish.`,
       );
     }
-    let worktree: { path: string; branch: string } | null = null;
+    let worktree: {
+      path: string;
+      effectiveWorkspace: string;
+      branch: string;
+      baseCommit: string;
+      repoCommonDir: string;
+      targetBranch: string;
+      baseline: BaselineDraftInfo | null;
+    } | null = null;
     let effectiveWorkspace = canonicalWorkspace;
     if (wantsWorktree) {
-      try {
-        const created = this.worktreeManager.createForTask({
-          repoRoot: canonicalWorkspace,
-          taskId: task.taskId,
-        });
-        worktree = { path: created.path, branch: created.branch };
-        effectiveWorkspace = created.path;
-      } catch (err) {
-        throw new ZimoRpcError(
-          "INVALID_STATE_TRANSITION",
-          `Failed to create managed git worktree for ${task.taskId}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+      worktree = this.prepareTaskWorktree({
+        task,
+        canonicalWorkspace,
+        targetBranch: pinnedTargetBranch,
+        deps,
+        includeBaselineDrafts: params.includeBaselineDrafts === true,
+        baselineDraftPaths: params.baselineDraftPaths,
+      });
+      effectiveWorkspace = worktree.effectiveWorkspace;
       this.assertWorkspaceAvailable(params.mode, effectiveWorkspace);
+    } else if (params.mode === "read-only" && params.role === "reviewer" && existingWt) {
+      effectiveWorkspace = existingWt.effectiveWorkspace ?? existingWt.path;
+      worktree = {
+        path: existingWt.path,
+        effectiveWorkspace,
+        branch: existingWt.branch,
+        baseCommit: existingWt.baseCommit,
+        repoCommonDir: existingWt.repoCommonDir ?? existingWt.repoRoot,
+        targetBranch: existingWt.targetBranch ?? "",
+        baseline: existingWt.baseline ?? null,
+      };
     }
 
     return await this.launchValidatedDispatch({
@@ -1390,15 +1596,54 @@ export class HostService {
     effectiveWorkspace: string;
     validatedApproval: ApprovalRecord | null;
     adapter: WorkerAdapter;
-    worktree?: { path: string; branch: string } | null;
+    worktree?: {
+      path: string;
+      effectiveWorkspace?: string;
+      branch: string;
+      baseCommit?: string;
+      repoCommonDir?: string;
+      targetBranch?: string;
+      baseline?: BaselineDraftInfo | null;
+    } | null;
     dispatchId?: string;
   }): Promise<DispatchTaskResult> {
     const { task, params, effectiveWorkspace, validatedApproval, adapter } = input;
     const worktree = input.worktree ?? null;
 
-    const promptText = params.handoff
+    const basePromptText = params.handoff
       ? formatHandoffPrompt(params.handoff, params.prompt, task.originalPrompt)
       : (params.prompt ?? "");
+    const worktreeContextNote =
+      worktree && params.mode === "workspace-write"
+        ? [
+            `[Isolated Git Worktree]`,
+            `workspace: ${effectiveWorkspace}`,
+            `branch: ${worktree.branch}`,
+            ...(worktree.targetBranch ? [`targetBranch: ${worktree.targetBranch}`] : []),
+            ...(worktree.baseCommit ? [`baseCommit: ${worktree.baseCommit}`] : []),
+            ...(worktree.baseline?.warnings?.length
+              ? worktree.baseline.warnings.map((w) => `baselineNotice: ${w}`)
+              : []),
+            `Commit verified changes on this branch before delivery; do not modify the main checkout or run git push.`,
+          ].join("\n")
+        : worktree && params.mode === "read-only" && params.role === "reviewer"
+          ? [
+              `[Read-Only Delivery Review Binding]`,
+              `workspace: ${effectiveWorkspace}`,
+              `branch: ${worktree.branch}`,
+              ...(worktree.baseCommit ? [`baseCommit: ${worktree.baseCommit}`] : []),
+              ...(getHeadCommit(worktree.path)
+                ? [`headCommit: ${getHeadCommit(worktree.path)}`]
+                : []),
+              `Inspect this exact delivery version read-only without modifying files.`,
+            ].join("\n")
+          : "";
+    const promptText =
+      worktreeContextNote &&
+      !basePromptText.includes("[Isolated Git Worktree]") &&
+      !basePromptText.includes("[Read-Only Delivery Review Binding]")
+        ? `${worktreeContextNote}\n\n${basePromptText}`.trim()
+        : basePromptText;
 
     const probe = await this.probeWorker(adapter, false);
     const requestedPolicy = params.sessionPolicy ?? "auto";
@@ -1407,7 +1652,8 @@ export class HostService {
     const { session, reason } = selectReusableSession(this.db.listSessionsByTask(task.taskId), {
       ...params, workspace: effectiveWorkspace, sessionPolicy: policy, transport: probe.transport,
       supportsResume: probe.supportsResume && !!adapter.resume && probe.transport !== "native-cli",
-      model: adapter.defaultModel ?? null,
+      model: params.target?.model ?? adapter.defaultModel ?? null,
+      targetJson: JSON.stringify(params.target),
     });
     if (!session && policy === "require_resume")
       throw new ZimoRpcError("UNSUPPORTED_CAPABILITY", reason);
@@ -1431,6 +1677,7 @@ export class HostService {
       task,
       adapter,
       sessionId,
+      target: params.target,
       createSession: !session,
       sessionReuseReason: reason,
       nativeSessionId: session?.nativeSessionId ?? undefined,
@@ -1459,7 +1706,14 @@ export class HostService {
       status: launched.status,
       idempotentHit: false,
       ...(worktree
-        ? { worktreePath: worktree.path, worktreeBranch: worktree.branch }
+        ? {
+            worktreePath: worktree.path,
+            worktreeBranch: worktree.branch,
+            ...(worktree.baseCommit ? { baseCommit: worktree.baseCommit } : {}),
+            ...(worktree.repoCommonDir ? { repoCommonDir: worktree.repoCommonDir } : {}),
+            ...(worktree.targetBranch ? { targetBranch: worktree.targetBranch } : {}),
+            ...(worktree.baseline !== undefined ? { baseline: worktree.baseline } : {}),
+          }
         : {}),
       startedAt: launched.startedAt,
     };
@@ -1566,16 +1820,38 @@ export class HostService {
               planVersion: queued.params.planVersion,
             });
             this.enforceBudgetGate(task);
-            const adapter = await this.requireAvailableAdapter(queued.params.worker);
+            const adapter = await this.requireAvailableAdapter(queued.params.worker, queued.params.target?.model);
             if (this.closing || this.closed || this.launchCancelRequested.has(ready.taskId)) {
               continue;
+            }
+            let effectiveWorkspace = queued.canonicalWorkspace;
+            let worktree: {
+              path: string;
+              effectiveWorkspace: string;
+              branch: string;
+              baseCommit: string;
+              repoCommonDir: string;
+              targetBranch: string;
+              baseline: BaselineDraftInfo | null;
+            } | null = null;
+            if (queued.wantsWorktree) {
+              worktree = this.prepareTaskWorktree({
+                task,
+                canonicalWorkspace: queued.canonicalWorkspace,
+                targetBranch: queued.targetBranch,
+                deps: queued.params.dependsOn ?? [],
+                includeBaselineDrafts: queued.params.includeBaselineDrafts === true,
+                baselineDraftPaths: queued.params.baselineDraftPaths,
+              });
+              effectiveWorkspace = worktree.effectiveWorkspace;
             }
             await this.launchValidatedDispatch({
               task,
               params: queued.params,
-              effectiveWorkspace: queued.canonicalWorkspace,
+              effectiveWorkspace,
               validatedApproval,
               adapter,
+              worktree,
               dispatchId: queued.dispatchId,
             });
             launchedAny = true;
@@ -1655,6 +1931,15 @@ export class HostService {
       const latestApproval = this.db.getLatestApprovalByTask(task.taskId);
       const artifacts = this.db.listArtifactsByTask(task.taskId);
       const runStatus = this.db.getRun(task.runId)?.status;
+      const storedWt = this.db.getTaskWorktree(task.taskId);
+      const delivery = this.db.getLatestTaskDelivery(task.taskId);
+      const integration = this.db.getLatestIntegrationByTask(task.taskId);
+      const mergeAuthorizations = storedWt
+        ? this.db.listMergeAuthorizations({
+            repoCommonDir: storedWt.repoCommonDir ?? storedWt.repoRoot,
+            targetBranch: storedWt.targetBranch,
+          })
+        : [];
       return {
         task,
         ...(runStatus ? { runStatus } : {}),
@@ -1663,6 +1948,7 @@ export class HostService {
         executions,
         sessions: this.db.listSessionsByTask(task.taskId).map(s => ({
           sessionId: s.sessionId, worker: s.worker, role: s.role, mode: s.mode, model: s.model,
+          target: s.targetJson ? ModelTargetSchema.parse(JSON.parse(s.targetJson)) : undefined,
           status: s.status, reuseCount: s.reuseCount, lastUsedAt: s.lastUsedAt,
           resumable: s.status === "ACTIVE" && !!s.nativeSessionId && !!s.workspace &&
             !!this.probeCache.get(s.worker)?.supportsResume,
@@ -1670,6 +1956,29 @@ export class HostService {
         approvals,
         latestApproval,
         artifacts,
+        ...(storedWt
+          ? {
+              worktree: {
+                taskId: storedWt.taskId,
+                repoRoot: storedWt.repoRoot,
+                path: storedWt.path,
+                branch: storedWt.branch,
+                baseCommit: storedWt.baseCommit,
+                createdAt: storedWt.createdAt,
+                repoCommonDir: storedWt.repoCommonDir,
+                relativeSubdir: storedWt.relativeSubdir,
+                targetBranch: storedWt.targetBranch,
+                effectiveWorkspace: storedWt.effectiveWorkspace,
+                baselineSnapshotId: storedWt.baselineSnapshotId,
+                cleanupStatus: storedWt.cleanupStatus,
+                cleanupError: storedWt.cleanupError,
+              },
+              baseline: storedWt.baseline ?? null,
+            }
+          : {}),
+        ...(delivery ? { delivery } : {}),
+        ...(integration ? { integration } : {}),
+        ...(mergeAuthorizations.length > 0 ? { mergeAuthorizations } : {}),
       };
     }
 
@@ -1763,7 +2072,8 @@ export class HostService {
       );
     }
 
-    const adapter = await this.requireAvailableAdapter(session.worker);
+    const target = session.targetJson ? ModelTargetSchema.parse(JSON.parse(session.targetJson)) : undefined;
+    const adapter = await this.requireAvailableAdapter(session.worker, target?.model);
     const probe = await this.probeWorker(adapter, false);
     if (typeof adapter.resume !== "function" || !probe.supportsResume) {
       throw new ZimoRpcError(
@@ -1795,6 +2105,29 @@ export class HostService {
     const canonicalWorkspace = this.assertAuthorizedExecutionWorkspace(
       session.workspace ?? task.workspace,
     );
+    const storedWt = this.db.getTaskWorktree(task.taskId);
+    if (storedWt) {
+      const ownership = this.worktreeManager.verifyOwnership(
+        storedWt,
+        storedWt.repoCommonDir,
+      );
+      if (!ownership.ok) {
+        throw new ZimoRpcError(
+          "INVALID_STATE_TRANSITION",
+          `Worktree for ${task.taskId} failed ownership check (${ownership.reason}): ${ownership.detail ?? ""}`,
+          { reason: ownership.reason },
+        );
+      }
+      if (
+        normalizePathCmp(canonicalWorkspace) !==
+        normalizePathCmp(storedWt.effectiveWorkspace ?? storedWt.path)
+      ) {
+        throw new ZimoRpcError(
+          "INVALID_STATE_TRANSITION",
+          `Session workspace ${canonicalWorkspace} does not match task worktree ${storedWt.effectiveWorkspace ?? storedWt.path}`,
+        );
+      }
+    }
 
     const priorExecs = this.db.listExecutionsByTask(task.taskId);
     const priorForSession = [...priorExecs]
@@ -1805,8 +2138,9 @@ export class HostService {
       params.mode ?? priorForSession?.mode ?? "read-only";
     this.assertWorkspaceAvailable(mode, canonicalWorkspace);
     if (session.status !== "ACTIVE" || session.mode !== mode || session.role !== priorForSession?.role ||
-        session.workspace !== canonicalWorkspace || session.transport !== probe.transport ||
-        (adapter.defaultModel && adapter.defaultModel !== session.model))
+        session.workspace !== canonicalWorkspace ||
+        session.transport !== (target && probe.transport !== "mock" ? "native-cli" : probe.transport) ||
+        (target ? target.model !== session.model : adapter.defaultModel && adapter.defaultModel !== session.model))
       throw new ZimoRpcError("UNSUPPORTED_CAPABILITY", "Incompatible session scope");
     const role: WorkerRole =
       priorForSession?.role ?? adapter.defaultRoles[0] ?? "developer";
@@ -1815,16 +2149,21 @@ export class HostService {
       .listManaged()
       .find((wt) => {
         if (wt.taskId !== task.taskId) return false;
-        const a = path.resolve(wt.path);
-        const b = path.resolve(canonicalWorkspace);
-        return process.platform === "win32"
-          ? a.toLowerCase() === b.toLowerCase()
-          : a === b;
+        return (
+          normalizePathCmp(wt.path) === normalizePathCmp(canonicalWorkspace) ||
+          (wt.effectiveWorkspace
+            ? normalizePathCmp(wt.effectiveWorkspace) === normalizePathCmp(canonicalWorkspace)
+            : false)
+        );
       });
     const validatedApproval = this.enforceApprovalGate({
       task,
       mode,
-      canonicalWorkspace: managedMatch ? managedMatch.repoRoot : canonicalWorkspace,
+      canonicalWorkspace: managedMatch
+        ? managedMatch.relativeSubdir
+          ? path.join(managedMatch.repoRoot, managedMatch.relativeSubdir)
+          : managedMatch.repoRoot
+        : canonicalWorkspace,
       requireApproval: false,
       approvalId: params.approvalId,
       planVersion: params.planVersion,
@@ -1835,6 +2174,7 @@ export class HostService {
       task,
       adapter,
       sessionId: session.sessionId,
+      target,
       createSession: false,
       nativeSessionId: session.nativeSessionId,
       role,
@@ -1938,6 +2278,47 @@ export class HostService {
         this.queuedDispatches.delete(task.taskId);
       }
       const now = new Date().toISOString();
+      const latestInt = this.db.getLatestIntegrationByTask(task.taskId);
+      let cancelledIntegration = false;
+      if (latestInt) {
+        if (latestInt.stage === "MERGED" || latestInt.stage === "NO_CHANGES") {
+          this.emitIntegrationEvent(latestInt, {
+            reason: "cancel_requested_after_merge",
+            mergedCommit: latestInt.mergedCommit,
+          });
+          return {
+            taskId: task.taskId,
+            dispatchId: currentId ?? null,
+            status: task.status,
+            taskStatus: task.status,
+            cancelled: false,
+            forcedKill: false,
+          };
+        }
+        if (latestInt.mergeIntentPhase === "UPDATING_REF") {
+          this.emitIntegrationEvent(latestInt, {
+            reason: "cancel_deferred_during_ref_update",
+          });
+          return {
+            taskId: task.taskId,
+            dispatchId: currentId ?? null,
+            status: task.status,
+            taskStatus: task.status,
+            cancelled: false,
+            forcedKill: false,
+          };
+        }
+        if (latestInt.stage !== "MERGING") {
+          const cancelledRec = this.db.updateIntegration(latestInt.queueId, {
+            stage: "BLOCKED",
+            failureReason: params.reason ? `task_cancelled:${params.reason}` : "task_cancelled",
+            nextAction: null,
+            updatedAt: now,
+          });
+          this.emitIntegrationEvent(cancelledRec, { cancelled: true });
+          cancelledIntegration = true;
+        }
+      }
       let taskStatus = task.status;
       if (
         task.status !== "DONE" &&
@@ -1964,7 +2345,11 @@ export class HostService {
         dispatchId: currentId ?? null,
         status: taskStatus,
         taskStatus,
-        cancelled: !!queued || !!launchingId || (!!pending && this.finalizingExecutions.has(pending.dispatchId)),
+        cancelled:
+          cancelledIntegration ||
+          !!queued ||
+          !!launchingId ||
+          (!!pending && this.finalizingExecutions.has(pending.dispatchId)),
         forcedKill: false,
       };
     }
@@ -2442,6 +2827,7 @@ export class HostService {
         status: r.status,
         nativeSessionId: r.nativeSessionId,
         model: r.model,
+        target: r.target,
         durationMs: r.durationMs,
         startedAt: r.startedAt,
         endedAt: r.endedAt,
@@ -2474,7 +2860,9 @@ export class HostService {
   ): WorkerProbeResult {
     const cooldown = this.workerCooldowns.getActiveCooldown(worker);
     if (!cooldown) {
-      return result;
+      const modelCooldowns = this.workerCooldowns.listActiveCooldowns().flatMap(c =>
+        c.worker === worker && c.model ? [{ model: c.model, until: c.cooldownUntilIso }] : []);
+      return modelCooldowns.length ? { ...result, modelCooldowns } : result;
     }
     return {
       ...result,
@@ -2532,6 +2920,7 @@ export class HostService {
 
   private async requireAvailableAdapter(
     worker: WorkerName,
+    model?: string,
   ): Promise<WorkerAdapter> {
     const adapter = this.adapters.get(worker);
     if (!adapter) {
@@ -2541,6 +2930,9 @@ export class HostService {
       );
     }
     const probe = await this.probeWorker(adapter, false);
+    const blocked = probe.modelCooldowns?.find(c => c.model === (model ?? adapter.defaultModel));
+    if (blocked) throw new ZimoRpcError("WORKER_UNAVAILABLE",
+      `Model ${blocked.model} unavailable until ${blocked.until}`, { probe });
     if (!probe.available) {
       throw new ZimoRpcError(
         "WORKER_UNAVAILABLE",
@@ -2575,10 +2967,170 @@ export class HostService {
     }
 
     const now = new Date().toISOString();
-    const writeDispatchId = this.db.getTaskLatestWriteDispatchId(task.taskId);
+    const storedWt = this.db.getTaskWorktree(task.taskId);
+    let deliveryHeadCommit: string | null = null;
+    let deliveryId: string | null = null;
+    let deliveryRecord: TaskDeliveryRecord | null = null;
 
-    for (const check of params.checks) {
+    if (storedWt) {
+      const existingFinal = this.db.getLatestIntegrationByTask(task.taskId);
+      if (
+        existingFinal &&
+        (existingFinal.stage === "MERGED" || existingFinal.stage === "NO_CHANGES") &&
+        task.status === "DONE"
+      ) {
+        return {
+          taskId: task.taskId,
+          runId: task.runId,
+          taskStatus: "DONE",
+          runStatus: this.db.getRun(task.runId)?.status ?? "COMPLETED",
+          completed: true,
+          acceptancePassed: true,
+          integrationStage: existingFinal.stage,
+          deliveryId: existingFinal.deliveryId,
+          mergedCommit: existingFinal.mergedCommit,
+          integration: existingFinal,
+          missingCriteria: [],
+          failedCriteria: [],
+          acceptanceResults: this.db.listAcceptanceChecks(task.taskId),
+        };
+      }
+
+      const snapshotDir = storedWt.baseline?.snapshotPath ?? null;
+      const inspection = inspectTaskDelivery({
+        worktreeManager: this.worktreeManager,
+        worktree: {
+          taskId: storedWt.taskId,
+          repoRoot: storedWt.repoRoot,
+          repoCommonDir: storedWt.repoCommonDir,
+          relativeSubdir: storedWt.relativeSubdir,
+          targetBranch: storedWt.targetBranch,
+          effectiveWorkspace: storedWt.effectiveWorkspace,
+          path: storedWt.path,
+          branch: storedWt.branch,
+          baseCommit: storedWt.baseCommit,
+          baselineSnapshotId: storedWt.baselineSnapshotId,
+          createdAt: storedWt.createdAt,
+        },
+        expectedRepoCommonDir: storedWt.repoCommonDir ?? storedWt.repoRoot,
+        noChangesReason: params.noChangesReason ?? null,
+        snapshotDir,
+      });
+
+      if (!inspection.ok || !inspection.headCommit) {
+        const reason = `${inspection.reason ?? "delivery_invalid"}: ${inspection.detail ?? "Delivery verification failed"}`;
+        if (task.status === "READY" || task.status === "DONE") {
+          this.db.updateTaskStatus(task.taskId, "REVIEW", now, task.version);
+        }
+        return {
+          taskId: task.taskId,
+          runId: task.runId,
+          taskStatus: this.db.getTask(task.taskId)?.status ?? task.status,
+          runStatus: this.db.getRun(task.runId)?.status ?? "ACTIVE",
+          completed: false,
+          acceptancePassed: false,
+          reason,
+          missingCriteria: [],
+          failedCriteria: [],
+          acceptanceResults: this.db.listAcceptanceChecks(task.taskId),
+        };
+      }
+
+      deliveryHeadCommit = inspection.headCommit;
+      const existingDelivery = this.db.getLatestTaskDelivery(task.taskId);
+      const latestWriteId = this.db.getTaskLatestWriteDispatchId(task.taskId);
+      if (
+        existingDelivery &&
+        existingDelivery.planVersion === task.planVersion &&
+        existingDelivery.headCommit === deliveryHeadCommit &&
+        existingDelivery.noChanges === inspection.noChanges &&
+        existingDelivery.dispatchId === latestWriteId
+      ) {
+        deliveryRecord = existingDelivery;
+        deliveryId = existingDelivery.deliveryId;
+      } else {
+        let diffArtifactId: string | null = null;
+        if (inspection.diffPatch.length > 0) {
+          const artDir = path.join(this.zimoHome, "artifacts", task.runId, task.taskId, "deliveries");
+          fs.mkdirSync(artDir, { recursive: true });
+          const id = generateId("art");
+          const diffPath = path.join(artDir, `diff-${deliveryHeadCommit.slice(0, 12)}-${id}.patch`);
+          const buf = Buffer.from(inspection.diffPatch, "utf8");
+          fs.writeFileSync(diffPath, buf);
+          const diffArt: ArtifactRef = {
+            artifactId: id,
+            runId: task.runId,
+            taskId: task.taskId,
+            kind: "diff",
+            version: task.planVersion > 0 ? task.planVersion : 1,
+            locator: diffPath,
+            sha256: sha256Hex(buf),
+            producer: `host:delivery:${task.taskId}`,
+            sizeBytes: buf.byteLength,
+            createdAt: now,
+          };
+          this.db.insertArtifact(diffArt);
+          diffArtifactId = diffArt.artifactId;
+        }
+        const evidenceArtifactIds = [
+          ...new Set(
+            params.checks
+              .map((c) => c.evidenceArtifactId)
+              .filter((id): id is string => Boolean(id)),
+          ),
+        ];
+        deliveryRecord = {
+          deliveryId: generateId("dlv"),
+          taskId: task.taskId,
+          runId: task.runId,
+          dispatchId: latestWriteId,
+          planVersion: task.planVersion,
+          repoCommonDir: storedWt.repoCommonDir ?? storedWt.repoRoot,
+          repoRoot: storedWt.repoRoot,
+          relativeSubdir: storedWt.relativeSubdir ?? "",
+          targetBranch: storedWt.targetBranch ?? "",
+          worktreeBranch: storedWt.branch,
+          worktreePath: storedWt.path,
+          baseCommit: storedWt.baseCommit,
+          headCommit: deliveryHeadCommit,
+          changedFiles: inspection.changedFiles,
+          noChanges: inspection.noChanges,
+          noChangesReason: inspection.noChanges ? (params.noChangesReason?.trim() ?? null) : null,
+          diffArtifactId,
+          evidenceArtifactIds,
+          createdAt: now,
+        };
+        this.db.insertTaskDelivery(deliveryRecord);
+        deliveryId = deliveryRecord.deliveryId;
+      }
+    }
+
+    const writeDispatchId = this.db.getTaskLatestWriteDispatchId(task.taskId);
+    const latestWrite = writeDispatchId ? this.db.getExecution(writeDispatchId) : null;
+    const allChecks = this.db.listAcceptanceChecks(task.taskId);
+    const latestByCriterion = new Map<string, AcceptanceCheck>();
+    for (const check of allChecks) {
+      const sameCommit = storedWt
+        ? (check.headCommit ?? null) === deliveryHeadCommit
+        : true;
+      if (
+        check.planVersion === task.planVersion &&
+        (check.writeDispatchId ?? null) === writeDispatchId &&
+        sameCommit
+      ) {
+        latestByCriterion.set(check.criterion, check);
+      }
+    }
+    for (const check of params.checks) latestByCriterion.delete(check.criterion.trim());
+
+    // Revalidate retained passes at completion, appending only invalidations to the audit log.
+    const retained = [...latestByCriterion.values()].filter(
+      (c) => c.passed && (c.evidenceArtifactId || c.dispatchId),
+    );
+    const verified = new Set<string>();
+    for (const check of [...retained, ...params.checks]) {
       let valid = check.passed;
+      let dispatchId = check.dispatchId ?? null;
       let summary = check.evidenceSummary?.trim() || null;
       const failWith = (reason: string) => {
         valid = false;
@@ -2591,24 +3143,38 @@ export class HostService {
           failWith(`artifact_missing:${check.evidenceArtifactId}`);
         } else if (artifact.runId !== task.runId) {
           failWith(`artifact_wrong_run:${check.evidenceArtifactId}`);
-        } else if (!fs.existsSync(artifact.locator)) {
-          failWith(`artifact_file_missing:${check.evidenceArtifactId}`);
+        } else if (artifact.taskId !== task.taskId) {
+          failWith(`artifact_wrong_task:${artifact.artifactId}`);
+        } else if (artifact.kind === "plan" && artifact.version !== task.planVersion) {
+          failWith(`artifact_stale_plan:${artifact.artifactId}`);
         } else {
-          try {
-            const actualHash = sha256Hex(fs.readFileSync(artifact.locator));
-            if (actualHash !== artifact.sha256) {
-              failWith(`artifact_hash_mismatch:${check.evidenceArtifactId}`);
+          const producerDispatch = artifact.producer.match(/^[^:]+:(disp_.+)$/)?.[1];
+          if (producerDispatch) {
+            if (dispatchId && dispatchId !== producerDispatch) {
+              failWith(`artifact_dispatch_mismatch:${artifact.artifactId}`);
             }
-          } catch {
-            failWith(`artifact_unreadable:${check.evidenceArtifactId}`);
+            dispatchId = producerDispatch;
+          }
+          if (!verified.has(artifact.artifactId)) {
+            try {
+              if (sha256Hex(fs.readFileSync(artifact.locator)) !== artifact.sha256) {
+                failWith(`artifact_hash_mismatch:${artifact.artifactId}`);
+              } else {
+                verified.add(artifact.artifactId);
+              }
+            } catch {
+              failWith(`artifact_${fs.existsSync(artifact.locator) ? "unreadable" : "file_missing"}:${artifact.artifactId}`);
+            }
           }
         }
       }
 
-      if (check.dispatchId) {
-        const exec = this.db.getExecution(check.dispatchId);
+      if (dispatchId) {
+        const exec = this.db.getExecution(dispatchId);
         if (!exec || exec.taskId !== task.taskId) {
-          failWith(`dispatch_invalid:${check.dispatchId}`);
+          failWith(`dispatch_invalid:${dispatchId}`);
+        } else if ((exec.planVersion ?? 0) !== task.planVersion || (latestWrite && exec.attempt < latestWrite.attempt)) {
+          failWith(`dispatch_stale:${dispatchId}`);
         } else if (valid && exec.status !== "SUCCEEDED") {
           failWith(`dispatch_not_succeeded:${exec.status}`);
         }
@@ -2618,29 +3184,22 @@ export class HostService {
         failWith("missing_evidence");
       }
 
+      if ("recordedAt" in check && valid) continue;
       const stored: AcceptanceCheck = {
         criterion: check.criterion.trim(),
         passed: valid,
         evidenceArtifactId: check.evidenceArtifactId ?? null,
         evidenceSummary: summary,
         verifiedBy: check.verifiedBy,
-        dispatchId: check.dispatchId ?? null,
+        dispatchId,
         planVersion: task.planVersion,
         writeDispatchId,
+        ...(deliveryHeadCommit ? { headCommit: deliveryHeadCommit } : {}),
         recordedAt: now,
       };
       this.db.insertAcceptanceCheck(task.taskId, stored);
-    }
-
-    const allChecks = this.db.listAcceptanceChecks(task.taskId);
-    const currentChecks = allChecks.filter(
-      (c) =>
-        c.planVersion === task.planVersion &&
-        (c.writeDispatchId ?? null) === (writeDispatchId ?? null),
-    );
-    const latestByCriterion = new Map<string, AcceptanceCheck>();
-    for (const c of currentChecks) {
-      latestByCriterion.set(c.criterion, c);
+      allChecks.push(stored);
+      latestByCriterion.set(stored.criterion, stored);
     }
 
     const missingCriteria: string[] = [];
@@ -2668,9 +3227,300 @@ export class HostService {
       }
     }
 
-    const completed = missingCriteria.length === 0 && failedCriteria.length === 0;
+    const acceptancePassed = missingCriteria.length === 0 && failedCriteria.length === 0;
     let taskStatus: TaskStatus = task.status;
     let runStatus: RunStatus = this.db.getRun(task.runId)?.status ?? "ACTIVE";
+
+    // Isolated worktree tasks must pass delivery + merge gate before transitioning to DONE.
+    if (storedWt && deliveryRecord) {
+      if (!acceptancePassed) {
+        this.db.transaction(() => {
+          if (task.status === "READY" || task.status === "DONE") {
+            taskStatus = this.db.updateTaskStatus(task.taskId, "REVIEW", now, task.version).status;
+          }
+          runStatus = this.reconcileRunStatus(task.runId, now);
+        });
+        return {
+          taskId: task.taskId,
+          runId: task.runId,
+          taskStatus,
+          runStatus,
+          completed: false,
+          acceptancePassed: false,
+          deliveryId,
+          missingCriteria,
+          failedCriteria,
+          acceptanceResults: allChecks,
+        };
+      }
+
+      if (deliveryRecord.noChanges) {
+        let integration = this.db.getIntegrationByKey(
+          task.taskId,
+          task.planVersion,
+          deliveryRecord.headCommit,
+          deliveryRecord.targetBranch,
+        );
+        this.db.transaction(() => {
+          if (!integration) {
+            integration = {
+              queueId: generateId("mq"),
+              taskId: task.taskId,
+              runId: task.runId,
+              deliveryId: deliveryRecord!.deliveryId,
+              planVersion: task.planVersion,
+              repoCommonDir: deliveryRecord!.repoCommonDir,
+              targetBranch: deliveryRecord!.targetBranch,
+              worktreeBranch: deliveryRecord!.worktreeBranch,
+              headCommit: deliveryRecord!.headCommit,
+              strategy: "squash",
+              stage: "NO_CHANGES",
+              authorizationId: null,
+              expectedTargetCommit: null,
+              candidateCommit: null,
+              mergedCommit: null,
+              mergeIntentPhase: "NONE",
+              attempt: 0,
+              maxAttempts: this.resolveMaxReworkAttempts(task),
+              conflictFiles: [],
+              failedChecks: [],
+              checkResults: [],
+              failureReason: null,
+              nextAction: null,
+              cleanupStatus: "PENDING",
+              cleanupError: null,
+              enqueuedAt: now,
+              updatedAt: now,
+            };
+            this.db.insertIntegration(integration);
+          } else {
+            integration = this.db.updateIntegration(integration.queueId, {
+              stage: "NO_CHANGES",
+              updatedAt: now,
+            });
+          }
+          taskStatus = this.db.updateTaskStatus(task.taskId, "DONE", now).status;
+          this.db.updateTaskStopReason(task.taskId, null, now);
+          runStatus = this.reconcileRunStatus(task.runId, now);
+        });
+        const cleanupRes = this.attemptSafeDoneWorktreeCleanup(task.taskId, now);
+        integration = this.db.updateIntegration(integration!.queueId, {
+          cleanupStatus: cleanupRes.removed ? "CLEANED" : "FAILED",
+          cleanupError: cleanupRes.removed ? null : (cleanupRes.message ?? cleanupRes.reason),
+          nextAction: cleanupRes.removed
+            ? null
+            : `Retry worktree cleanup: zimo worktree remove ${task.taskId}`,
+          updatedAt: new Date().toISOString(),
+        });
+        this.emitIntegrationEvent(integration, { noChanges: true, reason: deliveryRecord.noChangesReason });
+        void this.drainQueuedDispatches();
+        return {
+          taskId: task.taskId,
+          runId: task.runId,
+          taskStatus,
+          runStatus,
+          completed: true,
+          acceptancePassed: true,
+          integrationStage: "NO_CHANGES",
+          deliveryId,
+          mergedCommit: null,
+          integration: integration!,
+          missingCriteria: [],
+          failedCriteria: [],
+          acceptanceResults: allChecks,
+        };
+      }
+
+      const auth = findMatchingMergeAuthorization(
+        this.db.listMergeAuthorizations({
+          repoCommonDir: deliveryRecord.repoCommonDir,
+          targetBranch: deliveryRecord.targetBranch,
+          activeOnly: true,
+        }),
+        {
+          repoCommonDir: deliveryRecord.repoCommonDir,
+          targetBranch: deliveryRecord.targetBranch,
+          taskId: task.taskId,
+          runId: task.runId,
+        },
+      );
+
+      if (!auth) {
+        let integration = this.db.getIntegrationByKey(
+          task.taskId,
+          task.planVersion,
+          deliveryRecord.headCommit,
+          deliveryRecord.targetBranch,
+        );
+        const nextAction = `Authorize merge via CLI: zimo merge authorize --workspace "${task.workspace}" --target-branch ${deliveryRecord.targetBranch} --task ${task.taskId}`;
+        if (!integration) {
+          integration = {
+            queueId: generateId("mq"),
+            taskId: task.taskId,
+            runId: task.runId,
+            deliveryId: deliveryRecord.deliveryId,
+            planVersion: task.planVersion,
+            repoCommonDir: deliveryRecord.repoCommonDir,
+            targetBranch: deliveryRecord.targetBranch,
+            worktreeBranch: deliveryRecord.worktreeBranch,
+            headCommit: deliveryRecord.headCommit,
+            strategy: "squash",
+            stage: "AWAITING_AUTH",
+            authorizationId: null,
+            expectedTargetCommit: null,
+            candidateCommit: null,
+            mergedCommit: null,
+            mergeIntentPhase: "NONE",
+            attempt: 0,
+            maxAttempts: this.resolveMaxReworkAttempts(task),
+            conflictFiles: [],
+            failedChecks: [],
+            checkResults: [],
+            failureReason: "merge_authorization_required",
+            nextAction,
+            cleanupStatus: "PENDING",
+            cleanupError: null,
+            enqueuedAt: now,
+            updatedAt: now,
+          };
+          this.db.insertIntegration(integration);
+        } else {
+          integration = this.db.updateIntegration(integration.queueId, {
+            stage: "AWAITING_AUTH",
+            authorizationId: null,
+            failureReason: "merge_authorization_required",
+            nextAction,
+            updatedAt: now,
+          });
+        }
+        if (task.status === "READY" || task.status === "DONE") {
+          taskStatus = this.db.updateTaskStatus(task.taskId, "REVIEW", now, task.version).status;
+        }
+        runStatus = this.reconcileRunStatus(task.runId, now);
+        this.emitIntegrationEvent(integration, { acceptancePassed: true });
+        return {
+          taskId: task.taskId,
+          runId: task.runId,
+          taskStatus,
+          runStatus,
+          completed: false,
+          acceptancePassed: true,
+          integrationStage: "AWAITING_AUTH",
+          deliveryId,
+          mergedCommit: null,
+          reason: "merge_authorization_required",
+          integration,
+          missingCriteria: [],
+          failedCriteria: [],
+          acceptanceResults: allChecks,
+        };
+      }
+
+      if (params.integrationChecks?.length) {
+        // Persist extra checks only for this task's delivery run when supplied by trusted orchestrator.
+        task.integrationChecks = mergeCheckCommands(task.integrationChecks, params.integrationChecks);
+      }
+
+      let integration = this.db.getIntegrationByKey(
+        task.taskId,
+        task.planVersion,
+        deliveryRecord.headCommit,
+        deliveryRecord.targetBranch,
+      );
+      if (!integration) {
+        integration = {
+          queueId: generateId("mq"),
+          taskId: task.taskId,
+          runId: task.runId,
+          deliveryId: deliveryRecord.deliveryId,
+          planVersion: task.planVersion,
+          repoCommonDir: deliveryRecord.repoCommonDir,
+          targetBranch: deliveryRecord.targetBranch,
+          worktreeBranch: deliveryRecord.worktreeBranch,
+          headCommit: deliveryRecord.headCommit,
+          strategy: auth.strategy,
+          stage: "MERGE_PENDING",
+          authorizationId: auth.authorizationId,
+          expectedTargetCommit: null,
+          candidateCommit: null,
+          mergedCommit: null,
+          mergeIntentPhase: "NONE",
+          attempt: 0,
+          maxAttempts: this.resolveMaxReworkAttempts(task),
+          conflictFiles: [],
+          failedChecks: [],
+          checkResults: [],
+          failureReason: null,
+          nextAction: "Waiting for serial merge queue turn",
+          cleanupStatus: "PENDING",
+          cleanupError: null,
+          enqueuedAt: now,
+          updatedAt: now,
+        };
+        this.db.insertIntegration(integration);
+      } else if (integration.stage === "MERGED") {
+        taskStatus = this.db.updateTaskStatus(task.taskId, "DONE", now).status;
+        runStatus = this.reconcileRunStatus(task.runId, now);
+        return {
+          taskId: task.taskId,
+          runId: task.runId,
+          taskStatus,
+          runStatus,
+          completed: true,
+          acceptancePassed: true,
+          integrationStage: "MERGED",
+          deliveryId: integration.deliveryId,
+          mergedCommit: integration.mergedCommit,
+          integration,
+          missingCriteria: [],
+          failedCriteria: [],
+          acceptanceResults: allChecks,
+        };
+      } else {
+        integration = this.db.updateIntegration(integration.queueId, {
+          stage: "MERGE_PENDING",
+          authorizationId: auth.authorizationId,
+          failureReason: null,
+          nextAction: "Waiting for serial merge queue turn",
+          updatedAt: now,
+        });
+      }
+      if (task.status === "READY" || task.status === "DONE") {
+        taskStatus = this.db.updateTaskStatus(task.taskId, "REVIEW", now, task.version).status;
+      }
+      runStatus = this.reconcileRunStatus(task.runId, now);
+      this.emitIntegrationEvent(integration, { acceptancePassed: true, enqueued: true });
+
+      if (params.autoProcessMerge !== false) {
+        await this.processMergeQueue(
+          deliveryRecord.repoCommonDir,
+          deliveryRecord.targetBranch,
+          params.integrationChecks ? { taskId: task.taskId, checks: params.integrationChecks } : undefined,
+        );
+      }
+
+      const freshInt = this.db.getIntegration(integration.queueId) ?? integration;
+      const freshTask = this.db.getTask(task.taskId) ?? task;
+      const freshRunStatus = this.db.getRun(task.runId)?.status ?? runStatus;
+      return {
+        taskId: task.taskId,
+        runId: task.runId,
+        taskStatus: freshTask.status,
+        runStatus: freshRunStatus,
+        completed: freshTask.status === "DONE",
+        acceptancePassed: true,
+        integrationStage: freshInt.stage,
+        deliveryId,
+        mergedCommit: freshInt.mergedCommit,
+        ...(freshInt.failureReason ? { reason: freshInt.failureReason } : {}),
+        integration: freshInt,
+        missingCriteria: [],
+        failedCriteria: [],
+        acceptanceResults: allChecks,
+      };
+    }
+
+    const completed = acceptancePassed;
     this.db.transaction(() => {
       if (completed) {
         if (task.status !== "DONE") {
@@ -2729,6 +3579,7 @@ export class HostService {
       taskStatus,
       runStatus,
       completed,
+      acceptancePassed,
       missingCriteria,
       failedCriteria,
       acceptanceResults: allChecks,
@@ -2736,17 +3587,1147 @@ export class HostService {
   }
 
   private assertAuthorizedExecutionWorkspace(ws: string): string {
-    const resolved = path.resolve(ws);
+    const resolved = normalizePathCmp(ws);
     const managed = this.worktreeManager.listManaged().find((wt) => {
-      const target = path.resolve(wt.path);
-      return process.platform === "win32"
-        ? target.toLowerCase() === resolved.toLowerCase()
-        : target === resolved;
+      if (normalizePathCmp(wt.path) === resolved) return true;
+      if (wt.effectiveWorkspace && normalizePathCmp(wt.effectiveWorkspace) === resolved) {
+        return true;
+      }
+      return false;
     });
-    if (managed && fs.existsSync(managed.path)) {
-      return fs.realpathSync(managed.path);
+    if (managed) {
+      const target =
+        managed.effectiveWorkspace && normalizePathCmp(managed.effectiveWorkspace) === resolved
+          ? managed.effectiveWorkspace
+          : managed.path;
+      if (fs.existsSync(target)) {
+        return fs.realpathSync(target);
+      }
     }
     return this.workspaceGuard.assertAllowed(ws);
+  }
+
+  private resolveMaxReworkAttempts(task: TaskRecord): number {
+    return (
+      task.budget?.maxReworkAttempts ??
+      this.defaultTaskBudget?.maxReworkAttempts ??
+      DEFAULT_MAX_REWORK_ATTEMPTS
+    );
+  }
+
+  private emitIntegrationEvent(
+    integration: IntegrationRecord,
+    extra?: Record<string, unknown>,
+  ): void {
+    this.traceWriter.emit({
+      runId: integration.runId,
+      taskId: integration.taskId,
+      eventType: "integration.updated",
+      source: "host",
+      timestamp: integration.updatedAt,
+      status: integration.stage,
+      payload: {
+        queueId: integration.queueId,
+        deliveryId: integration.deliveryId,
+        planVersion: integration.planVersion,
+        targetBranch: integration.targetBranch,
+        worktreeBranch: integration.worktreeBranch,
+        headCommit: integration.headCommit,
+        mergedCommit: integration.mergedCommit,
+        stage: integration.stage,
+        conflictFiles: integration.conflictFiles,
+        failureReason: integration.failureReason,
+        nextAction: integration.nextAction,
+        cleanupStatus: integration.cleanupStatus,
+        cleanupError: integration.cleanupError,
+        ...(extra ?? {}),
+      },
+    });
+  }
+
+  private prepareTaskWorktree(input: {
+    task: TaskRecord;
+    canonicalWorkspace: string;
+    targetBranch: string | null;
+    deps: readonly string[];
+    includeBaselineDrafts: boolean;
+    baselineDraftPaths?: readonly string[];
+  }): {
+    path: string;
+    effectiveWorkspace: string;
+    branch: string;
+    baseCommit: string;
+    repoCommonDir: string;
+    targetBranch: string;
+    baseline: BaselineDraftInfo | null;
+  } {
+    const existingWt = this.db.getTaskWorktree(input.task.taskId);
+    if (existingWt) {
+      const check = this.worktreeManager.verifyOwnership(
+        existingWt,
+        existingWt.repoCommonDir,
+      );
+      if (!check.ok) {
+        throw new ZimoRpcError(
+          "INVALID_STATE_TRANSITION",
+          `Existing managed worktree for ${input.task.taskId} failed ownership check (${check.reason}): ${check.detail ?? ""}`,
+          { reason: check.reason },
+        );
+      }
+      return {
+        path: existingWt.path,
+        effectiveWorkspace: existingWt.effectiveWorkspace ?? existingWt.path,
+        branch: existingWt.branch,
+        baseCommit: existingWt.baseCommit,
+        repoCommonDir: existingWt.repoCommonDir ?? existingWt.repoRoot,
+        targetBranch: existingWt.targetBranch ?? "",
+        baseline: existingWt.baseline ?? null,
+      };
+    }
+
+    const repo = inspectGitRepo(input.canonicalWorkspace, input.targetBranch);
+    if (!repo.isGitRepo || repo.errorReason || !repo.baseCommit || !repo.targetBranch) {
+      throw new ZimoRpcError(
+        "INVALID_STATE_TRANSITION",
+        `Failed to resolve repository baseline for ${input.task.taskId}: ${repo.isGitRepo ? (repo.detail ?? repo.errorReason) : repo.reason}`,
+        { reason: repo.isGitRepo ? repo.errorReason : repo.reason },
+      );
+    }
+
+    // Verify every completed dependency that merged into Git is present in the freshly resolved baseCommit.
+    for (const depId of input.deps) {
+      const depInt = this.db.getLatestIntegrationByTask(depId);
+      if (depInt?.stage === "MERGED" && depInt.mergedCommit) {
+        if (
+          normalizePathCmp(depInt.repoCommonDir) === normalizePathCmp(repo.repoCommonDir) &&
+          depInt.targetBranch === repo.targetBranch &&
+          !isCommitAncestor(repo.repoRoot, depInt.mergedCommit, repo.baseCommit)
+        ) {
+          throw new ZimoRpcError(
+            "INVALID_STATE_TRANSITION",
+            `Dependency ${depId} merged commit ${depInt.mergedCommit.slice(0, 12)} is not yet contained in ${repo.targetBranch} (${repo.baseCommit.slice(0, 12)})`,
+            { reason: "dependency_not_merged", dependencyTaskId: depId },
+          );
+        }
+      }
+    }
+
+    const drafts = inspectLocalDrafts(repo.repoRoot);
+    let snapshotMeta: {
+      snapshotId: string;
+      snapshotPath: string;
+      snapshotSha256: string;
+      snapshotPaths: string[];
+    } | null = null;
+    if (input.includeBaselineDrafts && drafts.hasLocalChanges) {
+      const snapshotId = generateId("snap");
+      const snapshotDir = path.join(
+        this.zimoHome,
+        "artifacts",
+        input.task.runId,
+        input.task.taskId,
+        `baseline-${snapshotId}`,
+      );
+      const manifest = createBaselineSnapshot({
+        repoRoot: repo.repoRoot,
+        repoCommonDir: repo.repoCommonDir,
+        baseCommit: repo.baseCommit,
+        snapshotDir,
+        snapshotId,
+        drafts,
+        includePaths: input.baselineDraftPaths,
+      });
+      snapshotMeta = {
+        snapshotId,
+        snapshotPath: snapshotDir,
+        snapshotSha256: manifest.snapshotSha256,
+        snapshotPaths: Object.keys(manifest.fileHashes).sort(),
+      };
+    }
+
+    const baselineInfo = buildBaselineDraftInfo(repo, drafts, snapshotMeta);
+    const initialCheckout = this.worktreeManager.inspectTargetCheckout(
+      repo.repoRoot,
+      repo.targetBranch,
+    );
+    if (initialCheckout.checkedOutAt) {
+      baselineInfo.targetCheckoutPath = initialCheckout.checkedOutAt;
+    }
+    let created;
+    try {
+      created = this.worktreeManager.createForTask({
+        repoRoot: repo.repoRoot,
+        repoCommonDir: repo.repoCommonDir,
+        relativeSubdir: repo.relativeSubdir,
+        targetBranch: repo.targetBranch,
+        taskId: input.task.taskId,
+        baseCommit: repo.baseCommit,
+        baselineSnapshotId: snapshotMeta?.snapshotId ?? null,
+      });
+    } catch (err) {
+      throw new ZimoRpcError(
+        "INVALID_STATE_TRANSITION",
+        `Failed to create managed git worktree for ${input.task.taskId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    if (snapshotMeta) {
+      applyBaselineSnapshot(created.path, snapshotMeta.snapshotPath);
+    }
+
+    const now = new Date().toISOString();
+    const effectiveWorkspace = created.effectiveWorkspace ?? created.path;
+    this.db.transaction(() => {
+      if (!input.task.targetBranch) {
+        this.db.updateTaskTargetBranch(input.task.taskId, repo.targetBranch!, now);
+      }
+      this.db.upsertTaskWorktree({
+        taskId: input.task.taskId,
+        repoRoot: created.repoRoot,
+        repoCommonDir: created.repoCommonDir ?? repo.repoCommonDir,
+        relativeSubdir: created.relativeSubdir ?? repo.relativeSubdir,
+        targetBranch: created.targetBranch ?? repo.targetBranch!,
+        path: created.path,
+        effectiveWorkspace,
+        branch: created.branch,
+        baseCommit: created.baseCommit,
+        baseline: baselineInfo,
+        baselineSnapshotId: snapshotMeta?.snapshotId ?? null,
+        cleanupStatus: "PENDING",
+        cleanupError: null,
+        createdAt: created.createdAt,
+        updatedAt: now,
+      });
+    });
+
+    return {
+      path: created.path,
+      effectiveWorkspace,
+      branch: created.branch,
+      baseCommit: created.baseCommit,
+      repoCommonDir: created.repoCommonDir ?? repo.repoCommonDir,
+      targetBranch: created.targetBranch ?? repo.targetBranch,
+      baseline: baselineInfo,
+    };
+  }
+
+  private attemptSafeDoneWorktreeCleanup(taskId: string, now: string) {
+    const task = this.db.getTask(taskId);
+    if (task && task.status !== "DONE" && this.db.getLatestIntegrationByTask(taskId)?.stage !== "MERGED" && this.db.getLatestIntegrationByTask(taskId)?.stage !== "NO_CHANGES") {
+      return { removed: false, reason: "task_not_done", message: "Only DONE tasks are auto-cleaned" };
+    }
+    const res = this.worktreeManager.removeForTask(taskId);
+    if (this.db.getTaskWorktree(taskId)) {
+      this.db.updateTaskWorktreeCleanup(
+        taskId,
+        res.removed ? "CLEANED" : "FAILED",
+        res.removed ? null : (res.message ?? res.reason),
+        now,
+      );
+    }
+    return res;
+  }
+
+  private reconcileMergeQueueOnStartup(): void {
+    const inFlight = this.db.listIntegrations({ stages: ["MERGING"] });
+    if (inFlight.length === 0) return;
+    const now = new Date().toISOString();
+    for (const item of inFlight) {
+      const delivery = this.db.getTaskDelivery(item.deliveryId);
+      const wt = this.db.getTaskWorktree(item.taskId);
+      const repoRoot = delivery?.repoRoot ?? wt?.repoRoot;
+      if (!repoRoot || !fs.existsSync(repoRoot)) {
+        const blocked = this.db.updateIntegration(item.queueId, {
+          stage: "BLOCKED",
+          mergeIntentPhase: "NONE",
+          failureReason: "interrupted_merge_repo_missing",
+          nextAction: "Verify repository path and inspect git history before retrying",
+          updatedAt: now,
+        });
+        const task = this.db.getTask(item.taskId);
+        if (task && task.status !== "DONE" && task.status !== "CANCELLED") {
+          this.db.updateTaskStatus(task.taskId, "BLOCKED", now, task.version);
+          this.db.updateTaskStopReason(task.taskId, "interrupted_merge_repo_missing", now);
+          this.reconcileRunStatus(task.runId, now);
+        }
+        this.emitIntegrationEvent(blocked, { reconciledOnStartup: true });
+        continue;
+      }
+
+      if (
+        item.candidateCommit &&
+        isCandidateInTargetBranch(repoRoot, item.targetBranch, item.candidateCommit)
+      ) {
+        const cleanupRes = this.attemptSafeDoneWorktreeCleanup(item.taskId, now);
+        let merged!: IntegrationRecord;
+        this.db.transaction(() => {
+          merged = this.db.updateIntegration(item.queueId, {
+            stage: "MERGED",
+            mergedCommit: item.candidateCommit,
+            mergeIntentPhase: "NONE",
+            failureReason: null,
+            nextAction: cleanupRes.removed
+              ? null
+              : `Retry worktree cleanup: zimo worktree remove ${item.taskId}`,
+            cleanupStatus: cleanupRes.removed ? "CLEANED" : "FAILED",
+            cleanupError: cleanupRes.removed ? null : (cleanupRes.message ?? cleanupRes.reason),
+            updatedAt: now,
+          });
+          const task = this.db.getTask(item.taskId);
+          if (task && task.status !== "DONE") {
+            this.db.updateTaskStatus(task.taskId, "DONE", now);
+            this.db.updateTaskStopReason(task.taskId, null, now);
+          }
+          this.reconcileRunStatus(item.runId, now);
+        });
+        this.emitIntegrationEvent(merged, { reconciledOnStartup: true, recoveredMerged: true });
+        continue;
+      }
+
+      const currentTarget = resolveBranchCommit(repoRoot, item.targetBranch);
+      if (item.expectedTargetCommit && currentTarget === item.expectedTargetCommit) {
+        const requeued = this.db.updateIntegration(item.queueId, {
+          stage: "MERGE_PENDING",
+          mergeIntentPhase: "NONE",
+          candidateCommit: null,
+          failureReason: "interrupted_before_target_update",
+          nextAction: `Revalidate and resume: zimo merge process --task ${item.taskId}`,
+          updatedAt: now,
+        });
+        this.emitIntegrationEvent(requeued, { reconciledOnStartup: true, targetUnchanged: true });
+        continue;
+      }
+
+      const blocked = this.db.updateIntegration(item.queueId, {
+        stage: "BLOCKED",
+        mergeIntentPhase: "NONE",
+        failureReason: "interrupted_merge_ambiguous_state",
+        nextAction: `Inspect git log on ${item.targetBranch} and task branch ${item.worktreeBranch} before retrying`,
+        updatedAt: now,
+      });
+      const task = this.db.getTask(item.taskId);
+      if (task && task.status !== "DONE" && task.status !== "CANCELLED") {
+        this.db.updateTaskStatus(task.taskId, "BLOCKED", now, task.version);
+        this.db.updateTaskStopReason(task.taskId, "interrupted_merge_ambiguous_state", now);
+        this.reconcileRunStatus(task.runId, now);
+      }
+      this.emitIntegrationEvent(blocked, { reconciledOnStartup: true });
+    }
+  }
+
+  private resolveRepoCommonDirForParams(params: {
+    repoCommonDir?: string;
+    workspace?: string;
+    targetBranch?: string;
+  }): string | undefined {
+    if (params.repoCommonDir) return params.repoCommonDir;
+    if (!params.workspace) return undefined;
+    const repo = inspectGitRepo(params.workspace, params.targetBranch);
+    return repo.isGitRepo ? repo.repoCommonDir : undefined;
+  }
+
+  private async processMergeQueue(
+    repoCommonDir: string,
+    targetBranch: string,
+    extraChecks?: { taskId: string; checks: readonly IntegrationCheckCommand[] },
+  ): Promise<IntegrationRecord[]> {
+    const normalizedBranch = targetBranch.replace(/^refs\/heads\//, "");
+    const key = integrationQueueKey(repoCommonDir, normalizedBranch);
+    const prev = this.mergeQueueLocks.get(key) ?? Promise.resolve([]);
+    const run = prev
+      .catch(() => [])
+      .then(() => this.drainMergeQueueUnlocked(repoCommonDir, normalizedBranch, extraChecks));
+    this.mergeQueueLocks.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (this.mergeQueueLocks.get(key) === run) {
+        this.mergeQueueLocks.delete(key);
+      }
+    }
+  }
+
+  private async drainMergeQueueUnlocked(
+    repoCommonDir: string,
+    targetBranch: string,
+    extraChecks?: { taskId: string; checks: readonly IntegrationCheckCommand[] },
+  ): Promise<IntegrationRecord[]> {
+    const processed: IntegrationRecord[] = [];
+    const wantRepo = normalizePathCmp(repoCommonDir);
+    const candidates = this.db
+      .listIntegrations({ targetBranch, stages: ["MERGE_PENDING"] })
+      .filter((item) => normalizePathCmp(item.repoCommonDir) === wantRepo);
+
+    for (const entry of candidates) {
+      const fresh = this.db.getIntegration(entry.queueId);
+      if (!fresh || fresh.stage !== "MERGE_PENDING") continue;
+      const scopedChecks =
+        extraChecks && extraChecks.taskId === fresh.taskId
+          ? extraChecks.checks
+          : undefined;
+      const result = await this.integrateOneEntry(fresh, scopedChecks);
+      processed.push(result);
+    }
+    return processed;
+  }
+
+  private async integrateOneEntry(
+    entry: IntegrationRecord,
+    extraChecks?: readonly IntegrationCheckCommand[],
+  ): Promise<IntegrationRecord> {
+    const task = this.db.getTask(entry.taskId);
+    const delivery = this.db.getTaskDelivery(entry.deliveryId);
+    const wt = this.db.getTaskWorktree(entry.taskId);
+    const now = new Date().toISOString();
+
+    if (!task || !delivery || !wt) {
+      return this.db.updateIntegration(entry.queueId, {
+        stage: "BLOCKED",
+        failureReason: "missing_delivery_or_worktree_record",
+        nextAction: "Inspect task state and re-run verification",
+        updatedAt: now,
+      });
+    }
+    if (task.status === "CANCELLED") {
+      return this.db.updateIntegration(entry.queueId, {
+        stage: "BLOCKED",
+        failureReason: "task_cancelled",
+        nextAction: null,
+        updatedAt: now,
+      });
+    }
+    if (task.planVersion !== entry.planVersion || delivery.headCommit !== entry.headCommit) {
+      return this.db.updateIntegration(entry.queueId, {
+        stage: "BLOCKED",
+        failureReason: "stale_delivery_version",
+        nextAction: "Re-verify the latest plan version and delivery commit",
+        updatedAt: now,
+      });
+    }
+
+    const latestAuth = findMatchingMergeAuthorization(
+      this.db.listMergeAuthorizations({
+        repoCommonDir: entry.repoCommonDir,
+        targetBranch: entry.targetBranch,
+        activeOnly: true,
+      }),
+      {
+        repoCommonDir: entry.repoCommonDir,
+        targetBranch: entry.targetBranch,
+        taskId: entry.taskId,
+        runId: entry.runId,
+      },
+    );
+    if (!latestAuth) {
+      const waiting = this.db.updateIntegration(entry.queueId, {
+        stage: "AWAITING_AUTH",
+        authorizationId: null,
+        failureReason: "merge_authorization_revoked_or_missing",
+        nextAction: `Authorize merge: zimo merge authorize --workspace "${task.workspace}" --target-branch ${entry.targetBranch} --task ${task.taskId}`,
+        updatedAt: now,
+      });
+      this.emitIntegrationEvent(waiting);
+      return waiting;
+    }
+
+    const priorTotalAttempts = this.db
+      .listIntegrations({ taskId: task.taskId })
+      .filter((item) => item.planVersion === entry.planVersion)
+      .reduce((sum, item) => sum + item.attempt, 0);
+    const attempt = entry.attempt + 1;
+    const totalAttempts = priorTotalAttempts + 1;
+    let merging = this.db.updateIntegration(entry.queueId, {
+      stage: "MERGING",
+      authorizationId: latestAuth.authorizationId,
+      attempt,
+      failureReason: null,
+      nextAction: "Building and verifying squash candidate",
+      updatedAt: now,
+    });
+    this.emitIntegrationEvent(merging);
+
+    const checks = mergeCheckCommands(
+      task.integrationChecks,
+      latestAuth.integrationChecks,
+      extraChecks,
+    );
+    const maxTargetRetries = 3;
+
+    for (let retry = 0; retry < maxTargetRetries; retry += 1) {
+      const expectedTargetCommit = resolveBranchCommit(delivery.repoRoot, entry.targetBranch);
+      if (!expectedTargetCommit) {
+        const blocked = this.db.updateIntegration(entry.queueId, {
+          stage: "BLOCKED",
+          mergeIntentPhase: "NONE",
+          failureReason: `target_branch_missing:${entry.targetBranch}`,
+          nextAction: `Restore or create branch ${entry.targetBranch} and retry merge`,
+          updatedAt: new Date().toISOString(),
+        });
+        this.db.updateTaskStatus(task.taskId, "BLOCKED", blocked.updatedAt);
+        this.db.updateTaskStopReason(task.taskId, blocked.failureReason, blocked.updatedAt);
+        this.reconcileRunStatus(task.runId, blocked.updatedAt);
+        this.emitIntegrationEvent(blocked);
+        return blocked;
+      }
+
+      const preCheckout = this.worktreeManager.inspectTargetCheckout(
+        delivery.repoRoot,
+        entry.targetBranch,
+        expectedTargetCommit,
+        wt.baseline?.targetCheckoutPath ?? null,
+      );
+      if (!preCheckout.clean) {
+        const blocked = this.db.updateIntegration(entry.queueId, {
+          stage: "BLOCKED",
+          mergeIntentPhase: "NONE",
+          expectedTargetCommit,
+          failureReason: `${preCheckout.reason ?? "target_not_clean"}: ${preCheckout.detail ?? ""}`,
+          nextAction: `Resolve target checkout (${preCheckout.checkedOutAt ?? entry.targetBranch}) and run: zimo merge retry --task ${task.taskId}`,
+          updatedAt: new Date().toISOString(),
+        });
+        this.db.updateTaskStatus(task.taskId, "BLOCKED", blocked.updatedAt);
+        this.db.updateTaskStopReason(task.taskId, preCheckout.reason ?? "target_not_clean", blocked.updatedAt);
+        this.reconcileRunStatus(task.runId, blocked.updatedAt);
+        this.emitIntegrationEvent(blocked);
+        return blocked;
+      }
+
+      const checkArtDir = path.join(
+        this.zimoHome,
+        "artifacts",
+        task.runId,
+        task.taskId,
+        `integration-${entry.queueId}-a${attempt}-r${retry}`,
+      );
+      const candidateRes = buildAndVerifySquashCandidate({
+        worktreeManager: this.worktreeManager,
+        repoRoot: delivery.repoRoot,
+        repoCommonDir: delivery.repoCommonDir,
+        targetBranch: entry.targetBranch,
+        expectedTargetCommit,
+        taskId: task.taskId,
+        runId: task.runId,
+        deliveryId: delivery.deliveryId,
+        planVersion: entry.planVersion,
+        baseCommit: delivery.baseCommit,
+        headCommit: delivery.headCommit,
+        goal: task.goal,
+        evidenceArtifactIds: delivery.evidenceArtifactIds,
+        checks,
+        persistCheckArtifact: (name, fileName, content) => {
+          fs.mkdirSync(checkArtDir, { recursive: true });
+          const fp = path.join(checkArtDir, fileName);
+          const buf = Buffer.from(content, "utf8");
+          fs.writeFileSync(fp, buf);
+          const artId = generateId("art");
+          this.db.insertArtifact({
+            artifactId: artId,
+            runId: task.runId,
+            taskId: task.taskId,
+            kind: "test_result",
+            version: entry.planVersion > 0 ? entry.planVersion : 1,
+            locator: fp,
+            sha256: sha256Hex(buf),
+            producer: `host:integration:${name}`,
+            sizeBytes: buf.byteLength,
+            createdAt: new Date().toISOString(),
+          });
+          return artId;
+        },
+      });
+
+      if (!candidateRes.ok || !candidateRes.candidateCommit) {
+        const exhausted = totalAttempts >= entry.maxAttempts;
+        const nextStage = candidateRes.kind === "git_error" || exhausted ? "BLOCKED" : "REWORK";
+        const ts = new Date().toISOString();
+        const reason = candidateRes.detail ?? candidateRes.kind ?? "integration_failed";
+        const updated = this.db.updateIntegration(entry.queueId, {
+          stage: nextStage,
+          mergeIntentPhase: "NONE",
+          expectedTargetCommit,
+          candidateCommit: candidateRes.candidateCommit,
+          conflictFiles: candidateRes.conflictFiles,
+          checkResults: candidateRes.checkResults,
+          failedChecks: candidateRes.failedChecks,
+          failureReason: reason,
+          nextAction:
+            nextStage === "REWORK"
+              ? `Rework task ${task.taskId} in ${wt.effectiveWorkspace} against ${entry.targetBranch}@${expectedTargetCommit.slice(0, 12)}, commit, re-verify, and re-run complete_task`
+              : `Resolve integration blocker (${reason}) and inspect ${wt.branch}`,
+          updatedAt: ts,
+        });
+        if (nextStage === "BLOCKED") {
+          this.db.updateTaskStatus(task.taskId, "BLOCKED", ts);
+          this.db.updateTaskStopReason(task.taskId, exhausted ? "rework_budget_exhausted" : (candidateRes.kind ?? "integration_failed"), ts);
+        } else {
+          this.db.updateTaskStatus(task.taskId, "REVIEW", ts);
+          this.db.updateTaskStopReason(task.taskId, `integration_${candidateRes.kind ?? "rework"}`, ts);
+        }
+        this.reconcileRunStatus(task.runId, ts);
+        this.emitIntegrationEvent(updated, {
+          reworkRequired: nextStage === "REWORK",
+          budgetExhausted: exhausted,
+        });
+        return updated;
+      }
+
+      // Re-verify authorization, cancellation, task version, source commit, and target commit before moving ref.
+      const freshTask = this.db.getTask(task.taskId);
+      const authStillActive = findMatchingMergeAuthorization(
+        this.db.listMergeAuthorizations({
+          repoCommonDir: entry.repoCommonDir,
+          targetBranch: entry.targetBranch,
+          activeOnly: true,
+        }),
+        {
+          repoCommonDir: entry.repoCommonDir,
+          targetBranch: entry.targetBranch,
+          taskId: entry.taskId,
+          runId: entry.runId,
+        },
+      );
+      if (!freshTask || freshTask.status === "CANCELLED") {
+        if (candidateRes.integrationWtPath) {
+          this.worktreeManager.cleanupIntegrationWorktree(delivery.repoRoot, candidateRes.integrationWtPath);
+        }
+        const blocked = this.db.updateIntegration(entry.queueId, {
+          stage: "BLOCKED",
+          mergeIntentPhase: "NONE",
+          failureReason: "task_cancelled_before_ref_update",
+          nextAction: null,
+          updatedAt: new Date().toISOString(),
+        });
+        this.emitIntegrationEvent(blocked);
+        return blocked;
+      }
+      if (!authStillActive) {
+        if (candidateRes.integrationWtPath) {
+          this.worktreeManager.cleanupIntegrationWorktree(delivery.repoRoot, candidateRes.integrationWtPath);
+        }
+        const waiting = this.db.updateIntegration(entry.queueId, {
+          stage: "AWAITING_AUTH",
+          authorizationId: null,
+          mergeIntentPhase: "NONE",
+          failureReason: "merge_authorization_revoked_before_ref_update",
+          nextAction: `Re-authorize merge for ${task.taskId} on ${entry.targetBranch}`,
+          updatedAt: new Date().toISOString(),
+        });
+        this.emitIntegrationEvent(waiting);
+        return waiting;
+      }
+      if (freshTask.planVersion !== entry.planVersion) {
+        if (candidateRes.integrationWtPath) {
+          this.worktreeManager.cleanupIntegrationWorktree(delivery.repoRoot, candidateRes.integrationWtPath);
+        }
+        const blocked = this.db.updateIntegration(entry.queueId, {
+          stage: "BLOCKED",
+          mergeIntentPhase: "NONE",
+          failureReason: "plan_version_changed_before_ref_update",
+          nextAction: "Re-verify the updated plan version",
+          updatedAt: new Date().toISOString(),
+        });
+        this.emitIntegrationEvent(blocked);
+        return blocked;
+      }
+      const targetNow = resolveBranchCommit(delivery.repoRoot, entry.targetBranch);
+      if (targetNow !== expectedTargetCommit) {
+        if (candidateRes.integrationWtPath) {
+          this.worktreeManager.cleanupIntegrationWorktree(delivery.repoRoot, candidateRes.integrationWtPath);
+        }
+        continue;
+      }
+
+      if (candidateRes.alreadyContained) {
+        const ts = new Date().toISOString();
+        const cleanupRes = this.attemptSafeDoneWorktreeCleanup(task.taskId, ts);
+        let merged!: IntegrationRecord;
+        this.db.transaction(() => {
+          merged = this.db.updateIntegration(entry.queueId, {
+            stage: "MERGED",
+            expectedTargetCommit,
+            candidateCommit: expectedTargetCommit,
+            mergedCommit: expectedTargetCommit,
+            mergeIntentPhase: "NONE",
+            conflictFiles: [],
+            failedChecks: [],
+            checkResults: candidateRes.checkResults,
+            failureReason: null,
+            nextAction: cleanupRes.removed
+              ? null
+              : `Retry worktree cleanup: zimo worktree remove ${task.taskId}`,
+            cleanupStatus: cleanupRes.removed ? "CLEANED" : "FAILED",
+            cleanupError: cleanupRes.removed ? null : (cleanupRes.message ?? cleanupRes.reason),
+            updatedAt: ts,
+          });
+          this.db.updateTaskStatus(task.taskId, "DONE", ts);
+          this.db.updateTaskStopReason(task.taskId, null, ts);
+          this.reconcileRunStatus(task.runId, ts);
+        });
+        this.emitIntegrationEvent(merged, { alreadyContained: true });
+        void this.drainQueuedDispatches();
+        return merged;
+      }
+
+      // Persist durable merge intent BEFORE updating target branch ref or checkout.
+      merging = this.db.updateIntegration(entry.queueId, {
+        stage: "MERGING",
+        expectedTargetCommit,
+        candidateCommit: candidateRes.candidateCommit,
+        mergeIntentPhase: "UPDATING_REF",
+        checkResults: candidateRes.checkResults,
+        updatedAt: new Date().toISOString(),
+      });
+
+      const advanceRes = advanceTargetBranchConditionally({
+        worktreeManager: this.worktreeManager,
+        repoRoot: delivery.repoRoot,
+        targetBranch: entry.targetBranch,
+        expectedTargetCommit,
+        candidateCommit: candidateRes.candidateCommit,
+        pinnedCheckoutPath: wt.baseline?.targetCheckoutPath ?? null,
+      });
+
+      if (candidateRes.integrationWtPath) {
+        this.worktreeManager.cleanupIntegrationWorktree(delivery.repoRoot, candidateRes.integrationWtPath);
+      }
+
+      if (!advanceRes.ok || !advanceRes.mergedCommit) {
+        if (advanceRes.targetMoved) {
+          this.db.updateIntegration(entry.queueId, {
+            mergeIntentPhase: "NONE",
+            candidateCommit: null,
+            updatedAt: new Date().toISOString(),
+          });
+          continue;
+        }
+        const ts = new Date().toISOString();
+        const blocked = this.db.updateIntegration(entry.queueId, {
+          stage: "BLOCKED",
+          mergeIntentPhase: "NONE",
+          failureReason: `${advanceRes.reason ?? "target_update_failed"}: ${advanceRes.detail ?? ""}`,
+          nextAction: `Resolve target checkout state and run: zimo merge retry --task ${task.taskId}`,
+          updatedAt: ts,
+        });
+        this.db.updateTaskStatus(task.taskId, "BLOCKED", ts);
+        this.db.updateTaskStopReason(task.taskId, advanceRes.reason ?? "target_update_failed", ts);
+        this.reconcileRunStatus(task.runId, ts);
+        this.emitIntegrationEvent(blocked);
+        return blocked;
+      }
+
+      const ts = new Date().toISOString();
+      let merged!: IntegrationRecord;
+      this.db.transaction(() => {
+        merged = this.db.updateIntegration(entry.queueId, {
+          stage: "MERGED",
+          expectedTargetCommit,
+          candidateCommit: candidateRes.candidateCommit,
+          mergedCommit: advanceRes.mergedCommit,
+          mergeIntentPhase: "NONE",
+          conflictFiles: [],
+          failedChecks: [],
+          checkResults: candidateRes.checkResults,
+          failureReason: null,
+          nextAction: null,
+          updatedAt: ts,
+        });
+        this.db.updateTaskStatus(task.taskId, "DONE", ts);
+        this.db.updateTaskStopReason(task.taskId, null, ts);
+        this.reconcileRunStatus(task.runId, ts);
+      });
+
+      const cleanupRes = this.attemptSafeDoneWorktreeCleanup(task.taskId, ts);
+      merged = this.db.updateIntegration(entry.queueId, {
+        cleanupStatus: cleanupRes.removed ? "CLEANED" : "FAILED",
+        cleanupError: cleanupRes.removed ? null : (cleanupRes.message ?? cleanupRes.reason),
+        nextAction: cleanupRes.removed
+          ? null
+          : `Retry worktree cleanup: zimo worktree remove ${task.taskId}`,
+        updatedAt: new Date().toISOString(),
+      });
+      this.emitIntegrationEvent(merged, { mergedCommit: advanceRes.mergedCommit });
+      void this.drainQueuedDispatches();
+      return merged;
+    }
+
+    const ts = new Date().toISOString();
+    const blocked = this.db.updateIntegration(entry.queueId, {
+      stage: "BLOCKED",
+      mergeIntentPhase: "NONE",
+      failureReason: "target_branch_kept_advancing",
+      nextAction: `Retry merge when target branch settles: zimo merge retry --task ${task.taskId}`,
+      updatedAt: ts,
+    });
+    this.db.updateTaskStatus(task.taskId, "BLOCKED", ts);
+    this.db.updateTaskStopReason(task.taskId, "target_branch_kept_advancing", ts);
+    this.reconcileRunStatus(task.runId, ts);
+    this.emitIntegrationEvent(blocked);
+    return blocked;
+  }
+
+  async mergeAuthorize(rawParams: unknown): Promise<MergeAuthorizeResult> {
+    const params = parseParams(
+      RPC_METHOD_SCHEMAS.merge_authorize.params,
+      rawParams,
+      "merge_authorize",
+    );
+    const now = new Date().toISOString();
+
+    if (params.action === "list") {
+      const repoCommonDir = this.resolveRepoCommonDirForParams(params);
+      return {
+        authorizations: this.db.listMergeAuthorizations({
+          ...(repoCommonDir ? { repoCommonDir } : {}),
+          ...(params.targetBranch ? { targetBranch: params.targetBranch.replace(/^refs\/heads\//, "") } : {}),
+        }),
+      };
+    }
+
+    if (params.action === "revoke") {
+      let revokedCount = 0;
+      const toRevoke: MergeAuthorizationRecord[] = [];
+      if (params.authorizationId) {
+        const found = this.db.getMergeAuthorization(params.authorizationId);
+        if (found && found.active) toRevoke.push(found);
+      } else {
+        const repoCommonDir = this.resolveRepoCommonDirForParams(params);
+        const active = this.db.listMergeAuthorizations({
+          ...(repoCommonDir ? { repoCommonDir } : {}),
+          ...(params.targetBranch ? { targetBranch: params.targetBranch.replace(/^refs\/heads\//, "") } : {}),
+          activeOnly: true,
+        });
+        for (const auth of active) {
+          const matchTask =
+            !params.taskId ||
+            (auth.scope === "task" && auth.allowedTaskIds.includes(params.taskId));
+          const matchRun = !params.runId || auth.runId === params.runId;
+          if (matchTask && matchRun) {
+            toRevoke.push(auth);
+          }
+        }
+      }
+      for (const auth of toRevoke) {
+        if (
+          this.db.revokeMergeAuthorization(
+            auth.authorizationId,
+            params.authorizedBy,
+            params.reason ?? null,
+            now,
+          )
+        ) {
+          revokedCount += 1;
+          const affected = this.db
+            .listIntegrations({ stages: ["MERGE_PENDING"] })
+            .filter((item) => item.authorizationId === auth.authorizationId);
+          for (const item of affected) {
+            const paused = this.db.updateIntegration(item.queueId, {
+              stage: "AWAITING_AUTH",
+              authorizationId: null,
+              failureReason: "merge_authorization_revoked",
+              nextAction: `Re-authorize merge for ${item.taskId} on ${item.targetBranch}`,
+              updatedAt: now,
+            });
+            this.emitIntegrationEvent(paused, { revokedAuthorizationId: auth.authorizationId });
+          }
+        }
+      }
+      return { revokedCount };
+    }
+
+    // grant
+    let repoCommonDir = params.repoCommonDir;
+    let targetBranch = params.targetBranch?.replace(/^refs\/heads\//, "");
+    if (!repoCommonDir || !targetBranch) {
+      const ws = params.workspace ?? (params.taskId ? this.db.getTask(params.taskId)?.workspace : undefined);
+      if (!ws) {
+        throw new ZimoRpcError(
+          "INVALID_PARAMS",
+          "merge_authorize grant requires workspace or repoCommonDir + targetBranch",
+        );
+      }
+      const repo = inspectGitRepo(ws, targetBranch);
+      if (!repo.isGitRepo || repo.errorReason || !repo.targetBranch) {
+        throw new ZimoRpcError(
+          "INVALID_STATE_TRANSITION",
+          `Cannot authorize auto-merge: ${repo.isGitRepo ? (repo.detail ?? repo.errorReason) : repo.reason}`,
+        );
+      }
+      repoCommonDir = repoCommonDir ?? repo.repoCommonDir;
+      targetBranch = targetBranch ?? repo.targetBranch;
+    }
+
+    const allowedTaskIds = [
+      ...new Set([
+        ...(params.taskIds ?? []),
+        ...(params.taskId ? [params.taskId] : []),
+      ]),
+    ];
+    const scope = params.scope ?? (allowedTaskIds.length > 0 ? "task" : "run");
+    const runId =
+      params.runId ??
+      (scope === "run" && params.taskId ? this.db.getTask(params.taskId)?.runId ?? null : null);
+
+    if (scope === "task" && allowedTaskIds.length === 0) {
+      throw new ZimoRpcError("INVALID_PARAMS", "Task-scoped merge authorization requires taskId or taskIds");
+    }
+    if (scope === "run" && !runId) {
+      throw new ZimoRpcError("INVALID_PARAMS", "Run-scoped merge authorization requires runId");
+    }
+
+    const auth: MergeAuthorizationRecord = {
+      authorizationId: generateId("mauth"),
+      repoCommonDir,
+      targetBranch,
+      scope,
+      runId: scope === "run" ? runId : null,
+      allowedTaskIds: scope === "task" ? allowedTaskIds : [],
+      strategy: "squash",
+      integrationChecks: params.integrationChecks ?? [],
+      approvalId: params.approvalId ?? null,
+      authorizedBy: params.authorizedBy,
+      active: true,
+      createdAt: now,
+      revokedAt: null,
+      revokedBy: null,
+      revokeReason: null,
+    };
+    this.db.insertMergeAuthorization(auth);
+
+    // Promote matching AWAITING_AUTH integrations to note they can be processed after re-verification.
+    const waiting = this.db
+      .listIntegrations({ targetBranch, stages: ["AWAITING_AUTH"] })
+      .filter((item) =>
+        Boolean(
+          findMatchingMergeAuthorization([auth], {
+            repoCommonDir: item.repoCommonDir,
+            targetBranch: item.targetBranch,
+            taskId: item.taskId,
+            runId: item.runId,
+          }),
+        ),
+      );
+    for (const item of waiting) {
+      const updated = this.db.updateIntegration(item.queueId, {
+        authorizationId: auth.authorizationId,
+        nextAction: `Run zimo merge process --task ${item.taskId} to revalidate delivery and integrate`,
+        updatedAt: now,
+      });
+      this.emitIntegrationEvent(updated, { authorizationId: auth.authorizationId });
+    }
+
+    return { authorization: auth };
+  }
+
+  async mergeManage(rawParams: unknown): Promise<MergeManageResult> {
+    const params = parseParams(
+      RPC_METHOD_SCHEMAS.merge_manage.params,
+      rawParams,
+      "merge_manage",
+    );
+    const now = new Date().toISOString();
+
+    const repoCommonDir = this.resolveRepoCommonDirForParams(params);
+    const targetBranch = params.targetBranch?.replace(/^refs\/heads\//, "");
+
+    if (params.action === "status") {
+      const integrations = this.db.listIntegrations({
+        ...(params.taskId ? { taskId: params.taskId } : {}),
+        ...(params.runId ? { runId: params.runId } : {}),
+        ...(repoCommonDir ? { repoCommonDir } : {}),
+        ...(targetBranch ? { targetBranch } : {}),
+      });
+      return { integrations };
+    }
+
+    if (params.action === "cancel") {
+      if (!params.taskId) {
+        throw new ZimoRpcError("INVALID_PARAMS", "merge_manage cancel requires taskId");
+      }
+      const item = this.db.getLatestIntegrationByTask(params.taskId);
+      if (!item) {
+        return { cancelled: false, mergedCommit: null, reason: "no_integration_found" };
+      }
+      if (item.stage === "MERGED" || item.stage === "NO_CHANGES") {
+        return {
+          cancelled: false,
+          mergedCommit: item.mergedCommit,
+          reason: "already_merged_no_rollback",
+        };
+      }
+      if (item.mergeIntentPhase === "UPDATING_REF" || item.stage === "MERGING") {
+        return {
+          cancelled: false,
+          mergedCommit: item.mergedCommit,
+          reason: "merge_update_in_progress",
+        };
+      }
+      const updated = this.db.updateIntegration(item.queueId, {
+        stage: "BLOCKED",
+        failureReason: params.reason ? `merge_cancelled:${params.reason}` : "merge_cancelled",
+        nextAction: null,
+        updatedAt: now,
+      });
+      this.emitIntegrationEvent(updated, { cancelled: true });
+      return { cancelled: true, mergedCommit: null, integrations: [updated] };
+    }
+
+    if (params.action === "retry") {
+      if (!params.taskId) {
+        throw new ZimoRpcError("INVALID_PARAMS", "merge_manage retry requires taskId");
+      }
+      const item = this.db.getLatestIntegrationByTask(params.taskId);
+      if (!item) {
+        throw new ZimoRpcError("INVALID_PARAMS", `No integration record for task ${params.taskId}`);
+      }
+      if (params.retryCleanup || item.stage === "MERGED" || item.stage === "NO_CHANGES") {
+        const res = this.attemptSafeDoneWorktreeCleanup(params.taskId, now);
+        const updated = this.db.updateIntegration(item.queueId, {
+          cleanupStatus: res.removed ? "CLEANED" : "FAILED",
+          cleanupError: res.removed ? null : (res.message ?? res.reason),
+          nextAction: res.removed ? null : `Retry worktree cleanup: zimo worktree remove ${params.taskId}`,
+          updatedAt: now,
+        });
+        this.emitIntegrationEvent(updated, { cleanupRetried: true });
+        return {
+          integrations: [updated],
+          mergedCommit: updated.mergedCommit,
+          cleanup: res,
+        };
+      }
+      const auth = findMatchingMergeAuthorization(
+        this.db.listMergeAuthorizations({
+          repoCommonDir: item.repoCommonDir,
+          targetBranch: item.targetBranch,
+          activeOnly: true,
+        }),
+        {
+          repoCommonDir: item.repoCommonDir,
+          targetBranch: item.targetBranch,
+          taskId: item.taskId,
+          runId: item.runId,
+        },
+      );
+      if (!auth) {
+        throw new ZimoRpcError(
+          "APPROVAL_REQUIRED",
+          `Cannot retry merge for ${params.taskId}: no active merge authorization for ${item.targetBranch}`,
+        );
+      }
+      const wt = this.db.getTaskWorktree(item.taskId);
+      if (wt) {
+        const inspection = inspectTaskDelivery({
+          worktreeManager: this.worktreeManager,
+          worktree: wt,
+          expectedRepoCommonDir: wt.repoCommonDir ?? wt.repoRoot,
+          snapshotDir: wt.baseline?.snapshotPath ?? null,
+        });
+        if (!inspection.ok || inspection.headCommit !== item.headCommit) {
+          const blocked = this.db.updateIntegration(item.queueId, {
+            stage: "BLOCKED",
+            failureReason: inspection.ok
+              ? "delivery_head_changed_since_acceptance"
+              : `${inspection.reason ?? "delivery_invalid"}: ${inspection.detail ?? ""}`,
+            nextAction: "Re-verify delivery and call complete_task again",
+            updatedAt: now,
+          });
+          return {
+            processed: [blocked],
+            integrations: [blocked],
+          };
+        }
+      }
+      this.db.updateIntegration(item.queueId, {
+        stage: "MERGE_PENDING",
+        authorizationId: auth.authorizationId,
+        failureReason: null,
+        nextAction: "Retrying integration",
+        updatedAt: now,
+      });
+      const processed = await this.processMergeQueue(item.repoCommonDir, item.targetBranch);
+      return {
+        processed,
+        integrations: this.db.listIntegrations({ taskId: params.taskId }),
+      };
+    }
+
+    // process: promote any authorized AWAITING_AUTH items to MERGE_PENDING after verifying delivery
+    const waiting = this.db.listIntegrations({
+      ...(params.taskId ? { taskId: params.taskId } : {}),
+      ...(params.runId ? { runId: params.runId } : {}),
+      ...(repoCommonDir ? { repoCommonDir } : {}),
+      ...(targetBranch ? { targetBranch } : {}),
+      stages: ["AWAITING_AUTH"],
+    });
+    for (const item of waiting) {
+      const auth = findMatchingMergeAuthorization(
+        this.db.listMergeAuthorizations({
+          repoCommonDir: item.repoCommonDir,
+          targetBranch: item.targetBranch,
+          activeOnly: true,
+        }),
+        {
+          repoCommonDir: item.repoCommonDir,
+          targetBranch: item.targetBranch,
+          taskId: item.taskId,
+          runId: item.runId,
+        },
+      );
+      if (!auth) continue;
+      const wt = this.db.getTaskWorktree(item.taskId);
+      if (!wt) continue;
+      const inspection = inspectTaskDelivery({
+        worktreeManager: this.worktreeManager,
+        worktree: wt,
+        expectedRepoCommonDir: wt.repoCommonDir ?? wt.repoRoot,
+        snapshotDir: wt.baseline?.snapshotPath ?? null,
+      });
+      if (!inspection.ok || inspection.headCommit !== item.headCommit) {
+        this.db.updateIntegration(item.queueId, {
+          stage: "BLOCKED",
+          failureReason: inspection.ok
+            ? "delivery_head_changed_since_acceptance"
+            : `${inspection.reason ?? "delivery_invalid"}: ${inspection.detail ?? ""}`,
+          nextAction: "Re-verify delivery and call complete_task again",
+          updatedAt: now,
+        });
+        continue;
+      }
+      this.db.updateIntegration(item.queueId, {
+        stage: "MERGE_PENDING",
+        authorizationId: auth.authorizationId,
+        failureReason: null,
+        nextAction: "Waiting for serial merge queue turn",
+        updatedAt: now,
+      });
+    }
+
+    const pending = this.db.listIntegrations({
+      ...(params.taskId ? { taskId: params.taskId } : {}),
+      ...(params.runId ? { runId: params.runId } : {}),
+      ...(repoCommonDir ? { repoCommonDir } : {}),
+      ...(targetBranch ? { targetBranch } : {}),
+      stages: ["MERGE_PENDING"],
+    });
+    const keys = new Map<string, { repoCommonDir: string; targetBranch: string }>();
+    for (const item of pending) {
+      keys.set(integrationQueueKey(item.repoCommonDir, item.targetBranch), {
+        repoCommonDir: item.repoCommonDir,
+        targetBranch: item.targetBranch,
+      });
+    }
+    const processed: IntegrationRecord[] = [];
+    for (const { repoCommonDir: rc, targetBranch: tb } of keys.values()) {
+      processed.push(...(await this.processMergeQueue(rc, tb)));
+    }
+    return {
+      processed,
+      integrations: this.db.listIntegrations({
+        ...(params.taskId ? { taskId: params.taskId } : {}),
+        ...(params.runId ? { runId: params.runId } : {}),
+        ...(repoCommonDir ? { repoCommonDir } : {}),
+        ...(targetBranch ? { targetBranch } : {}),
+      }),
+    };
   }
 
   async recoveryStatus(rawParams: unknown): Promise<RecoveryStatusResult> {
@@ -2763,6 +4744,11 @@ export class HostService {
       approvedUnconsumed: summary.approvedUnconsumed,
       explicitlyCancelledTasks: summary.explicitlyCancelledTasks,
       blockedTasks: summary.blockedTasks,
+      pendingIntegrations: this.db.listIntegrations({
+        stages: ["AWAITING_AUTH", "MERGE_PENDING", "REWORK"],
+      }),
+      blockedIntegrations: this.db.listIntegrations({ stages: ["BLOCKED"] }),
+      interruptedMerges: this.db.listIntegrations({ stages: ["MERGING"] }),
     };
   }
 
@@ -2773,7 +4759,24 @@ export class HostService {
       "worktree_manage",
     );
     if (params.action === "list") {
-      return { worktrees: this.worktreeManager.listManaged() };
+      const dbMap = new Map(this.db.listTaskWorktrees().map((w) => [w.taskId, w]));
+      return {
+        worktrees: this.worktreeManager.listManaged().map((wt) => {
+          const meta = dbMap.get(wt.taskId);
+          return meta
+            ? {
+                ...wt,
+                repoCommonDir: meta.repoCommonDir,
+                relativeSubdir: meta.relativeSubdir,
+                targetBranch: meta.targetBranch,
+                effectiveWorkspace: meta.effectiveWorkspace,
+                baselineSnapshotId: meta.baselineSnapshotId,
+                cleanupStatus: meta.cleanupStatus,
+                cleanupError: meta.cleanupError,
+              }
+            : wt;
+        }),
+      };
     }
     if (!params.taskId) {
       throw new ZimoRpcError(
@@ -2781,7 +4784,31 @@ export class HostService {
         "worktree_manage action='remove' requires taskId",
       );
     }
+    if (this.db.getActiveExecutionByTask(params.taskId)) {
+      throw new ZimoRpcError(
+        "TASK_ALREADY_RUNNING",
+        `Cannot remove worktree for task ${params.taskId} while an execution is active`,
+      );
+    }
     const res = this.worktreeManager.removeForTask(params.taskId);
+    const now = new Date().toISOString();
+    if (this.db.getTaskWorktree(params.taskId)) {
+      this.db.updateTaskWorktreeCleanup(
+        params.taskId,
+        res.removed ? "CLEANED" : "FAILED",
+        res.removed ? null : (res.message ?? res.reason),
+        now,
+      );
+    }
+    const latestInt = this.db.getLatestIntegrationByTask(params.taskId);
+    if (latestInt && (latestInt.stage === "MERGED" || latestInt.stage === "NO_CHANGES")) {
+      this.db.updateIntegration(latestInt.queueId, {
+        cleanupStatus: res.removed ? "CLEANED" : "FAILED",
+        cleanupError: res.removed ? null : (res.message ?? res.reason),
+        nextAction: res.removed ? null : `Retry worktree cleanup: zimo worktree remove ${params.taskId}`,
+        updatedAt: now,
+      });
+    }
     return {
       removed: res.removed,
       reason: res.reason,
@@ -3118,6 +5145,7 @@ export class HostService {
     adapter: WorkerAdapter;
     sessionId: string;
     createSession: boolean;
+    target?: DispatchTaskParams["target"];
     sessionReuseReason?: string;
     fallback?: () => string;
     nativeSessionId?: string;
@@ -3229,6 +5257,7 @@ export class HostService {
     adapter: WorkerAdapter;
     sessionId: string;
     createSession: boolean;
+    target?: DispatchTaskParams["target"];
     sessionReuseReason?: string;
     fallback?: () => string;
     nativeSessionId?: string;
@@ -3286,12 +5315,13 @@ export class HostService {
     );
     fs.mkdirSync(artifactDir, { recursive: true });
 
+    const transport = input.target && input.adapter.transport !== "mock" ? "native-cli" : input.adapter.transport;
     let reason = input.sessionReuseReason ?? "explicit_message";
     const insertSession = () => this.db.insertSession({
       sessionId: input.sessionId, taskId: input.task.taskId, worker: input.adapter.name,
       nativeSessionId: null, status: "ACTIVE", createdAt: startedAt, updatedAt: startedAt,
       role: input.role, mode: input.mode, workspace: input.workspace,
-      transport: input.adapter.transport, model: input.adapter.defaultModel ?? null, lastUsedAt: startedAt,
+      transport, targetJson: JSON.stringify(input.target), model: input.target?.model ?? input.adapter.defaultModel ?? null, lastUsedAt: startedAt,
     });
     const link = () => this.db.linkSession(dispatchId, input.sessionId, !input.createSession, reason);
     this.db.transaction(() => {
@@ -3313,16 +5343,21 @@ export class HostService {
       if (input.approvalId || (input.mode === "workspace-write" && freshTask.planVersion > 0)) {
         const managedWt = this.worktreeManager.listManaged().find((wt) => {
           if (wt.taskId !== freshTask.taskId) return false;
-          const a = path.resolve(wt.path);
-          const b = path.resolve(input.workspace);
-          return process.platform === "win32"
-            ? a.toLowerCase() === b.toLowerCase()
-            : a === b;
+          return (
+            normalizePathCmp(wt.path) === normalizePathCmp(input.workspace) ||
+            (wt.effectiveWorkspace
+              ? normalizePathCmp(wt.effectiveWorkspace) === normalizePathCmp(input.workspace)
+              : false)
+          );
         });
         this.enforceApprovalGate({
           task: freshTask,
           mode: input.mode,
-          canonicalWorkspace: managedWt ? managedWt.repoRoot : input.workspace,
+          canonicalWorkspace: managedWt
+            ? managedWt.relativeSubdir
+              ? path.join(managedWt.repoRoot, managedWt.relativeSubdir)
+              : managedWt.repoRoot
+            : input.workspace,
           requireApproval: false,
           approvalId: input.approvalId ?? undefined,
           planVersion: input.planVersion ?? undefined,
@@ -3338,7 +5373,7 @@ export class HostService {
         sessionId: input.sessionId,
         attempt,
         worker: input.adapter.name,
-        transport: input.adapter.transport,
+        transport,
         role: input.role,
         mode: input.mode,
         planVersion: input.planVersion,
@@ -3522,7 +5557,7 @@ export class HostService {
             status: "RUNNING",
             payload: {
               worker: input.adapter.name,
-              transport: input.adapter.transport,
+              transport,
               role: input.role,
               mode: input.mode,
               pid,
@@ -3552,6 +5587,7 @@ export class HostService {
     };
 
     const dispatchReq: WorkerDispatchRequest = {
+      target: input.target,
       dispatchId,
       taskId: input.task.taskId,
       role: input.role,
@@ -3628,6 +5664,7 @@ export class HostService {
     });
 
     const active: ActiveExecution = {
+      target: input.target,
       dispatchId,
       taskId: input.task.taskId,
       runId: input.task.runId,
@@ -4102,11 +6139,12 @@ export class HostService {
 
     let activeCooldown: ActiveWorkerCooldown | null = null;
     if (finalStatus === "SUCCEEDED") {
-      this.workerCooldowns.recordSuccess(active.worker);
+      this.workerCooldowns.recordSuccess(active.worker, active.target?.model);
     } else if (finalStatus === "FAILED") {
       activeCooldown = this.workerCooldowns.recordFailure(
         active.worker,
         finalErrorMessage ?? result.outputText,
+        Date.now(), active.target?.model,
       );
     }
 
@@ -4137,6 +6175,7 @@ export class HostService {
         sessionReuseReason: this.db.getExecution(active.dispatchId)?.sessionReuseReason,
         nativeSessionId: result.nativeSessionId,
         errorMessage: finalErrorMessage,
+        ...(active.target && { target: active.target }),
         ...(activeCooldown ? { cooldownUntil: activeCooldown.cooldownUntilIso } : {}),
         verification,
       },

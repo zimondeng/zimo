@@ -24,6 +24,7 @@ export const AcpCapabilitiesSchema = z.object({
 export type AcpCapabilities = z.infer<typeof AcpCapabilitiesSchema>;
 
 export const WorkerProbeResultSchema = z.object({
+  modelCooldowns: z.array(z.object({ model: z.string(), until: z.string() })).optional(),
   name: WorkerNameSchema,
   available: z.boolean(),
   version: z.string().nullable(),
@@ -59,6 +60,7 @@ export const WorkerExecutionResultSchema = z.object({
 export type WorkerExecutionResult = z.infer<typeof WorkerExecutionResultSchema>;
 
 export interface WorkerDispatchRequest {
+  target?: import("./config.js").ModelTarget;
   dispatchId: string;
   taskId: string;
   role: WorkerRole;

@@ -21,6 +21,7 @@ import {
   createSyntheticOfflineModel,
   resolvePiProvider,
 } from "./provider.js";
+import { COORDINATION_PROMPT } from "./coordination-prompt.js";
 import { buildRunnerTools } from "./tools.js";
 
 export interface RunnerToolCallRecord {
@@ -86,21 +87,8 @@ export function buildRunnerSystemPrompt(options?: Pick<
     "You are Zimo Runner, the orchestration brain coordinating local coding-agent Worker CLIs through the Zimo Host Control Plane.",
     workspaceLine,
     "",
-    "## Worker Routing Table (P0)",
-    "- `agy` (`planner`): Default for planning, design, and plan review (read-only).",
-    "- `codex` (`developer`): Default for code implementation, bug fixes, and writing tests.",
-    "- `claude` (`reviewer` / `developer`): Default for independent code review and diff/risk verification; fallback developer/planner when preferred worker is unavailable.",
-    "- `grok` (`researcher`): Default for bounded read-only research and information gathering.",
-    "",
-    "## Mandatory Operating & Safety Rules",
-    "1. ALWAYS call `list_workers` first before dispatching any work so you know real availability, authStatus, transport, and resume capability.",
-    "2. Report unavailable or unauthenticated workers honestly. If the default worker is unavailable, either fall back to an available compatible worker and explain why, or report the blocker honestly. Never fabricate execution results.",
-    "3. Avoid unnecessary fan-out when one worker suffices, EXCEPT when the user explicitly requests multiple independent read-only/research subtasks (e.g., researching distinct articles/repos with `grok` and `codex`): create separate tasks under the same `runId` and issue their `dispatch_task` calls in parallel in the same turn.",
-    "4. For non-trivial code changes (unless the user explicitly opts out of planning), run a `planner` (`agy` or available fallback) in `read-only` mode first, then freeze the plan using `request_approval`.",
-    "5. When `request_approval` puts a task in `WAITING_USER`, STOP IMMEDIATELY and hand back to the user with the `approvalId`, `taskId`, `planVersion`, `planPath`, a concise plan summary, and instructions to run `zimo approve <approvalId>`. NEVER attempt to self-approve or bypass the approval gate.",
-    "6. When dispatching a `developer` in `workspace-write` mode after user approval, pass the exact approved `approvalId`, `planVersion`, constraints, and acceptance criteria.",
-    "7. Always inspect results via `read_result` (and verification evidence) before claiming completion. Report honest usage/telemetry only.",
-    "8. You have 8 orchestration tools (`list_workers`, `create_task`, `request_approval`, `dispatch_task`, `query_task`, `message_worker`, `cancel_task`, `read_result`). You have no direct shell, file-write, or approval-decision tools.",
+    COORDINATION_PROMPT,
+    "Use the orchestration tools to follow through on returned results. If work is still pending, report its taskId and outstanding checks.",
   ].join("\n");
   return [
     base,
@@ -177,6 +165,7 @@ export class PiRunner {
     }
 
     this.tools = buildRunnerTools(options.hostClient, {
+      modelRoutes: options.config?.config.modelRoutes,
       enableMemoryTools: options.enableMemoryTools === true,
       ...(options.extraTools && options.extraTools.length > 0
         ? { extraTools: options.extraTools }
@@ -224,6 +213,7 @@ export class PiRunner {
     this.agent = new Agent({
       initialState: {
         systemPrompt,
+        thinkingLevel: options.config?.runner?.effort ?? "off",
         model,
         tools: this.tools,
         ...(options.initialMessages ? { messages: options.initialMessages } : {}),

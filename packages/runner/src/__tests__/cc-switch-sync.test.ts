@@ -103,6 +103,12 @@ function createMockHostClient(): HostRpcClient {
     async memoryStats() {
       throw new Error("not used");
     },
+    async mergeAuthorize() {
+      return { authorizations: [] };
+    },
+    async mergeManage() {
+      return { integrations: [] };
+    },
     async usageSummary() {
       throw new Error("not used");
     },

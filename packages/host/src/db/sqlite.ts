@@ -3,17 +3,30 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   UsageSchema,
+  ModelTargetSchema,
+  type ModelTarget,
   type AcceptanceCheck,
   type ApprovalRecord,
   type ApprovalStatus,
   type ArtifactKind,
   type ArtifactRef,
+  type BaselineDraftInfo,
+  type CleanupStatus,
   type ExecutionMode,
   type ExecutionStatus,
   type ExecutionSummary,
+  type IntegrationCheckCommand,
+  type IntegrationCheckResult,
+  type IntegrationRecord,
+  type IntegrationStage,
+  type MergeAuthorizationRecord,
+  type MergeIntentPhase,
+  type MergeScope,
+  type MergeStrategy,
   type RunStatus,
   type SessionStatus,
   type TaskBudget,
+  type TaskDeliveryRecord,
   type TaskRecord,
   type TaskStatus,
   type TraceEventSource,
@@ -22,6 +35,7 @@ import {
   type WorkerName,
   type WorkerRole,
   type WorkerTransport,
+  type WorktreeRecord,
 } from "@zimo/protocol";
 import { initializeHostSchema } from "./schema.js";
 
@@ -35,6 +49,7 @@ export interface RunRecord {
 }
 
 export interface SessionRecord {
+  targetJson?: string | null;
   workspace: string | null;
   role: WorkerRole | null;
   mode: ExecutionMode | null;
@@ -59,6 +74,7 @@ export interface ExecutionRecord extends ExecutionSummary {
 }
 
 export interface ExecutionTelemetryRow {
+  target?: ModelTarget;
   dispatchId: string;
   taskId: string;
   runId: string;
@@ -218,8 +234,27 @@ function parseTaskBudget(raw: string | null): TaskBudget | null {
   }
 }
 
+export interface StoredTaskWorktreeRecord extends WorktreeRecord {
+  baseline?: BaselineDraftInfo | null;
+  updatedAt: string;
+}
+
+function parseJsonOr<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 function mapTaskRow(row: RawRow): TaskRecord {
   const originalPrompt = asNullableString(row.original_prompt);
+  const targetBranch = asNullableString(row.target_branch);
+  const integrationChecks = parseJsonOr<IntegrationCheckCommand[] | undefined>(
+    asNullableString(row.integration_checks_json),
+    undefined,
+  );
   return {
     taskId: asString(row.task_id, "task_id"),
     runId: asString(row.run_id, "run_id"),
@@ -238,12 +273,15 @@ function mapTaskRow(row: RawRow): TaskRecord {
     version: asNumber(row.version, "version"),
     budget: parseTaskBudget(asNullableString(row.budget_json)),
     stopReason: asNullableString(row.stop_reason),
+    ...(targetBranch !== null ? { targetBranch } : {}),
+    ...(integrationChecks ? { integrationChecks } : {}),
     createdAt: asString(row.created_at, "created_at"),
     updatedAt: asString(row.updated_at, "updated_at"),
   };
 }
 
 function mapAcceptanceRow(row: RawRow): AcceptanceCheck {
+  const headCommit = asNullableString(row.head_commit);
   return {
     criterion: asString(row.criterion, "criterion"),
     passed: asNumber(row.passed, "passed") !== 0,
@@ -253,7 +291,109 @@ function mapAcceptanceRow(row: RawRow): AcceptanceCheck {
     dispatchId: asNullableString(row.dispatch_id),
     planVersion: asNumber(row.plan_version, "plan_version"),
     writeDispatchId: asNullableString(row.write_dispatch_id),
+    ...(headCommit !== null ? { headCommit } : {}),
     recordedAt: asString(row.recorded_at, "recorded_at"),
+  };
+}
+
+function mapTaskWorktreeRow(row: RawRow): StoredTaskWorktreeRecord {
+  return {
+    taskId: asString(row.task_id, "task_id"),
+    repoRoot: asString(row.repo_root, "repo_root"),
+    repoCommonDir: asString(row.repo_common_dir, "repo_common_dir"),
+    relativeSubdir: asString(row.relative_subdir, "relative_subdir"),
+    targetBranch: asString(row.target_branch, "target_branch"),
+    path: asString(row.worktree_path, "worktree_path"),
+    effectiveWorkspace: asString(row.effective_workspace, "effective_workspace"),
+    branch: asString(row.branch, "branch"),
+    baseCommit: asString(row.base_commit, "base_commit"),
+    baseline: parseJsonOr<BaselineDraftInfo | null>(asNullableString(row.baseline_json), null),
+    baselineSnapshotId: asNullableString(row.baseline_snapshot_id),
+    cleanupStatus: asString(row.cleanup_status, "cleanup_status") as CleanupStatus,
+    cleanupError: asNullableString(row.cleanup_error),
+    createdAt: asString(row.created_at, "created_at"),
+    updatedAt: asString(row.updated_at, "updated_at"),
+  };
+}
+
+function mapMergeAuthRow(row: RawRow): MergeAuthorizationRecord {
+  return {
+    authorizationId: asString(row.authorization_id, "authorization_id"),
+    repoCommonDir: asString(row.repo_common_dir, "repo_common_dir"),
+    targetBranch: asString(row.target_branch, "target_branch"),
+    scope: asString(row.scope, "scope") as MergeScope,
+    runId: asNullableString(row.run_id),
+    allowedTaskIds: parseStringArray(asString(row.allowed_task_ids_json, "allowed_task_ids_json")),
+    strategy: asString(row.strategy, "strategy") as MergeStrategy,
+    integrationChecks: parseJsonOr<IntegrationCheckCommand[]>(
+      asString(row.integration_checks_json, "integration_checks_json"),
+      [],
+    ),
+    approvalId: asNullableString(row.approval_id),
+    authorizedBy: asString(row.authorized_by, "authorized_by"),
+    active: asNumber(row.active, "active") !== 0,
+    createdAt: asString(row.created_at, "created_at"),
+    revokedAt: asNullableString(row.revoked_at),
+    revokedBy: asNullableString(row.revoked_by),
+    revokeReason: asNullableString(row.revoke_reason),
+  };
+}
+
+function mapTaskDeliveryRow(row: RawRow): TaskDeliveryRecord {
+  return {
+    deliveryId: asString(row.delivery_id, "delivery_id"),
+    taskId: asString(row.task_id, "task_id"),
+    runId: asString(row.run_id, "run_id"),
+    dispatchId: asNullableString(row.dispatch_id),
+    planVersion: asNumber(row.plan_version, "plan_version"),
+    repoCommonDir: asString(row.repo_common_dir, "repo_common_dir"),
+    repoRoot: asString(row.repo_root, "repo_root"),
+    relativeSubdir: asString(row.relative_subdir, "relative_subdir"),
+    targetBranch: asString(row.target_branch, "target_branch"),
+    worktreeBranch: asString(row.worktree_branch, "worktree_branch"),
+    worktreePath: asString(row.worktree_path, "worktree_path"),
+    baseCommit: asString(row.base_commit, "base_commit"),
+    headCommit: asString(row.head_commit, "head_commit"),
+    changedFiles: parseStringArray(asString(row.changed_files_json, "changed_files_json")),
+    noChanges: asNumber(row.no_changes, "no_changes") !== 0,
+    noChangesReason: asNullableString(row.no_changes_reason),
+    diffArtifactId: asNullableString(row.diff_artifact_id),
+    evidenceArtifactIds: parseStringArray(
+      asString(row.evidence_artifact_ids_json, "evidence_artifact_ids_json"),
+    ),
+    createdAt: asString(row.created_at, "created_at"),
+  };
+}
+
+function mapIntegrationRow(row: RawRow): IntegrationRecord {
+  return {
+    queueId: asString(row.queue_id, "queue_id"),
+    taskId: asString(row.task_id, "task_id"),
+    runId: asString(row.run_id, "run_id"),
+    deliveryId: asString(row.delivery_id, "delivery_id"),
+    planVersion: asNumber(row.plan_version, "plan_version"),
+    repoCommonDir: asString(row.repo_common_dir, "repo_common_dir"),
+    targetBranch: asString(row.target_branch, "target_branch"),
+    worktreeBranch: asString(row.worktree_branch, "worktree_branch"),
+    headCommit: asString(row.head_commit, "head_commit"),
+    strategy: asString(row.strategy, "strategy") as MergeStrategy,
+    stage: asString(row.stage, "stage") as IntegrationStage,
+    authorizationId: asNullableString(row.authorization_id),
+    expectedTargetCommit: asNullableString(row.expected_target_commit),
+    candidateCommit: asNullableString(row.candidate_commit),
+    mergedCommit: asNullableString(row.merged_commit),
+    mergeIntentPhase: asString(row.merge_intent_phase, "merge_intent_phase") as MergeIntentPhase,
+    attempt: asNumber(row.attempt, "attempt"),
+    maxAttempts: asNumber(row.max_attempts, "max_attempts"),
+    conflictFiles: parseStringArray(asString(row.conflict_files_json, "conflict_files_json")),
+    failedChecks: parseJsonOr<IntegrationCheckResult[]>(asString(row.failed_checks_json, "failed_checks_json"), []),
+    checkResults: parseJsonOr<IntegrationCheckResult[]>(asString(row.check_results_json, "check_results_json"), []),
+    failureReason: asNullableString(row.failure_reason),
+    nextAction: asNullableString(row.next_action),
+    cleanupStatus: asString(row.cleanup_status, "cleanup_status") as CleanupStatus,
+    cleanupError: asNullableString(row.cleanup_error),
+    enqueuedAt: asString(row.enqueued_at, "enqueued_at"),
+    updatedAt: asString(row.updated_at, "updated_at"),
   };
 }
 
@@ -267,6 +407,7 @@ function mapSessionRow(row: RawRow): SessionRecord {
     role: asNullableString(row.role) as WorkerRole | null,
     mode: asNullableString(row.mode) as ExecutionMode | null,
     model: asNullableString(row.model),
+    targetJson: asNullableString(row.target_json),
     transport: asNullableString(row.transport) as WorkerTransport | null,
     memoryWatermark: asNullableString(row.memory_watermark),
     lastUsedAt: asNullableString(row.last_used_at),
@@ -383,6 +524,7 @@ export function toExecutionSummary(record: ExecutionRecord): ExecutionSummary {
 export class HostDatabase {
   readonly dbPath: string;
   private readonly db: DatabaseSync;
+  private readonly sessionsByTask;
   private closed = false;
   private transactionDepth = 0;
 
@@ -396,6 +538,9 @@ export class HostDatabase {
       timeout: 15_000,
     });
     initializeHostSchema(this.db);
+    this.sessionsByTask = this.db.prepare(
+      "SELECT * FROM sessions WHERE task_id=? ORDER BY last_used_at DESC, rowid DESC",
+    );
   }
 
   getDbPath(): string {
@@ -407,50 +552,29 @@ export class HostDatabase {
   }
 
   transaction<T>(fn: () => T): T {
-    const isOuter = this.transactionDepth === 0;
-    if (isOuter) {
-      return withSqliteBusyRetry(() => {
-        let begun = false;
-        this.db.exec("BEGIN IMMEDIATE");
-        begun = true;
-        this.transactionDepth += 1;
-        try {
-          const result = fn();
-          this.transactionDepth -= 1;
-          this.db.exec("COMMIT");
-          return result;
-        } catch (err) {
-          this.transactionDepth -= 1;
-          if (begun) {
-            try {
-              this.db.exec("ROLLBACK");
-            } catch {
-              // Ignore rollback failure when transaction already ended
-            }
-          }
-          throw err;
-        }
-      });
-    }
-
-    const savepoint = `sp_${this.transactionDepth}`;
-    this.db.exec(`SAVEPOINT ${savepoint}`);
-    this.transactionDepth += 1;
-    try {
-      const result = fn();
-      this.transactionDepth -= 1;
-      this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
-      return result;
-    } catch (err) {
-      this.transactionDepth -= 1;
+    const depth = this.transactionDepth;
+    const savepoint = `sp_${depth}`;
+    const run = () => {
+      this.db.exec(depth ? `SAVEPOINT ${savepoint}` : "BEGIN IMMEDIATE");
+      this.transactionDepth = depth + 1;
       try {
-        this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
-        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
-      } catch {
-        // Ignore rollback failure when savepoint already ended
+        const result = fn();
+        this.db.exec(depth ? `RELEASE SAVEPOINT ${savepoint}` : "COMMIT");
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec(depth
+            ? `ROLLBACK TO SAVEPOINT ${savepoint}; RELEASE SAVEPOINT ${savepoint}`
+            : "ROLLBACK");
+        } catch {
+          // Preserve the original error if SQLite already rolled back.
+        }
+        throw err;
+      } finally {
+        this.transactionDepth = depth;
       }
-      throw err;
-    }
+    };
+    return depth ? run() : withSqliteBusyRetry(run);
   }
 
   close(): void {
@@ -498,8 +622,9 @@ export class HostDatabase {
       .prepare(
         `INSERT INTO tasks (
            task_id, run_id, parent_task_id, goal, original_prompt, constraints_json, acceptance_json,
-           workspace, plan_version, status, version, budget_json, stop_reason, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           workspace, plan_version, status, version, budget_json, stop_reason,
+           target_branch, integration_checks_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         task.taskId,
@@ -515,9 +640,17 @@ export class HostDatabase {
         task.version,
         task.budget ? JSON.stringify(task.budget) : null,
         task.stopReason ?? null,
+        task.targetBranch ?? null,
+        task.integrationChecks ? JSON.stringify(task.integrationChecks) : null,
         task.createdAt,
         task.updatedAt,
       );
+  }
+
+  updateTaskTargetBranch(taskId: string, targetBranch: string, updatedAt: string): void {
+    this.db
+      .prepare(`UPDATE tasks SET target_branch = ?, updated_at = ? WHERE task_id = ?`)
+      .run(targetBranch, updatedAt, taskId);
   }
 
   updateTaskStopReason(taskId: string, stopReason: string | null, updatedAt: string): void {
@@ -531,8 +664,8 @@ export class HostDatabase {
       .prepare(
         `INSERT INTO task_acceptance (
            task_id, criterion, passed, evidence_artifact_id, evidence_summary,
-           verified_by, dispatch_id, plan_version, write_dispatch_id, recorded_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           verified_by, dispatch_id, plan_version, write_dispatch_id, head_commit, recorded_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         taskId,
@@ -544,6 +677,7 @@ export class HostDatabase {
         check.dispatchId ?? null,
         check.planVersion,
         check.writeDispatchId ?? null,
+        check.headCommit ?? null,
         check.recordedAt,
       );
   }
@@ -667,8 +801,8 @@ export class HostDatabase {
       .prepare(
         `INSERT INTO sessions (
            session_id, task_id, worker, native_session_id, status, created_at, updated_at,
-           workspace, role, mode, model, transport, memory_watermark, last_used_at, reuse_count, last_usage_snapshot_json
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           workspace, role, mode, model, transport, memory_watermark, last_used_at, reuse_count, last_usage_snapshot_json, target_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         session.sessionId,
@@ -680,13 +814,12 @@ export class HostDatabase {
         session.updatedAt,
         session.workspace ?? null, session.role ?? null, session.mode ?? null,
         session.model ?? null, session.transport ?? null, session.memoryWatermark ?? null,
-        session.lastUsedAt ?? null, session.reuseCount ?? 0, session.lastUsageSnapshotJson ?? null,
+        session.lastUsedAt ?? null, session.reuseCount ?? 0, session.lastUsageSnapshotJson ?? null, session.targetJson ?? null,
       );
   }
 
   listSessionsByTask(taskId: string): SessionRecord[] {
-    return this.db.prepare("SELECT * FROM sessions WHERE task_id=? ORDER BY last_used_at DESC, rowid DESC")
-      .all(taskId).map(mapSessionRow);
+    return this.sessionsByTask.all(taskId).map(mapSessionRow);
   }
 
   linkSession(dispatchId: string, sessionId: string, reused: boolean, reason: string) {
@@ -942,6 +1075,23 @@ export class HostDatabase {
     ).all() as ActiveWorkspaceWrite[];
   }
 
+  listRecoveryRecords() {
+    const tasks = this.db.prepare(
+      "SELECT * FROM tasks WHERE status IN ('CANCELLED', 'BLOCKED') ORDER BY created_at DESC",
+    ).all() as RawRow[];
+    const approvals = this.db.prepare(
+      "SELECT * FROM approvals WHERE status IN ('PENDING', 'APPROVED') ORDER BY created_at DESC",
+    ).all() as RawRow[];
+    const unknown = this.db.prepare(
+      "SELECT * FROM executions WHERE status = 'UNKNOWN' ORDER BY started_at DESC",
+    ).all() as RawRow[];
+    return {
+      tasks: tasks.map(mapTaskRow),
+      approvals: approvals.map(mapApprovalRow),
+      unknownExecutions: unknown.map(mapExecutionRow),
+    };
+  }
+
   listInFlightExecutions(): ExecutionRecord[] {
     const rows = this.db
       .prepare(
@@ -1076,7 +1226,7 @@ export class HostDatabase {
            e.transport,
            e.role,
            e.status,
-           s.native_session_id,
+           s.native_session_id, s.target_json,
            e.usage_json,
            e.started_at,
            e.ended_at,
@@ -1132,6 +1282,7 @@ export class HostDatabase {
         status: asString(row.status, "status") as ExecutionStatus,
         nativeSessionId: asNullableString(row.native_session_id),
         model,
+        target: row.target_json ? ModelTargetSchema.parse(JSON.parse(String(row.target_json))) : undefined,
         durationMs,
         startedAt,
         endedAt,
@@ -1179,5 +1330,393 @@ export class HostDatabase {
       .prepare("SELECT * FROM events WHERE task_id = ? ORDER BY seq ASC")
       .all(taskId) as RawRow[];
     return rows.map(mapEventRow);
+  }
+
+  // ---- Task Worktrees ----
+
+  upsertTaskWorktree(record: StoredTaskWorktreeRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO task_worktrees (
+           task_id, repo_root, repo_common_dir, relative_subdir, target_branch,
+           worktree_path, effective_workspace, branch, base_commit,
+           baseline_json, baseline_snapshot_id, cleanup_status, cleanup_error,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(task_id) DO UPDATE SET
+           repo_root = excluded.repo_root,
+           repo_common_dir = excluded.repo_common_dir,
+           relative_subdir = excluded.relative_subdir,
+           target_branch = excluded.target_branch,
+           worktree_path = excluded.worktree_path,
+           effective_workspace = excluded.effective_workspace,
+           branch = excluded.branch,
+           base_commit = excluded.base_commit,
+           baseline_json = excluded.baseline_json,
+           baseline_snapshot_id = excluded.baseline_snapshot_id,
+           cleanup_status = excluded.cleanup_status,
+           cleanup_error = excluded.cleanup_error,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        record.taskId,
+        record.repoRoot,
+        record.repoCommonDir ?? record.repoRoot,
+        record.relativeSubdir ?? "",
+        record.targetBranch ?? "",
+        record.path,
+        record.effectiveWorkspace ?? record.path,
+        record.branch,
+        record.baseCommit,
+        record.baseline ? JSON.stringify(record.baseline) : null,
+        record.baselineSnapshotId ?? null,
+        record.cleanupStatus ?? "PENDING",
+        record.cleanupError ?? null,
+        record.createdAt,
+        record.updatedAt,
+      );
+  }
+
+  getTaskWorktree(taskId: string): StoredTaskWorktreeRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM task_worktrees WHERE task_id = ?")
+      .get(taskId) as RawRow | undefined;
+    return row ? mapTaskWorktreeRow(row) : null;
+  }
+
+  listTaskWorktrees(): StoredTaskWorktreeRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM task_worktrees ORDER BY created_at ASC")
+      .all() as RawRow[];
+    return rows.map(mapTaskWorktreeRow);
+  }
+
+  updateTaskWorktreeCleanup(
+    taskId: string,
+    status: CleanupStatus,
+    error: string | null,
+    updatedAt: string,
+  ): void {
+    this.db
+      .prepare(
+        "UPDATE task_worktrees SET cleanup_status = ?, cleanup_error = ?, updated_at = ? WHERE task_id = ?",
+      )
+      .run(status, error, updatedAt, taskId);
+  }
+
+  // ---- Merge Authorizations ----
+
+  insertMergeAuthorization(auth: MergeAuthorizationRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO merge_authorizations (
+           authorization_id, repo_common_dir, target_branch, scope, run_id,
+           allowed_task_ids_json, strategy, integration_checks_json, approval_id,
+           authorized_by, active, created_at, revoked_at, revoked_by, revoke_reason
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        auth.authorizationId,
+        auth.repoCommonDir,
+        auth.targetBranch,
+        auth.scope,
+        auth.runId,
+        JSON.stringify(auth.allowedTaskIds),
+        auth.strategy,
+        JSON.stringify(auth.integrationChecks),
+        auth.approvalId,
+        auth.authorizedBy,
+        auth.active ? 1 : 0,
+        auth.createdAt,
+        auth.revokedAt,
+        auth.revokedBy,
+        auth.revokeReason,
+      );
+  }
+
+  getMergeAuthorization(authorizationId: string): MergeAuthorizationRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM merge_authorizations WHERE authorization_id = ?")
+      .get(authorizationId) as RawRow | undefined;
+    return row ? mapMergeAuthRow(row) : null;
+  }
+
+  listMergeAuthorizations(filters?: {
+    repoCommonDir?: string;
+    targetBranch?: string;
+    activeOnly?: boolean;
+  }): MergeAuthorizationRecord[] {
+    const clauses: string[] = [];
+    const args: Array<string | number> = [];
+    if (filters?.repoCommonDir) {
+      clauses.push("repo_common_dir = ?");
+      args.push(filters.repoCommonDir);
+    }
+    if (filters?.targetBranch) {
+      clauses.push("target_branch = ?");
+      args.push(filters.targetBranch);
+    }
+    if (filters?.activeOnly) {
+      clauses.push("active = 1");
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(`SELECT * FROM merge_authorizations ${where} ORDER BY created_at DESC`)
+      .all(...args) as RawRow[];
+    return rows.map(mapMergeAuthRow);
+  }
+
+  revokeMergeAuthorization(
+    authorizationId: string,
+    revokedBy: string,
+    reason: string | null,
+    revokedAt: string,
+  ): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE merge_authorizations
+         SET active = 0, revoked_at = ?, revoked_by = ?, revoke_reason = ?
+         WHERE authorization_id = ? AND active = 1`,
+      )
+      .run(revokedAt, revokedBy, reason, authorizationId);
+    return Number(res.changes) > 0;
+  }
+
+  // ---- Task Deliveries ----
+
+  insertTaskDelivery(delivery: TaskDeliveryRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO task_deliveries (
+           delivery_id, task_id, run_id, dispatch_id, plan_version,
+           repo_common_dir, repo_root, relative_subdir, target_branch,
+           worktree_branch, worktree_path, base_commit, head_commit,
+           changed_files_json, no_changes, no_changes_reason,
+           diff_artifact_id, evidence_artifact_ids_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        delivery.deliveryId,
+        delivery.taskId,
+        delivery.runId,
+        delivery.dispatchId,
+        delivery.planVersion,
+        delivery.repoCommonDir,
+        delivery.repoRoot,
+        delivery.relativeSubdir,
+        delivery.targetBranch,
+        delivery.worktreeBranch,
+        delivery.worktreePath,
+        delivery.baseCommit,
+        delivery.headCommit,
+        JSON.stringify(delivery.changedFiles),
+        delivery.noChanges ? 1 : 0,
+        delivery.noChangesReason,
+        delivery.diffArtifactId,
+        JSON.stringify(delivery.evidenceArtifactIds),
+        delivery.createdAt,
+      );
+  }
+
+  getTaskDelivery(deliveryId: string): TaskDeliveryRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM task_deliveries WHERE delivery_id = ?")
+      .get(deliveryId) as RawRow | undefined;
+    return row ? mapTaskDeliveryRow(row) : null;
+  }
+
+  getLatestTaskDelivery(taskId: string): TaskDeliveryRecord | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM task_deliveries WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(taskId) as RawRow | undefined;
+    return row ? mapTaskDeliveryRow(row) : null;
+  }
+
+  // ---- Merge Queue / Integrations ----
+
+  insertIntegration(record: IntegrationRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO merge_queue (
+           queue_id, task_id, run_id, delivery_id, plan_version,
+           repo_common_dir, target_branch, worktree_branch, head_commit,
+           strategy, stage, authorization_id, expected_target_commit,
+           candidate_commit, merged_commit, merge_intent_phase,
+           attempt, max_attempts, conflict_files_json, failed_checks_json,
+           check_results_json, failure_reason, next_action,
+           cleanup_status, cleanup_error, enqueued_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.queueId,
+        record.taskId,
+        record.runId,
+        record.deliveryId,
+        record.planVersion,
+        record.repoCommonDir,
+        record.targetBranch,
+        record.worktreeBranch,
+        record.headCommit,
+        record.strategy,
+        record.stage,
+        record.authorizationId,
+        record.expectedTargetCommit,
+        record.candidateCommit,
+        record.mergedCommit,
+        record.mergeIntentPhase,
+        record.attempt,
+        record.maxAttempts,
+        JSON.stringify(record.conflictFiles),
+        JSON.stringify(record.failedChecks),
+        JSON.stringify(record.checkResults),
+        record.failureReason,
+        record.nextAction,
+        record.cleanupStatus,
+        record.cleanupError,
+        record.enqueuedAt,
+        record.updatedAt,
+      );
+  }
+
+  getIntegration(queueId: string): IntegrationRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM merge_queue WHERE queue_id = ?")
+      .get(queueId) as RawRow | undefined;
+    return row ? mapIntegrationRow(row) : null;
+  }
+
+  getIntegrationByKey(
+    taskId: string,
+    planVersion: number,
+    headCommit: string,
+    targetBranch: string,
+  ): IntegrationRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM merge_queue
+         WHERE task_id = ? AND plan_version = ? AND head_commit = ? AND target_branch = ?`,
+      )
+      .get(taskId, planVersion, headCommit, targetBranch) as RawRow | undefined;
+    return row ? mapIntegrationRow(row) : null;
+  }
+
+  getLatestIntegrationByTask(taskId: string): IntegrationRecord | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM merge_queue WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(taskId) as RawRow | undefined;
+    return row ? mapIntegrationRow(row) : null;
+  }
+
+  listIntegrations(filters?: {
+    taskId?: string;
+    runId?: string;
+    repoCommonDir?: string;
+    targetBranch?: string;
+    stages?: readonly IntegrationStage[];
+  }): IntegrationRecord[] {
+    const clauses: string[] = [];
+    const args: string[] = [];
+    if (filters?.taskId) {
+      clauses.push("task_id = ?");
+      args.push(filters.taskId);
+    }
+    if (filters?.runId) {
+      clauses.push("run_id = ?");
+      args.push(filters.runId);
+    }
+    if (filters?.repoCommonDir) {
+      clauses.push("repo_common_dir = ?");
+      args.push(filters.repoCommonDir);
+    }
+    if (filters?.targetBranch) {
+      clauses.push("target_branch = ?");
+      args.push(filters.targetBranch);
+    }
+    if (filters?.stages && filters.stages.length > 0) {
+      clauses.push(`stage IN (${filters.stages.map(() => "?").join(", ")})`);
+      args.push(...filters.stages);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(`SELECT * FROM merge_queue ${where} ORDER BY rowid ASC`)
+      .all(...args) as RawRow[];
+    return rows.map(mapIntegrationRow);
+  }
+
+  updateIntegration(
+    queueId: string,
+    updates: Partial<
+      Pick<
+        IntegrationRecord,
+        | "stage"
+        | "authorizationId"
+        | "expectedTargetCommit"
+        | "candidateCommit"
+        | "mergedCommit"
+        | "mergeIntentPhase"
+        | "attempt"
+        | "conflictFiles"
+        | "failedChecks"
+        | "checkResults"
+        | "failureReason"
+        | "nextAction"
+        | "cleanupStatus"
+        | "cleanupError"
+        | "updatedAt"
+      >
+    >,
+  ): IntegrationRecord {
+    const existing = this.getIntegration(queueId);
+    if (!existing) {
+      throw new Error(`Integration record not found: ${queueId}`);
+    }
+    const next: IntegrationRecord = {
+      ...existing,
+      ...updates,
+      updatedAt: updates.updatedAt ?? new Date().toISOString(),
+    };
+    this.db
+      .prepare(
+        `UPDATE merge_queue SET
+           stage = ?,
+           authorization_id = ?,
+           expected_target_commit = ?,
+           candidate_commit = ?,
+           merged_commit = ?,
+           merge_intent_phase = ?,
+           attempt = ?,
+           conflict_files_json = ?,
+           failed_checks_json = ?,
+           check_results_json = ?,
+           failure_reason = ?,
+           next_action = ?,
+           cleanup_status = ?,
+           cleanup_error = ?,
+           updated_at = ?
+         WHERE queue_id = ?`,
+      )
+      .run(
+        next.stage,
+        next.authorizationId,
+        next.expectedTargetCommit,
+        next.candidateCommit,
+        next.mergedCommit,
+        next.mergeIntentPhase,
+        next.attempt,
+        JSON.stringify(next.conflictFiles),
+        JSON.stringify(next.failedChecks),
+        JSON.stringify(next.checkResults),
+        next.failureReason,
+        next.nextAction,
+        next.cleanupStatus,
+        next.cleanupError,
+        next.updatedAt,
+        queueId,
+      );
+    return next;
   }
 }

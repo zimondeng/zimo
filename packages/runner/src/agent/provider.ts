@@ -192,7 +192,7 @@ export function resolvePiProvider(
       : "https://api.openai.com/v1");
 
   const envVarCandidates = Array.from(
-    new Set([runnerConfig.apiKeyEnv, DEFAULT_LLM_API_KEY_ENV]),
+    new Set(runnerConfig.profileKeyOnly ? [runnerConfig.apiKeyEnv] : [runnerConfig.apiKeyEnv, DEFAULT_LLM_API_KEY_ENV]),
   );
 
   const contextWindow =
@@ -207,7 +207,8 @@ export function resolvePiProvider(
       ? { compat: { promptCacheKeyMode } } : {}),
     provider: runnerConfig.provider,
     baseUrl: resolvedBaseUrl,
-    reasoning: false,
+    reasoning: Boolean(runnerConfig.effort),
+    ...(runnerConfig.effort === "xhigh" && { thinkingLevelMap: { xhigh: "xhigh" } }),
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow,

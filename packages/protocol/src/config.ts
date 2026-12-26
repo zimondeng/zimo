@@ -16,8 +16,23 @@ export const RunnerLlmApiSchema = z.enum([
 
 export type RunnerLlmApi = z.infer<typeof RunnerLlmApiSchema>;
 
+const EffortSchema = z.enum(["low", "medium", "high", "xhigh"]);
+export const ModelTargetSchema = z.object({
+  model: z.string().trim().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_./:+-]*$/),
+  effort: EffortSchema.optional(),
+}).strict();
+export type ModelTarget = z.infer<typeof ModelTargetSchema>;
+
+export const RouteCategorySchema = z.enum(["planner", "simple", "complex", "researcher", "reviewer"]);
+export const ModelRoutesSchema = z.partialRecord(
+  RouteCategorySchema,
+  z.array(ModelTargetSchema.extend({ worker: WorkerNameSchema })).min(1),
+);
+export type ModelRoutes = z.infer<typeof ModelRoutesSchema>;
+
 export const RunnerLlmConfigSchema = z
   .object({
+    effort: EffortSchema.optional(),
     provider: z.string().min(1),
     model: z.string().min(1),
     api: RunnerLlmApiSchema.optional(),
@@ -37,6 +52,7 @@ export const ModelProfileConfigSchema = z
   .object({
     id: z.string().min(1),
     label: z.string().min(1).optional(),
+    effort: EffortSchema.optional(),
     provider: z.string().min(1),
     model: z.string().min(1),
     api: RunnerLlmApiSchema.optional(),
@@ -90,6 +106,8 @@ export const ZimoConfigSchema = z
   .object({
     schemaVersion: SchemaVersionSchema.default(SCHEMA_VERSION),
     allowedWorkspaces: z.array(z.string().min(1)).default([]),
+    fallbackProfile: z.string().trim().min(1).optional(),
+    modelRoutes: ModelRoutesSchema.optional(),
     runner: RunnerLlmConfigSchema.optional(),
     modelProfiles: z.array(ModelProfileConfigSchema).optional(),
     skillsDirs: z.array(z.string().min(1)).optional(),

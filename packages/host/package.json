@@ -23,6 +23,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./search": {
+      "types": "./dist/db/search.d.ts",
+      "import": "./dist/db/search.js"
+    },
     "./package.json": "./package.json",
     "./bin/zimo-host": "./dist/bin/zimo-host.js"
   },

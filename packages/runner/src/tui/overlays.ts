@@ -11,6 +11,7 @@ import type { PendingApprovalInfo } from "../superagent/attention-gate.js";
 import { createSelectListTheme, style } from "./theme.js";
 
 export type ApprovalAction =
+  | "approve-merge-continue"
   | "approve-continue"
   | "approve-only"
   | "reject"
@@ -144,6 +145,11 @@ export class ApprovalOverlay implements Component, Focusable {
         description: "Approve plan (privileged CLI) and tell Superagent to proceed",
       },
       {
+        value: "approve-merge-continue",
+        label: "Approve, Authorize Auto-Merge & Continue",
+        description: "Approve plan and grant local squash auto-merge for this task's target branch",
+      },
+      {
         value: "approve-only",
         label: "Approve Only",
         description: "Approve plan without sending a follow-up prompt",
@@ -160,7 +166,7 @@ export class ApprovalOverlay implements Component, Focusable {
       },
     ];
 
-    this.list = new SelectList(items, 4, createSelectListTheme());
+    this.list = new SelectList(items, 5, createSelectListTheme());
     this.list.onSelect = (item) => {
       options.onDecision(item.value as ApprovalAction);
     };

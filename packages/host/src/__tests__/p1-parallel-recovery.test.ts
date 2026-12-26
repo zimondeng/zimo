@@ -321,6 +321,16 @@ describe("P1-2: restart recovery state inspection", () => {
       decision: "APPROVED",
       decidedBy: "cli-user",
     });
+    // A long-running Host must still reconcile work older than the latest 500 tasks.
+    const seed = host1.db.getTask(tApproved.taskId)!;
+    host1.db.transaction(() => {
+      for (let i = 0; i < 501; i++) {
+        host1.db.insertTask({
+          ...seed, taskId: `newer_${i}`, status: "DONE",
+          createdAt: new Date(Date.parse(seed.createdAt) + i + 1).toISOString(),
+        });
+      }
+    });
     await host1.close();
     hosts.pop();
 
@@ -550,6 +560,7 @@ describe("P1-2: restart recovery state inspection", () => {
       role: "developer",
       workspace: repo,
       mode: "workspace-write",
+      useWorktree: false,
       approvalId: tFirst.approvalId,
       planVersion: tFirst.planVersion,
       prompt: "first",
@@ -565,6 +576,7 @@ describe("P1-2: restart recovery state inspection", () => {
       role: "developer",
       workspace: repo,
       mode: "workspace-write",
+      useWorktree: false,
       queueOnConflict: true,
       priority: 1,
       approvalId: tLow.approvalId,
@@ -579,6 +591,7 @@ describe("P1-2: restart recovery state inspection", () => {
       role: "developer",
       workspace: repo,
       mode: "workspace-write",
+      useWorktree: false,
       queueOnConflict: true,
       priority: 10,
       approvalId: tHigh.approvalId,
@@ -593,6 +606,7 @@ describe("P1-2: restart recovery state inspection", () => {
       role: "developer",
       workspace: repo,
       mode: "workspace-write",
+      useWorktree: false,
       queueOnConflict: true,
       priority: 20,
       approvalId: tCancel.approvalId,
@@ -612,6 +626,7 @@ describe("P1-2: restart recovery state inspection", () => {
       role: "developer",
       workspace: repo,
       mode: "workspace-write",
+      useWorktree: false,
       queueOnConflict: true,
       priority: 10,
       approvalId: tHigh.approvalId,
@@ -978,6 +993,7 @@ describe("P1-2: restart recovery state inspection", () => {
       role: "developer",
       workspace: repo,
       mode: "workspace-write",
+      useWorktree: false,
       prompt: "blocker",
     });
     await blockerStartedPromise;
@@ -990,6 +1006,7 @@ describe("P1-2: restart recovery state inspection", () => {
       role: "developer",
       workspace: repo,
       mode: "workspace-write",
+      useWorktree: false,
       queueOnConflict: true,
       prompt: "retry-1",
     });
@@ -1056,6 +1073,7 @@ describe("P1-2: restart recovery state inspection", () => {
       role: "developer",
       workspace: repo,
       mode: "workspace-write",
+      useWorktree: false,
       prompt: "retry-2-blocker",
     });
     const q2 = await host.dispatchTask({
@@ -1066,6 +1084,7 @@ describe("P1-2: restart recovery state inspection", () => {
       role: "developer",
       workspace: repo,
       mode: "workspace-write",
+      useWorktree: false,
       queueOnConflict: true,
       prompt: "retry-2",
     });
@@ -1092,6 +1111,7 @@ describe("P1-2: restart recovery state inspection", () => {
       role: "developer",
       workspace: repo,
       mode: "workspace-write",
+      useWorktree: false,
       prompt: "blocker-2",
     });
     await blocker2StartedPromise;
@@ -1103,6 +1123,7 @@ describe("P1-2: restart recovery state inspection", () => {
       role: "developer",
       workspace: repo,
       mode: "workspace-write",
+      useWorktree: false,
       queueOnConflict: true,
       approvalId: aDrop.approvalId,
       planVersion: aDrop.planVersion,

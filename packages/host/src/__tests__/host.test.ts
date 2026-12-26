@@ -103,9 +103,13 @@ describe("HostService core control plane", () => {
       "memory_entries",
       "memory_notes",
       "memory_profiles",
+      "merge_authorizations",
+      "merge_queue",
       "runs",
       "sessions",
       "task_acceptance",
+      "task_deliveries",
+      "task_worktrees",
       "tasks",
     ]);
 
@@ -1316,6 +1320,37 @@ describe("HostService core control plane", () => {
     expect(seenPrompts[0]).toContain("Condensed goal summary");
   });
 
+  it("P0-C: rejects stale evidence and mismatched dispatches within one plan", async () => {
+    const workspace = makeTempDir("zimo-evidence-ws-");
+    const host = createHostService({
+      zimoHome: makeTempDir("zimo-evidence-home-"),
+      allowedWorkspaces: [workspace],
+      adapters: createMockWorkerAdapters(),
+    });
+    activeServices.push(host);
+    const { taskId } = await host.createTask({ schemaVersion: 1, goal: "Fix", workspace });
+    const execute = async (mode: "read-only" | "workspace-write") => {
+      const { dispatchId } = await host.dispatchTask({
+        schemaVersion: 1, taskId, workspace, mode, worker: "codex", role: "developer",
+        idempotencyKey: mode, prompt: "check", requireApproval: false,
+      });
+      await host.waitForAllActive();
+      return host.readResult({ schemaVersion: 1, dispatchId });
+    };
+    const before = await execute("read-only");
+    const write = await execute("workspace-write");
+    const result = await host.completeTask({
+      schemaVersion: 1, taskId,
+      checks: [
+        { criterion: "old", passed: true, evidenceArtifactId: before.outputRef!.artifactId },
+        { criterion: "mixed", passed: true, dispatchId: write.dispatchId, evidenceArtifactId: before.outputRef!.artifactId },
+      ],
+    });
+    expect(result.failedCriteria).toEqual(["old", "mixed"]);
+    expect(result.acceptanceResults[0]?.evidenceSummary).toContain("dispatch_stale");
+    expect(result.acceptanceResults[1]?.evidenceSummary).toContain("artifact_dispatch_mismatch");
+  });
+
   it("P0-C: requires verified per-criterion evidence for DONE, invalidates old evidence on new plan/write, and rolls up Run status", async () => {
     const zimoHome = makeTempDir("zimo-p0c-home-");
     const workspace = makeTempDir("zimo-p0c-ws-");
@@ -1386,6 +1421,16 @@ describe("HostService core control plane", () => {
     expect(partial.taskStatus).toBe("REVIEW");
     expect(partial.missingCriteria).toEqual(["typecheck passes"]);
 
+    const foreign = await host.completeTask({
+      schemaVersion: 1,
+      taskId: t2.taskId,
+      checks: [{
+        criterion: "docs updated", passed: true, verifiedBy: "host",
+        evidenceArtifactId: res1.outputRef!.artifactId,
+      }],
+    });
+    expect(foreign.failedCriteria).toEqual(["docs updated"]);
+
     // Tampered artifact hash -> rejected and recorded as failed
     const tamperedPath = res1.outputRef!.locator;
     const origContent = fs.readFileSync(tamperedPath, "utf8");
@@ -1403,7 +1448,7 @@ describe("HostService core control plane", () => {
       ],
     });
     expect(tampered.completed).toBe(false);
-    expect(tampered.failedCriteria).toEqual(["typecheck passes"]);
+    expect(tampered.failedCriteria).toEqual(["unit tests pass", "typecheck passes"]);
     fs.writeFileSync(tamperedPath, origContent, "utf8");
 
     // Publishing plan v2 while in REVIEW invalidates v1 acceptance evidence.
@@ -1426,8 +1471,7 @@ describe("HostService core control plane", () => {
     expect(staleComplete.completed).toBe(false);
     expect(staleComplete.missingCriteria).toEqual(["unit tests pass", "typecheck passes"]);
 
-    // Passing both criteria under v2 completes t1, but Run stays ACTIVE while t2 is incomplete.
-    const done1 = await host.completeTask({
+    const replay = await host.completeTask({
       schemaVersion: 1,
       taskId: t1.taskId,
       checks: [
@@ -1435,15 +1479,37 @@ describe("HostService core control plane", () => {
           criterion: "unit tests pass",
           passed: true,
           evidenceArtifactId: res1.outputRef!.artifactId,
-          dispatchId: d1.dispatchId,
           verifiedBy: "host",
         },
         {
           criterion: "typecheck passes",
           passed: true,
-          evidenceSummary: "tsc --noEmit exit 0",
+          dispatchId: d1.dispatchId,
           verifiedBy: "host",
         },
+      ],
+    });
+    expect(replay.failedCriteria).toEqual(["unit tests pass", "typecheck passes"]);
+
+    const d2 = await host.dispatchTask({
+      schemaVersion: 1,
+      idempotencyKey: "p0c-write-2",
+      taskId: t1.taskId,
+      worker: "codex",
+      role: "developer",
+      workspace,
+      prompt: "implement v2",
+      mode: "workspace-write",
+      approvalId: apr2.approvalId,
+      planVersion: 2,
+    });
+    await host.waitForAllActive();
+    const done1 = await host.completeTask({
+      schemaVersion: 1,
+      taskId: t1.taskId,
+      checks: [
+        { criterion: "unit tests pass", passed: true, dispatchId: d2.dispatchId, verifiedBy: "host" },
+        { criterion: "typecheck passes", passed: true, evidenceSummary: "tsc --noEmit exit 0", verifiedBy: "host" },
       ],
     });
     expect(done1.completed).toBe(true);

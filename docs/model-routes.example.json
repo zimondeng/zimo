@@ -1,0 +1,35 @@
+{
+  "runner": {
+    "provider": "openai", "model": "gpt-6.3-astra", "effort": "medium",
+    "api": "openai-responses", "apiKeyEnv": "OPENAI_API_KEY"
+  },
+  "modelProfiles": [
+    {
+      "id": "primary", "provider": "openai", "model": "gpt-6.3-astra",
+      "effort": "medium", "api": "openai-responses", "apiKeyEnv": "OPENAI_API_KEY"
+    },
+    {
+      "id": "backup", "provider": "xai", "model": "grok-4.7",
+      "api": "openai-completions", "baseUrl": "https://api.x.ai/v1", "apiKeyEnv": "XAI_API_KEY"
+    }
+  ],
+  "modelRoutes": {
+    "planner": [
+      { "worker": "codex", "model": "gpt-6.3-astra", "effort": "medium" },
+      { "worker": "agy", "model": "agy-neon", "effort": "high" },
+      { "worker": "agy", "model": "agy-carbon", "effort": "high" }
+    ],
+    "simple": [
+      { "worker": "agy", "model": "agy-helium", "effort": "xhigh" },
+      { "worker": "agy", "model": "agy-hydrogen", "effort": "xhigh" },
+      { "worker": "grok", "model": "grok-4.7", "effort": "high" }
+    ],
+    "complex": [
+      { "worker": "codex", "model": "gpt-6.3-astra", "effort": "medium" },
+      { "worker": "agy", "model": "agy-neon", "effort": "high" }
+    ],
+    "researcher": [
+      { "worker": "grok", "model": "grok-4.7", "effort": "high" }
+    ]
+  }
+}

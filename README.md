@@ -41,6 +41,7 @@ Zimo 让你在同一段对话里推进整件事。它根据任务和本机可用
 ## 从源码开始
 
 准备 Node.js 24+ 和 pnpm 9。要委派任务，请至少安装并登录一个本地助手（`agy`、`codex`、`claude` 或 `grok`）。
+准备 Node.js 24+ 和 pnpm 8。要委派任务，请至少安装并登录一个本地助手（`agy`、`codex`、`claude` 或 `grok`）。
 
 在 Zimo 仓库根目录打开交互式终端，运行以下命令。初始化时按向导配置协调模型和凭据，首次试用可保留当前仓库作为默认工作区。
 
@@ -52,12 +53,27 @@ pnpm zimo
 ```
 
 [安装与更新](docs/install.md)。
+当前锁文件与工作区依赖不一致，安装时可能会更新 `pnpm-lock.yaml`。另见[安装与更新](docs/install.md)。
 
 进入会话后，输入 `/workers` 查看可用助手。第一次可以试试这个只读任务。
 
 > 请让一个助手只读检查这个仓库，找出 CLI 入口和对应测试，列出文件路径，并说明如何运行这些测试。
 
 用 `/tasks` 查看进度，`/inbox` 查看通知，`/usage` 查看用量。下次启动后，用 `/sessions` 查找会话，再用 `/resume <id>` 继续。
+
+用 `/tasks` 查看进度，`/inbox` 查看通知，`/usage` 查看用量。下次启动后，用 `/sessions` 查找会话，再用 `/resume <id>` 继续。
+
+## 按任务选择模型
+
+在终端输入 `/routes`，选择方案、简单执行、复杂执行、检索或评审。编辑候选模型及思考强度后按 Enter 保存。也可以直接输入下面的命令。
+
+```text
+/routes simple agy/agy-helium@xhigh agy/agy-hydrogen@xhigh grok/grok-4.7@high
+/routes complex codex/gpt-6.3-astra@medium agy/agy-neon@high
+/workers
+```
+
+每行会替换对应类别。默认按顺序选第一个可用候选。`/routes simple clear` 恢复默认分工。模型名需与本地 CLI 支持的 ID 一致。主脑可用 `/model` 切换，自动切换默认关闭。参见[完整配置示例](docs/model-routes.example.json)和[路由与限流规则](docs/superagent-runner.md#model-routing)。
 
 ## 核心模块
 

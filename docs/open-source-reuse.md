@@ -14,14 +14,14 @@
 
 - **继续使用**　[Pi 的 Agent 循环](https://github.com/earendil-works/pi/blob/4ef85d70f25088f1a5bc494ac85abf617d18480a/packages/agent/src/agent-loop.ts#L304-L320)（MIT）在工具执行中处理用户插话，循环收尾时读取后续消息。[消息队列入口](https://github.com/earendil-works/pi/blob/4ef85d70f25088f1a5bc494ac85abf617d18480a/packages/agent/src/agent.ts#L318)已被 Zimo 的 [`pi-runner.ts`](../packages/runner/src/agent/pi-runner.ts) 封装。空闲会话的恢复仍需由 Runner 触发。
 - **重点借鉴**　[DeepSeek DSH 的回复路由](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/core/replies.ts#L26-L33)（MIT）按触发消息和任务来源决定回复目的地。[Outbox](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/app/outbox.ts#L18-L44)将回执持久化并按消息 ID 去重，[Assignments](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/8c32a9dc5d72c033816c6a8110b37f40cf94fba4/src/core/assignments.ts)将执行报告和待人回答的问题分开。
-- **现有实现与建议**　[`attention-gate.ts`](../packages/runner/src/superagent/attention-gate.ts) 在 L2 事件入队时读取当前会话。建议在创建任务时保存发起会话，优先按任务归属投递。界面已读和 Runner 已处理分别记录。找不到归属的事件保留待核对。
+- **现有实现**　[`attention-gate.ts`](../packages/runner/src/superagent/attention-gate.ts) 按任务归属投递，找不到归属的事件保留待核对。[`session-store.ts`](../packages/runner/src/superagent/session-store.ts) 分别记录界面投递和 Runner 处理状态。
 - **验收**　A 派发后切到 B，A 的结果只推进 A 一次。用户插话优先，取消后迟到的完成事件不再唤醒任务。
 
 ## 3. Host 任务控制
 
 - **借鉴恢复规则**　[OpenAI Symphony 规范](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/SPEC.md)（Apache-2.0）优先看 §7.4、§8.5、§14.3 和 §17，再对照[调度器实现](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L259)。每次派发前核对已认领、运行中和停滞的任务。其调度状态主要在内存中，Zimo 可继续用 SQLite 记录执行尝试和审批。
 - **借鉴派发语义**　[Orca Orchestration](https://github.com/stablyai/orca/blob/bd660f6dbbea5496744eafdd467f0a9f5b83e60b/docs/site/content/docs/cli/orchestration.mdx#L12-L39)（MIT）将一次执行尝试与任务分开，并设置需要决策才能解除的阻塞。该文档仍标记实验性，依赖运行中的 Orca，旧的 `orchestration run` 和 `run-stop` 已无执行效果。现阶段保留 Zimo Host 作为唯一派发方。
-- **验收**　Host 重启后先核对进程及结果。状态不明的写任务保留 UNKNOWN，禁止盲目重派。旧执行迟到、重复完成和已用审批都不能引起第二次写入。
+- **恢复核查**　[`recovery.ts`](../packages/host/src/control/recovery.ts) 按状态查询全部 UNKNOWN 执行、待审批与已批准未消费的方案、取消与阻塞任务。即使之后又创建了 500 多个任务，旧记录仍应出现在恢复报告里。核查只读，禁止盲目重派写入或消费审批。
 
 ## 4. Worker 执行
 
@@ -38,7 +38,7 @@
 ## 6. 产物管理
 
 - **借鉴测试**　[Plannotator Artifact Server](https://github.com/plannotator/artifact-server/blob/d7ba3ba7d893c4067d03de07ab4c4ae218e0b2d6/tests/conformance/cmt-001-exact-version-thread.test.ts#L67)（Apache-2.0）验证发布新版或恢复旧版后，审查讨论依然指向原版本。可对照其 [SQLite 存储实现](https://github.com/plannotator/artifact-server/blob/d7ba3ba7d893c4067d03de07ab4c4ae218e0b2d6/src/storage/sqlite-artifact-repository.ts)。
-- **现有实现与建议**　[`host-service.ts`](../packages/host/src/control/host-service.ts) 已写入不可覆盖的方案文件、记录版本和 SHA-256，并登记 Worker 输出及存在的补丁、测试结果。把每条验收结论关联到这一轮的确切文件版本和执行 ID，即可先支撑本地审查。
+- **现有实现**　[`complete_task`](../packages/host/src/control/host-service.ts) 核对产物所属 Run、任务和 SHA-256。方案文件必须匹配当前版本。Worker 产物按生产者追溯执行，拒绝与显式执行 ID 不符、方案过期、早于最近写入或未成功的执行。分批验收时重新检查已通过的引用，失效原因追加到历史记录。纯文字验收摘要仍依赖提交者判断。
 - **验收**　v1 通过后发布 v2，v1 的审查意见仍能追溯，审批和测试结果不能自动算到 v2。产物丢失或内容改变时不能按通过处理。
 
 ## 7. 工作空间管理
@@ -48,6 +48,8 @@
 - **验收**　先排队处理冲突，确需同仓并行写时再分独立目录。清理只触及 Zimo 创建并记录的工作树，保留用户已有工作树、未提交修改及未跟踪文件。合并另行授权。
 
 ## 8. 配置与能力管理
+
+- **模型分工**　参考 [pi-subagent](https://github.com/LukasParke/pi-subagent) 按任务配置模型与思考强度的方式，以及 [pi-subagents](https://github.com/emizuki/pi-subagents) 的逐次选择。Zimo 复用已有 Pi 和 Host，通过[模型路由](superagent-runner.md#model-routing)选择候选，在原有审批和工作区约束下执行。
 
 - **沿用现有导入**　[CC Switch](https://github.com/farion1231/cc-switch/blob/1e523155c90254af5a221cfdfe56e29b015157d8/src-tauri/src/database/dao/mcp.rs)（MIT）提供按应用区分的 MCP 配置。保留 [`cc-switch-sync.ts`](../packages/runner/src/config/cc-switch-sync.ts) 的读取入口。
 - **按需选择**　[Ruler](https://github.com/intellectronica/ruler/blob/1897a4c0081174e830f0a17d56ca6e1a2e8e3020/src/mcp/merge.ts#L46-L77)（MIT）适合研究规则分发、[目标能力表](https://github.com/intellectronica/ruler/blob/1897a4c0081174e830f0a17d56ca6e1a2e8e3020/src/mcp/capabilities.ts)和同名 MCP 配置合并。[Magpie Library](https://github.com/yetone/magpie/blob/d07587e31526cfec30935c466511cfa384b2463d/internal/cli/library_cli.go#L22-L48)（MIT）适合已经使用 Magpie 的环境，可按需调用指令、Skills、MCP 管理功能。
