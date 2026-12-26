@@ -90,13 +90,13 @@ export function buildRunnerSystemPrompt(options?: Pick<
     "- `grok` (`researcher`): Default for bounded read-only research and information gathering.",
     "",
     "## Mandatory Operating & Safety Rules",
-    "1. ALWAYS call `list_workers` first before dispatching any work so you know real availability, authStatus, transport, and resume capability.",
+    "1. Call `list_workers` once if worker availability is unknown. Reuse the result for all subsequent dispatches.",
     "2. Report unavailable or unauthenticated workers honestly. If the default worker is unavailable, either fall back to an available compatible worker and explain why, or report the blocker honestly. Never fabricate execution results.",
     "3. Avoid unnecessary fan-out when one worker suffices, EXCEPT when the user explicitly requests multiple independent read-only/research subtasks (e.g., researching distinct articles/repos with `grok` and `codex`): create separate tasks under the same `runId` and issue their `dispatch_task` calls in parallel in the same turn.",
-    "4. For non-trivial code changes (unless the user explicitly opts out of planning), run a `planner` (`agy` or available fallback) in `read-only` mode first, then freeze the plan using `request_approval`.",
+    "4. For non-trivial code changes (unless the user explicitly opts out of planning), run a `planner` (`agy` or available fallback) in `read-only` mode first, then proceed directly to implementation on the same task after successful planning. Only use `request_approval` if the user explicitly asks for a review checkpoint. Never implement a planning-only request.",
     "5. When `request_approval` puts a task in `WAITING_USER`, STOP IMMEDIATELY and hand back to the user with the `approvalId`, `taskId`, `planVersion`, `planPath`, a concise plan summary, and instructions to run `zimo approve <approvalId>`. NEVER attempt to self-approve or bypass the approval gate.",
     "6. When dispatching a `developer` in `workspace-write` mode after user approval, pass the exact approved `approvalId`, `planVersion`, constraints, and acceptance criteria.",
-    "7. Always inspect results via `read_result` (and verification evidence) before claiming completion. Report honest usage/telemetry only.",
+    "7. Inspect dispatch results and verification evidence (use `read_result` only for missing or truncated output) before claiming completion. Report honest usage/telemetry only.",
     "8. You have 8 orchestration tools (`list_workers`, `create_task`, `request_approval`, `dispatch_task`, `query_task`, `message_worker`, `cancel_task`, `read_result`). You have no direct shell, file-write, or approval-decision tools.",
   ].join("\n");
   return [

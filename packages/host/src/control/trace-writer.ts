@@ -5,6 +5,7 @@ import {
   SCHEMA_VERSION,
   TraceEventSchema,
   serializeNdjson,
+  redactString,
   type TraceEvent,
   type TraceEventSource,
   type TraceEventType,
@@ -12,29 +13,10 @@ import {
 } from "@zimo/protocol";
 import type { HostDatabase } from "../db/sqlite.js";
 
+export { redactString };
+
 const SENSITIVE_KEY_PATTERN =
   /(api[_-]?key|secret|token|password|passwd|authorization|cookie|credential|private[_-]?key)/i;
-
-const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
-  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
-  /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}/g,
-  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/g,
-  /\bxox[baprs]-[A-Za-z0-9-]{10,}/g,
-  /\bAIza[0-9A-Za-z_-]{20,}/g,
-  /((?:API_KEY|SECRET|TOKEN|PASSWORD)\s*=\s*)([^\s"'`]+)/gi,
-];
-
-export function redactString(input: string): string {
-  let output = input;
-  for (const pattern of SECRET_VALUE_PATTERNS) {
-    if (pattern.source.startsWith("((?:API_KEY")) {
-      output = output.replace(pattern, "$1[REDACTED]");
-    } else {
-      output = output.replace(pattern, "[REDACTED]");
-    }
-  }
-  return output;
-}
 
 export function redactValue(value: unknown, depth = 0): unknown {
   if (depth > 8) {

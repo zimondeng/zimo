@@ -181,6 +181,22 @@ export function initZimoConfig(options: InitZimoConfigOptions = {}): {
   return { zimoHome, configPath, created: true, config };
 }
 
+/** Merge into the latest on-disk config so a picker never resets unrelated settings. */
+export function updateZimoConfig(zimoHome: string, edit: (config: ZimoConfig) => void): ZimoConfig {
+  const { config, configPath } = loadZimoConfig({ zimoHome, env: {} });
+  edit(config);
+  const updated = ZimoConfigSchema.parse(config);
+  fs.mkdirSync(zimoHome, { recursive: true });
+  const tmp = `${configPath}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(updated, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(tmp, configPath);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  return updated;
+}
+
 export function parseDotEnvContent(raw: string): Record<string, string> {
   const result: Record<string, string> = {};
   for (const rawLine of raw.split(/\r?\n/)) {

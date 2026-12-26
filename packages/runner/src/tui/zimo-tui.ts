@@ -1,4 +1,11 @@
 import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
+import {
+  redactString,
+  ExecutionModeSchema, WorkerConfigOverrideSchema, WorkerEffortSchema, WorkerNameSchema,
+  type TraceEvent, type WorkerConfigOverride, type WorkerName,
+} from "@zimo/protocol";
+import { listWorkersOnce } from "../agent/tools.js";
 import {
   Box,
   CombinedAutocompleteProvider,
@@ -16,7 +23,7 @@ import {
   type SlashCommand,
   type Terminal,
 } from "@earendil-works/pi-tui";
-import type { LoadedZimoConfig } from "../config/config.js";
+import { loadZimoConfig, updateZimoConfig, type LoadedZimoConfig } from "../config/config.js";
 import type { HostRpcClient } from "../rpc/host-client.js";
 import type {
   ActiveWorkerSnapshot,
@@ -58,8 +65,43 @@ const IDLE_CONTROLS = 4; // Editor borders, one input row and footer.
 const MIN_BODY_ROWS = 3;
 const RESIZE_SETTLE_MS = 80;
 
+function supportsEffort(worker: WorkerName, level: string): boolean {
+  if (level === "none") return worker === "agy" || worker === "codex";
+  if (level === "max") return worker === "agy" || worker === "claude";
+  return WorkerEffortSchema.safeParse(level).success;
+}
+
+function label(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return truncateToWidth(redactString(stripVTControlCharacters(value))
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim(), 96);
+}
+
+function toolInput(args: unknown): string {
+  const a = args as Record<string, unknown> | undefined;
+  if (!a) return "";
+  return [a.worker, a.role, a.mode, a.taskId ?? a.dispatchId, a.goal,
+    a.refresh === true ? "刷新" : ""].map(label).filter(Boolean).join(" · ");
+}
+
+function toolOutput(result: unknown): string {
+  const r = result as { details?: Record<string, unknown> } | undefined;
+  const d = r?.details;
+  if (!d) return "";
+  if (d.error) return [label(d.errorCode), label(d.message)].filter(Boolean).join(" · ");
+  if (Array.isArray(d.workers)) {
+    return `${d.cached ? "缓存 · " : ""}${d.workers.filter(w => w?.available).length}/${d.workers.length} 可用`;
+  }
+  const dispatch = d.dispatch as Record<string, unknown> | undefined;
+  const output = (d.result ?? d.task ?? dispatch ?? d) as Record<string, unknown>;
+  if (Array.isArray(d.tasks)) return `${d.tasks.length} 个任务`;
+  return [dispatch ? undefined : d.taskId, output.status ?? d.taskStatus, output.errorMessage]
+    .map(label).filter(Boolean).join(" · ");
+}
+
 class ToolRow extends Text {
   renderedStart?: number;
+  input = "";
 }
 
 /**
@@ -176,7 +218,7 @@ const BUILTIN_SLASH_COMMANDS: readonly SlashCommand[] = [
   { name: "plugins", description: "List synced CLI plugins" },
   { name: "prompt", description: "Show synced SYSTEM_PROMPT.md preview" },
   { name: "reload", description: "Reload skills & extensions from disk" },
-  { name: "workers", description: "List local worker CLI availability" },
+  { name: "workers", description: "查看和设置 Worker 模型、思考强度和权限", argumentHint: "[refresh | 名称]" },
   { name: "tasks", description: "List recent tasks from Host SQLite", argumentHint: "[runId]" },
   { name: "status", description: "Query task status details", argumentHint: "[taskId]" },
   { name: "inbox", description: "Show recent L2 outbox events" },
@@ -253,20 +295,23 @@ export class ZimoTuiApp {
         this.endSegment();
         this.assistantEnded = true;
       },
-      onToolStart: (toolName, _args, id) => {
+      onToolStart: (toolName, args, id) => {
         this.endSegment();
-        const row = new ToolRow(style.dim(style.cyan(`▸ ${toolName} …`)), BODY_PADDING, 0);
+        const input = toolInput(args);
+        const row = new ToolRow(style.cyan(`▸ ${label(toolName)}${input ? "  " + input : ""} …`), BODY_PADDING, 0);
+        row.input = input;
         this.toolRows.set(id, row);
         this.transcript.addChild(row);
         this.tui.requestRender();
       },
-      onToolEnd: (toolName, isError, durationMs, id) => {
+      onToolEnd: (toolName, isError, durationMs, id, result) => {
         const dur =
           durationMs !== undefined ? ` (${(durationMs / 1000).toFixed(1)}s)` : "";
         const icon = isError ? style.red("✖") : style.green("✔");
         const row = this.toolRows.get(id);
         if (row === null) return;
-        const text = `${icon} ${style.gray(`${toolName}${dur}`)}`;
+        const detail = [row?.input, toolOutput(result)].filter(Boolean).join(" → ");
+        const text = `${icon} ${label(toolName)}${style.gray(dur)}${detail ? "  " + (isError ? style.red(detail) : style.gray(detail)) : ""}`;
         const start = row?.renderedStart;
         if (row && (start === undefined || start >= this.tui.captureRenderState().previousViewportTop)) {
           row.setText(text);
@@ -278,6 +323,7 @@ export class ZimoTuiApp {
         this.toolRows.set(id, null);
         this.tui.requestRender();
       },
+      onWorkerEvent: event => this.showWorkerEvent(event),
       onL1Status: (_msg, workers) => {
         this.syncWorkerPanel(workers);
       },
@@ -485,7 +531,7 @@ export class ZimoTuiApp {
     this.toolRows.clear();
     this.assistantEnded = false;
     this.appendUserCard(input);
-    this.startLoader("Thinking & coordinating workers...");
+    this.startLoader("正在协调任务…");
     this.updateChrome();
 
     try {
@@ -541,7 +587,9 @@ export class ZimoTuiApp {
           "  /skills                 List/activate SKILL.md skills (or /skill:<name>)",
           "  /extensions             List loaded extensions & load errors",
           "  /reload                 Reload skills & extensions from disk",
-          "  /workers /tasks /status /inbox /usage /memory <q> /brief",
+          "  /workers [refresh]      查看可用性和配置，选择 Worker 后按 Enter",
+          "  /workers codex model <ID>  ·  effort <等级>  ·  mode <权限>  ·  用 default 恢复默认",
+          "  /tasks /status /inbox /usage /memory <q> /brief",
           "  /context /compact /approve <id> [msg] /reject <id> [msg] /cancel <taskId>",
           "Shortcuts: Ctrl+P model · Alt+F fork · Ctrl+S sessions · Ctrl+O approval · Esc abort · Ctrl+C quit",
         ].join("\n"),
@@ -686,12 +734,7 @@ export class ZimoTuiApp {
 
     if (cmd === "workers") {
       try {
-        const { workers } = await this.hostClient.listWorkers();
-        const lines = workers.map(
-          (w) =>
-            `  ${w.name.padEnd(7)} available=${String(w.available).padEnd(5)} transport=${w.transport.padEnd(10)} auth=${w.authStatus} ver=${w.version ?? "n/a"}`,
-        );
-        this.appendSystemNotice(`Workers:\n${lines.join("\n")}`);
+        await this.workerSettings(arg);
       } catch (err) {
         this.appendSystemNotice(style.red(err instanceof Error ? err.message : String(err)));
       }
@@ -869,6 +912,128 @@ export class ZimoTuiApp {
     }
 
     this.appendSystemNotice(style.yellow(`Unknown command: /${cmd}. Type /help for options.`));
+  }
+
+  private readonly observedModels = new Map<string, Set<string>>();
+  private readonly workerTools = new Map<string, ToolRow>();
+
+  private showWorkerEvent(event: TraceEvent): void {
+    const p = event.payload;
+    if (!p || !event.dispatchId) return;
+    const worker = label(p.worker);
+    const prefix = event.dispatchId + "/";
+    if (worker && (p.kind === "settings" || event.eventType === "worker.finished")) {
+      const models = this.observedModels.get(worker) ?? new Set<string>();
+      for (const id of [event.model, p.model, ...Array.isArray(p.models) ? p.models : []]) {
+        if (typeof id === "string" && id && id === label(id)) models.add(id);
+      }
+      this.observedModels.set(worker, models);
+    }
+    if (event.eventType === "worker.finished") {
+      for (const key of this.workerTools.keys()) {
+        if (key.startsWith(prefix)) this.workerTools.delete(key);
+      }
+      return;
+    }
+    if (event.eventType !== "worker.progress" ||
+        (p.kind !== "tool_call" && p.kind !== "tool_call_update")) return;
+    const key = prefix + (p.toolCallId ?? p.title);
+    const previous = this.workerTools.get(key);
+    const title = label(p.title) || previous?.input || label(p.toolKind);
+    if (!title) return;
+    const status = label(p.toolStatus);
+    const icon = status === "failed" ? style.red("✖") : status === "completed" ? style.green("✔") : style.cyan("▸");
+    const text = `  ${icon} ${style.cyan(worker)}  ${title}  ${style.gray(status)}`;
+    if (previous && (previous.renderedStart === undefined ||
+        previous.renderedStart >= this.tui.captureRenderState().previousViewportTop)) {
+      previous.setText(text);
+      previous.input = title;
+    } else {
+      this.splitStream();
+      const row = new ToolRow(text, BODY_PADDING, 0);
+      row.input = title;
+      this.workerTools.set(key, row);
+      this.transcript.addChild(row);
+    }
+    this.tui.requestRender();
+  }
+
+  private async workerSettings(arg: string): Promise<void> {
+    const zimoHome = this.superagent.zimoHome;
+    const [name, field, ...parts] = arg.split(/\s+/);
+    const config = loadZimoConfig({ zimoHome, env: {} }).config;
+    const describe = (w?: WorkerConfigOverride) =>
+      `${w?.defaultModel ?? "CLI 默认"} · ${w?.effort ?? "默认强度"} · ${w?.enabled === false ? "已禁用" : w?.maxMode === "read-only" ? "只读" : "工作区可写"}`;
+    const picker = (title: string, subtitle: string, items: SelectItem[], prefix: string) =>
+      this.showPickerOverlay(new PickerOverlay({
+        title, subtitle, items, hint: "↑↓ 选择  ·  Enter 确认  ·  Esc 返回",
+        onCancel: () => this.closeOverlay(),
+        onSelect: ({ value }) => {
+          this.closeOverlay();
+          if (value === "__custom__") {
+            this.editor.setText(prefix + " ");
+            this.tui.requestRender();
+          } else {
+            void this.handleSlashCommand(`${prefix} ${value}`);
+          }
+        },
+      }));
+    if (!arg || arg === "refresh") {
+      if (!this.busy) this.startLoader("正在检测本地 Worker…");
+      const { workers } = await listWorkersOnce(this.hostClient, arg === "refresh").finally(() => {
+        if (!this.busy) this.stopLoader();
+      });
+      if (this.closing || this.activeApprovalId) return;
+      picker("Workers   /   模型 · 思考强度 · 最高权限", "选择一个 Worker 修改配置，/workers refresh 重新检测",
+        WorkerNameSchema.options.map(value => {
+          const w = workers.find(item => item.name === value);
+          const status = !w?.available ? "不可用" : w.authStatus === "unauthenticated" ? "未登录" : w.transport;
+          const info = w && this.terminal.columns >= 120 ? [w.authStatus, w.version].filter(Boolean).map(label).join(" · ") : "";
+          return { value, label: `${value}  ${status}`, description: [describe(config.workers?.[value]), info].filter(Boolean).join(" · ") };
+        }), "/workers");
+      return;
+    }
+    const parsed = WorkerNameSchema.safeParse(name);
+    if (!parsed.success) throw new Error("请选择 agy、codex、claude 或 grok");
+    const worker = parsed.data;
+    const current = config.workers?.[worker];
+    const prefix = `/workers ${worker}`;
+    if (!field) {
+      picker(worker, describe(current), [
+        { value: "model", label: "模型", description: current?.defaultModel ?? "CLI 默认" },
+        { value: "effort", label: "思考强度", description: current?.effort ?? "CLI 默认" },
+        { value: "mode", label: "最高权限", description: current?.maxMode ?? "workspace-write" },
+      ], prefix);
+      return;
+    }
+    if (field !== "model" && field !== "effort" && field !== "mode") {
+      throw new Error(`用法  ${prefix} model | effort | mode`);
+    }
+    const value = parts.join(" ");
+    if (!value) {
+      const choices = field === "model" ? [...new Set([current?.defaultModel, ...(this.observedModels.get(worker) ?? [])])]
+        : field === "mode" ? ExecutionModeSchema.options
+        : WorkerEffortSchema.options.filter(level => supportsEffort(worker, level));
+      const items: SelectItem[] = [{ value: "default", label: "恢复默认" }];
+      if (field === "model") items.unshift({ value: "__custom__", label: "输入模型 ID…" });
+      for (const choice of choices) if (choice && choice !== "default") items.push({ value: choice, label: choice });
+      picker(`${worker}  /  ${field}`, field === "mode" ? "权限是上限，只读任务不会自动获得写权限。" : "可用选项取决于本地 CLI 和模型。", items, `${prefix} ${field}`);
+      return;
+    }
+    if (field === "effort" && value !== "default" && !supportsEffort(worker, value)) {
+      throw new Error(`${worker} 不支持思考强度 ${value}`);
+    }
+    if (field === "mode" && value !== "default" && !ExecutionModeSchema.safeParse(value).success) {
+      throw new Error("可选权限为 read-only 或 workspace-write");
+    }
+    const key = { model: "defaultModel", effort: "effort", mode: "maxMode" }[field];
+    const updated = updateZimoConfig(zimoHome, cfg => {
+      cfg.workers ??= {};
+      cfg.workers[worker] = WorkerConfigOverrideSchema.parse({
+        ...cfg.workers[worker], [key]: value === "default" ? undefined : value,
+      });
+    });
+    this.appendSystemNotice(`${worker}  ·  ${describe(updated.workers?.[worker])}  ·  已保存，下次派工生效`);
   }
 
   openModelPicker(): void {
@@ -1193,6 +1358,7 @@ export class ZimoTuiApp {
   private replayActiveTranscript(): void {
     this.pageHeight = 0;
     this.toolRows.clear();
+    this.workerTools.clear();
     this.transcript.clear();
     const turns = this.superagent.getActiveTurns();
     const conv = this.superagent.getConversation();
@@ -1205,7 +1371,14 @@ export class ZimoTuiApp {
 
     if (turns.length === 0) {
       this.appendSystemNotice(
-        "Ready. Ask Zimo to plan, build, review, or research. Type / for commands or @ for files.",
+        [
+          style.bold(style.brightCyan("输入任务开始协作")),
+          "默认规划后直接执行。只需方案或需要先确认时，请在任务中说明。",
+          "",
+          "/workers  管理模型、思考强度和权限     /tasks  查看任务",
+          "/model    切换协调模型                 /sessions  恢复会话",
+          "@ 引用文件    / 查看命令    Esc 停止当前轮次",
+        ].join("\n"),
       );
       return;
     }
@@ -1236,9 +1409,11 @@ export class ZimoTuiApp {
 
   private appendL2Card(ev: StoredOutboxEvent): void {
     this.splitStream();
-    const box = new Box(BODY_PADDING, 0, style.bgWarn);
-    box.addChild(new Text(style.bold(style.brightYellow("[L2]")), 0, 0));
-    box.addChild(new Text(ev.summary, 0, 0));
+    const ok = ev.kind === "worker.finished" && /^\S+ SUCCEEDED\b/.test(ev.summary);
+    const box = new Box(BODY_PADDING, 0, ok ? style.bgSubtle : style.bgWarn);
+    const heading = ok ? style.green("✔ Worker 完成") : style.brightYellow("! 需要关注");
+    box.addChild(new Text(heading, 0, 0));
+    box.addChild(new Text(stripVTControlCharacters(redactString(ev.summary)), 0, 0));
     this.transcript.addChild(box);
     this.tui.requestRender();
   }
@@ -1301,23 +1476,8 @@ export class ZimoTuiApp {
     const fill = this.superagent.getContextStatus();
     const activeWorkers = this.superagent.getActiveWorkers().length;
     const pendingApprovals = this.superagent.getPendingApprovals().length;
-    const skillsCount = this.superagent.getSkills().length;
-    const activeSkillsCount = this.superagent.getActiveSkills().length;
-    const extCount = this.superagent.getExtensions().extensions.length;
-    const mcpCount = this.superagent.getMcpServers().length;
-    const pluginCount = this.superagent.getSyncedPlugins().length;
-    const extraBadges = [
-      mcpCount > 0 ? `mcp:${mcpCount}` : "",
-      pluginCount > 0 ? `plugins:${pluginCount}` : "",
-    ]
-      .filter(Boolean)
-      .join("  ");
-    const forkTag = conv.parentConversationId
-      ? ` (fork of ${conv.parentConversationId.slice(0, 10)})`
-      : "";
-
     this.headerText.setText(
-      `${style.bold("Zimo Superagent")}  ${style.gray(this.workspace)}  ·  ${style.brightCyan(`${model.provider}/${model.model}`)}  ·  ${style.dim(`${conv.conversationId}${forkTag}`)}  ·  ${style.green("memory:on")}  ·  skills:${activeSkillsCount}/${skillsCount}  ext:${extCount}${extraBadges ? `  ${extraBadges}` : ""}`,
+      `${style.bold("Zimo Superagent")}   ${style.brightCyan(path.basename(this.workspace) || this.workspace)}   ·   ${model.provider}/${model.model}${conv.parentConversationId ? "   ·   分支" : ""}`,
     );
 
     const fillPct = Math.round(fill.fillRatio * 100);
@@ -1327,9 +1487,9 @@ export class ZimoTuiApp {
         ? style.yellow(`ctx:${fillPct}%`)
         : `ctx:${fillPct}%`;
 
-    const footerRaw = style.dim(
-      `${model.provider}/${model.model} │ ${fillLabel} (0.6E) │ workers:${activeWorkers}${pendingApprovals > 0 ? style.brightYellow(` │ approvals:${pendingApprovals}`) : ""} │ Ctrl+P model · Alt+F fork · Ctrl+S sessions · Ctrl+O approve · Esc abort`,
-    );
+    const status = pendingApprovals ? style.brightYellow(`待审批 ${pendingApprovals} · Ctrl+O`)
+      : this.busy ? style.brightCyan("执行中 · Esc 停止") : activeWorkers ? "后台执行中" : style.green("就绪");
+    const footerRaw = `${status} │ ${activeWorkers} workers · ${fillLabel} │ /workers 设置 · Ctrl+P 模型 · Ctrl+S 会话`;
     this.footerText = this.promptQueue.length
       ? `queued:${this.promptQueue.length} │ ${footerRaw}`
       : footerRaw;

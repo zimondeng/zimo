@@ -563,7 +563,7 @@ describe("Superagent store, 0.6E compaction, and L0/L1/L2 attention gate", () =>
     const list = vi.spyOn(hostClient, "listWorkers");
     if (batch === 2) list.mockResolvedValueOnce({ workers: [] });
     list.mockRejectedValueOnce(new Error("x".repeat(100000)));
-    const step = { toolCalls: [{ name: "list_workers", arguments: {} }] };
+    const step = { toolCalls: [{ name: "list_workers", arguments: { refresh: true } }] };
     const streamFn = vi.fn(createScriptedRunnerStreamFn(Array(batch).fill(step)));
     const runner = new SuperagentRunner({
       workspace, zimoHome: workspace, hostClient, contextWindow: 24000, streamFn,
@@ -652,7 +652,7 @@ describe("Superagent store, 0.6E compaction, and L0/L1/L2 attention gate", () =>
     list.mockResolvedValueOnce({ workers: [] });
     list.mockRejectedValueOnce(new Error("x".repeat(60000)));
     const roles: string[][] = [];
-    const step = { toolCalls: [{ name: "list_workers", arguments: {} }] };
+    const step = { toolCalls: [{ name: "list_workers", arguments: { refresh: true } }] };
     const runner = new SuperagentRunner({
       workspace, zimoHome: workspace, hostClient, contextWindow: 24000,
       streamFn: createScriptedRunnerStreamFn([step, step, context => {
@@ -667,6 +667,30 @@ describe("Superagent store, 0.6E compaction, and L0/L1/L2 attention gate", () =>
       "user", "assistant", "toolResult", "assistant", "toolResult", "assistant",
     ]);
     runner.close();
+  });
+
+  it("shares one worker list across concurrent calls and turns, retries errors and allows refresh", async () => {
+    const workspace = makeTempDir("zimo-list-");
+    const hostClient = createMockHostClient();
+    const list = vi.spyOn(hostClient, "listWorkers").mockRejectedValueOnce(new Error("retry"));
+    const call = { name: "list_workers", arguments: {} };
+    const runner = new SuperagentRunner({
+      workspace, zimoHome: workspace, hostClient,
+      streamFn: createScriptedRunnerStreamFn([
+        { toolCalls: [call] }, { toolCalls: [call, call] }, { text: "done" },
+        { toolCalls: [call] }, { toolCalls: [{ ...call, arguments: { refresh: true } }] }, { text: "done" },
+      ]),
+    });
+    try {
+      const result = await runner.sendMessage("inspect");
+      expect(result.toolCalls.map(t => t.isError)).toEqual([true, false, false]);
+      expect(list).toHaveBeenCalledTimes(2);
+      await runner.sendMessage("refresh");
+      expect(list).toHaveBeenCalledTimes(3);
+      expect(list).toHaveBeenLastCalledWith({ refresh: true });
+    } finally {
+      runner.close();
+    }
   });
 
   it("dispatches separate tasks without waiting even with wait:true and includes active workers", async () => {

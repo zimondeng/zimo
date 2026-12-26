@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import {
   createUnavailableUsage,
   type Usage,
+  type WorkerHooks,
 } from "@zimo/protocol";
 
 const execFileAsync = promisify(execFile);
@@ -817,6 +818,28 @@ export interface NativeCliRunSpec {
   unavailableUsageReason?: string;
 }
 
+// Forward tool names and lifecycle only. Raw commands and tool results can contain secrets.
+function reportNativeTools(obj: Record<string, unknown>, emit: NonNullable<WorkerHooks["onActivity"]>): void {
+  const item = obj.item as Record<string, unknown> | undefined;
+  if ((obj.type === "item.started" || obj.type === "item.completed") &&
+      typeof item?.id === "string" && typeof item.type === "string" &&
+      ["command_execution", "file_change", "mcp_tool_call", "web_search"].includes(item.type)) {
+    const start = obj.type === "item.started";
+    emit({ kind: start ? "tool_call" : "tool_call_update", title: item.type, toolCallId: item.id,
+      status: start ? "in_progress" : item.status === "failed" ? "failed" : "completed" });
+    return;
+  }
+  const content = (obj.message as Record<string, unknown> | undefined)?.content ?? obj.content;
+  if (!Array.isArray(content)) return;
+  for (const block of content) {
+    if (block?.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") {
+      emit({ kind: "tool_call", title: block.name, toolCallId: block.id, status: "in_progress" });
+    } else if (block?.type === "tool_result" && typeof block.tool_use_id === "string") {
+      emit({ kind: "tool_call_update", toolCallId: block.tool_use_id, status: block.is_error ? "failed" : "completed" });
+    }
+  }
+}
+
 export class NativeCliRunner {
   private readonly activeProcesses = new Map<
     string,
@@ -870,6 +893,7 @@ export class NativeCliRunner {
       },
       setModel: (m: string) => {
         if (m && m.trim().length > 0) {
+          if (model !== m.trim()) hooks.onActivity?.({ kind: "settings", model: m.trim() });
           model = m.trim();
         }
       },
@@ -890,6 +914,7 @@ export class NativeCliRunner {
         const sid = extractSessionIdFromObject(obj);
         if (sid) eventCtx.setSessionId(sid);
         spec.onJsonEvent?.(obj, rawLine, eventCtx);
+        if (hooks.onActivity) reportNativeTools(obj, hooks.onActivity);
       },
       (rawLine) => {
         spec.onNonJsonLine?.(rawLine, { appendOutput: eventCtx.appendOutput });

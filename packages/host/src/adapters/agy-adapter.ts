@@ -47,6 +47,7 @@ export function buildAgyNativeArgs(
   if (defaultModel) {
     args.push("--model", defaultModel);
   }
+  if (req.settings?.effort) args.push("--effort", req.settings.effort);
   if (req.nativeSessionId) {
     args.push("--resume", req.nativeSessionId);
   }
@@ -260,7 +261,7 @@ export class AgyWorkerAdapter implements WorkerAdapter {
     this.handleTransport.set(req.dispatchId, "native-cli");
     const nativeArgs = buildAgyNativeArgs(
       { ...req, workspace: realWorkspace },
-      this.defaultModel,
+      (req.settings ?? this).defaultModel,
     );
     const handle = await this.nativeRunner.dispatch(
       {

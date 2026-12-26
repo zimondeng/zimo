@@ -285,6 +285,7 @@ describe("Pi-like Agent core: fork, model switch, skills, extensions", () => {
       JSON.stringify({
         schemaVersion: 1,
         allowedWorkspaces: [dir],
+        workers: { codex: { effort: "high", maxMode: "read-only" } },
         runner: {
           provider: "pi-main",
           model: "model-alpha",
@@ -325,6 +326,7 @@ describe("Pi-like Agent core: fork, model switch, skills, extensions", () => {
 
     const savedConfig = fs.readFileSync(path.join(zimoHome, "config.json"), "utf8");
     expect(savedConfig).toContain("model-beta");
+    expect(JSON.parse(savedConfig).workers.codex).toMatchObject({ effort: "high", maxMode: "read-only" });
     expect(savedConfig).not.toContain("sk-ccswitch-secret-999");
     sa.close();
   });
@@ -632,6 +634,70 @@ describe("v4 native transcript", () => {
     return { app, term, events, history, transcript };
   }
 
+  it("edits worker settings via the picker and commands, preserving sibling settings", async () => {
+    const { app, term, transcript } = await fixture();
+    try {
+      term.resize(110, 28);
+      const config = () => loadZimoConfig({ zimoHome: app.superagent.zimoHome, env: {} }).config;
+      await app.handleSubmit("/workers");
+      const screen = () => visibleFrame(app).join("\n");
+      expect(screen()).toContain("codex");
+      expect(screen()).toContain("工作区可写");
+      term.sendInput("\x1b[B");
+      term.sendInput("\r");
+      expect(screen()).toContain("最高权限");
+      term.sendInput("\r");
+      expect(screen()).toContain("输入模型 ID");
+      term.sendInput("\r");
+      expect(app["editor"].getText()).toBe("/workers codex model ");
+      await app.handleSubmit("/workers codex model local/test");
+      await app.handleSubmit("/workers codex effort high");
+      await app.handleSubmit("/workers codex mode read-only");
+      await app.handleSubmit("/workers agy effort low");
+      await app.handleSubmit("/workers codex mode unsafe");
+      expect(config().workers?.codex).toMatchObject({
+        defaultModel: "local/test", effort: "high", maxMode: "read-only",
+      });
+      await app.handleSubmit("/workers codex effort default");
+      expect(config().workers?.codex?.effort).toBeUndefined();
+      expect(config().workers?.agy?.effort).toBe("low");
+      expect(transcript().join(" ")).toContain("下次派工生效");
+    } finally {
+      await app.stop();
+    }
+  });
+
+  it("shows tool targets, results and one redacted row per ACP tool across prompts", async () => {
+    const { app, term, events, transcript } = await fixture();
+    try {
+      events.onToolStart!("dispatch_task", {
+        worker: "codex", role: "developer", mode: "read-only", prompt: "private",
+      }, "a");
+      expect(transcript().join(" ")).toContain("codex · developer · read-only");
+      events.onToolEnd!("dispatch_task", false, 1000, "a", { details: { dispatch: { status: "RUNNING" } } });
+      const progress = (payload: Record<string, string>) => events.onWorkerEvent!({
+        schemaVersion: 1, eventId: "evt", eventType: "worker.progress", source: "worker",
+        timestamp: new Date().toISOString(), dispatchId: "d", payload: { worker: "codex", toolCallId: "t", ...payload },
+      });
+      progress({ kind: "settings", model: "available-model" });
+      progress({ kind: "tool_call", title: "Read src/a.ts TOKEN=private", toolStatus: "pending" });
+      expect(transcript().join(" ")).toContain("pending");
+      await app.sendUserPrompt("next");
+      progress({ kind: "tool_call_update", toolStatus: "completed" });
+      progress({ kind: "thought", title: "private" });
+      const log = transcript().join(" ");
+      expect(log).toContain("RUNNING");
+      expect(log).toContain("completed");
+      expect(log).not.toContain("private");
+      expect(log.match(/Read src/g)).toHaveLength(1);
+      term.resize(100, 24);
+      await app.handleSubmit("/workers codex model");
+      expect(visibleFrame(app).join("\n")).toContain("available-model");
+    } finally {
+      await app.stop();
+    }
+  });
+
   it.each([false, true])("queues independent FIFO prompts, abort=%s", async abort => {
     const { app, term } = await fixture();
     try {
@@ -776,8 +842,8 @@ describe("v4 native transcript", () => {
       });
       await app.sendUserPrompt("prompt");
       const lines = transcript();
-      expect(lines.slice(lines.indexOf("prompt") + 1)).toEqual(["AAA", "[L2]", "card1",
-        ...(mode === "multiple" ? ["BBB", "[L2]", "card2", "CCC"] : [mode === "end" ? "BBB" : "BBBCCC"]),
+      expect(lines.slice(lines.indexOf("prompt") + 1)).toEqual(["AAA", "! 需要关注", "card1",
+        ...(mode === "multiple" ? ["BBB", "! 需要关注", "card2", "CCC"] : [mode === "end" ? "BBB" : "BBBCCC"]),
       ]);
     } finally {
       await app.stop();

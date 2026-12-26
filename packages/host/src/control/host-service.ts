@@ -48,6 +48,7 @@ import {
   type UsageSummaryParams,
   type UsageSummaryResult,
   type WorkerAdapter,
+  type WorkerConfigOverride,
   type WorkerDispatchRequest,
   type WorkerExecutionResult,
   type WorkerName,
@@ -86,6 +87,7 @@ export interface HostServiceOptions {
   zimoHome: string;
   allowedWorkspaces: readonly string[];
   adapters?: WorkerAdapterCollection;
+  readWorkerConfig?: (worker: WorkerName) => WorkerConfigOverride | undefined;
   hostImpl?: HostImpl;
   defaultTimeoutMs?: number;
   defaultCancelGracePeriodMs?: number;
@@ -224,6 +226,7 @@ export class HostService {
   readonly workspaceGuard: WorkspaceGuard;
   readonly traceWriter: TraceWriter;
 
+  private readonly readWorkerConfig: HostServiceOptions["readWorkerConfig"];
   private readonly adapters: Map<WorkerName, WorkerAdapter>;
   private readonly probeCache = new Map<WorkerName, WorkerProbeResult>();
   private readonly probeInFlight = new Map<WorkerName, Promise<WorkerProbeResult>>();
@@ -255,6 +258,7 @@ export class HostService {
     });
     this.workspaceGuard = new WorkspaceGuard(options.allowedWorkspaces);
     this.traceWriter = new TraceWriter(this.zimoHome, this.db);
+    this.readWorkerConfig = options.readWorkerConfig;
     this.adapters = normalizeAdapters(options.adapters);
 
     const allMock =
@@ -887,6 +891,17 @@ export class HostService {
     };
   }
 
+  private workerSettings(adapter: WorkerAdapter, mode: ExecutionMode) {
+    const config = this.readWorkerConfig?.(adapter.name);
+    if (config?.enabled === false || (mode === "workspace-write" && config?.maxMode === "read-only")) {
+      throw new ZimoRpcError("UNSUPPORTED_CAPABILITY", `${adapter.name} does not allow ${mode} under its worker settings`);
+    }
+    return {
+      defaultModel: this.readWorkerConfig ? config?.defaultModel : adapter.defaultModel,
+      effort: config?.effort,
+    };
+  }
+
   async dispatchTask(rawParams: unknown): Promise<DispatchTaskResult> {
     const params = parseParams(
       RPC_METHOD_SCHEMAS.dispatch_task.params,
@@ -973,13 +988,14 @@ export class HostService {
       : (params.prompt ?? "");
 
     const probe = await this.probeWorker(adapter, false);
+    const settings = this.workerSettings(adapter, params.mode);
     const requestedPolicy = params.sessionPolicy ?? "auto";
     const policy = process.env.ZIMO_SESSION_AFFINITY === "off" && requestedPolicy === "auto"
       ? "force_new" : requestedPolicy;
     const { session, reason } = selectReusableSession(this.db.listSessionsByTask(task.taskId), {
       ...params, workspace: canonicalWorkspace, sessionPolicy: policy, transport: probe.transport,
       supportsResume: probe.supportsResume && !!adapter.resume && probe.transport !== "native-cli",
-      model: adapter.defaultModel ?? null,
+      model: settings.defaultModel ?? null,
     });
     if (!session && policy === "require_resume")
       throw new ZimoRpcError("UNSUPPORTED_CAPABILITY", reason);
@@ -999,6 +1015,7 @@ export class HostService {
         params.deltaPrompt ?? promptText);
     };
     const launched = await this.launchExecution({
+      settings,
       task,
       adapter,
       sessionId,
@@ -1182,9 +1199,10 @@ export class HostService {
     const mode: ExecutionMode =
       params.mode ?? priorForSession?.mode ?? "read-only";
     this.assertWorkspaceAvailable(mode, canonicalWorkspace);
+    const settings = this.workerSettings(adapter, mode);
     if (session.status !== "ACTIVE" || session.mode !== mode || session.role !== priorForSession?.role ||
         session.workspace !== canonicalWorkspace || session.transport !== probe.transport ||
-        (adapter.defaultModel && adapter.defaultModel !== session.model))
+        (settings.defaultModel && settings.defaultModel !== session.model))
       throw new ZimoRpcError("UNSUPPORTED_CAPABILITY", "Incompatible session scope");
     const role: WorkerRole =
       priorForSession?.role ?? adapter.defaultRoles[0] ?? "developer";
@@ -1198,6 +1216,7 @@ export class HostService {
     });
 
     const launched = await this.launchExecution({
+      settings,
       task,
       adapter,
       sessionId: session.sessionId,
@@ -1933,6 +1952,7 @@ export class HostService {
   }
 
   private async launchExecution(input: {
+    settings: NonNullable<WorkerDispatchRequest["settings"]>;
     task: TaskRecord;
     adapter: WorkerAdapter;
     sessionId: string;
@@ -1976,7 +1996,7 @@ export class HostService {
       sessionId: input.sessionId, taskId: input.task.taskId, worker: input.adapter.name,
       nativeSessionId: null, status: "ACTIVE", createdAt: startedAt, updatedAt: startedAt,
       role: input.role, mode: input.mode, workspace: input.workspace,
-      transport: input.adapter.transport, model: input.adapter.defaultModel ?? null, lastUsedAt: startedAt,
+      transport: input.adapter.transport, model: input.settings.defaultModel ?? null, lastUsedAt: startedAt,
     });
     const link = () => this.db.linkSession(dispatchId, input.sessionId, !input.createSession, reason);
     this.db.transaction(() => {
@@ -2137,7 +2157,7 @@ export class HostService {
         });
       },
       onActivity: (event) => {
-        if (event.kind !== "thought") sideEffects = true;
+        if (event.kind === "tool_call" || event.kind === "tool_call_update") sideEffects = true;
         if (this.closed || this.closing) return;
         flushProgress();
         this.traceWriter.emit({
@@ -2151,6 +2171,7 @@ export class HostService {
           payload: {
             worker: input.adapter.name,
             kind: event.kind,
+            ...(event.kind === "settings" ? { model: event.model, effort: event.effort, models: event.models } : {}),
             toolCallId: event.toolCallId ?? null,
             title: event.title ?? null,
             toolStatus: event.status ?? null,
@@ -2179,6 +2200,8 @@ export class HostService {
               transport: input.adapter.transport,
               role: input.role,
               mode: input.mode,
+              model: input.settings.defaultModel,
+              effort: input.settings.effort,
               pid,
               attempt,
               resumed: input.nativeSessionId !== undefined,
@@ -2206,6 +2229,7 @@ export class HostService {
     };
 
     const dispatchReq: WorkerDispatchRequest = {
+      settings: input.settings,
       dispatchId,
       taskId: input.task.taskId,
       role: input.role,

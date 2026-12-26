@@ -266,7 +266,7 @@ const dispatchTaskParams = obj({
   wait: opt(
     bool({
       description:
-        "Wait for worker completion via Host events (default true in zimo run, disabled in 1-on-1 chat).",
+        "Wait for worker completion via Host events (default true in zimo run, only planners wait in chat).",
     }),
   ),
 });
@@ -389,6 +389,19 @@ function recallTools(client: HostRpcClient): AgentTool<any>[] {
   ];
 }
 
+const workerLists = new WeakMap<HostRpcClient, Promise<ListWorkersResult>>();
+
+export function listWorkersOnce(client: HostRpcClient, refresh = false): Promise<ListWorkersResult> {
+  const cached = workerLists.get(client);
+  if (cached && !refresh) return cached;
+  const pending = client.listWorkers(refresh ? { refresh: true } : {});
+  workerLists.set(client, pending);
+  pending.catch(() => {
+    if (workerLists.get(client) === pending) workerLists.delete(client);
+  });
+  return pending;
+}
+
 /**
  * Builds eight orchestration tools plus optional read-only memory recall.
  * NEVER exposes `decide_approval` or any direct shell / file-write capability.
@@ -404,14 +417,15 @@ export function buildRunnerTools(
     name: "list_workers",
     label: "List Workers",
     description:
-      "Inspect local worker CLIs (agy, codex, claude, grok), their availability, version, auth status, supported roles, transport, and resume capability. Always call this before routing work.",
+      "Inspect local worker CLIs (agy, codex, claude, grok), their availability, version, auth status, supported roles, transport, and resume capability. Call once if availability is unknown. Reuse results across tasks. Only refresh after a worker change.",
     parameters: listWorkersParams,
     execute: async (_toolCallId, params) => {
       try {
-        const result = await client.listWorkers(
-          params.refresh !== undefined ? { refresh: params.refresh } : {},
-        );
-        return okResult(result);
+        const cached = !params.refresh && workerLists.has(client);
+        const result = await listWorkersOnce(client, params.refresh);
+        return cached
+          ? okResult({ ...result, cached: true }, "Proceed with routing without listing again.")
+          : okResult(result);
       } catch (err) {
         return errorResult(err);
       }
@@ -449,7 +463,7 @@ export function buildRunnerTools(
     name: "request_approval",
     label: "Request Approval",
     description:
-      "Freeze an immutable plan-vN.md artifact and move the task to WAITING_USER for human CLI approval. After this succeeds, stop and hand back approvalId, planVersion, and planPath to the user; do NOT try to self-approve.",
+      "Only when the user explicitly requests a review checkpoint, freeze an immutable plan-vN.md artifact and move the task to WAITING_USER for human CLI approval. After this succeeds, stop and hand back approvalId, planVersion, and planPath to the user; do NOT try to self-approve.",
     parameters: requestApprovalParams,
     execute: async (_toolCallId, params) => {
       try {
@@ -511,7 +525,7 @@ export function buildRunnerTools(
         });
 
         const shouldWait =
-          resolveWait(params.wait) &&
+          (resolveWait(params.wait) || (options.awaitDispatch === false && params.role === "planner")) &&
           NON_TERMINAL_STATUSES.has(dispatch.status);
 
         if (shouldWait) {

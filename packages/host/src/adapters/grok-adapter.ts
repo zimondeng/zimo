@@ -26,11 +26,12 @@ export interface GrokAdapterOptions {
   env?: NodeJS.ProcessEnv;
 }
 
-export function buildGrokAcpArgs(defaultModel?: string): string[] {
+export function buildGrokAcpArgs(defaultModel?: string, effort?: string): string[] {
   const args: string[] = ["agent", "--no-leader"];
   if (defaultModel) {
     args.push("--model", defaultModel);
   }
+  if (effort) args.push("--reasoning-effort", effort);
   args.push("stdio");
   return args;
 }
@@ -53,6 +54,7 @@ export function buildGrokNativeArgs(
   if (defaultModel) {
     args.push("-m", defaultModel);
   }
+  if (req.settings?.effort) args.push("--reasoning-effort", req.settings.effort);
   if (req.nativeSessionId) {
     args.push("-r", req.nativeSessionId);
   }
@@ -278,7 +280,7 @@ export class GrokWorkerAdapter implements WorkerAdapter {
         {
           worker: this.name,
           command: binaryPath,
-          args: buildGrokAcpArgs(this.defaultModel),
+          args: buildGrokAcpArgs((req.settings ?? this).defaultModel, req.settings?.effort),
           env: this.env,
         },
         { ...req, workspace: realWorkspace },
@@ -302,7 +304,7 @@ export class GrokWorkerAdapter implements WorkerAdapter {
     this.handleTransport.set(req.dispatchId, "native-cli");
     const nativeArgs = buildGrokNativeArgs(
       { ...req, workspace: realWorkspace },
-      this.defaultModel,
+      (req.settings ?? this).defaultModel,
     );
 
     const handle = await this.nativeRunner.dispatch(

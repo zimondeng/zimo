@@ -35,12 +35,13 @@ export function buildCodexAcpEnv(
   reqMode: ExecutionMode,
   baseEnv?: NodeJS.ProcessEnv,
   defaultModel?: string,
+  effort?: string,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...baseEnv };
   env["INITIAL_AGENT_MODE"] =
     reqMode === "workspace-write" ? "workspace-write" : "read-only";
 
-  if (defaultModel) {
+  if (defaultModel || effort) {
     let configObj: Record<string, unknown> = {};
     const existingRaw = env["CODEX_CONFIG"];
     if (existingRaw) {
@@ -53,7 +54,8 @@ export function buildCodexAcpEnv(
         // Ignore malformed inherited CODEX_CONFIG and replace with a clean object
       }
     }
-    configObj["model"] = defaultModel;
+    if (defaultModel) configObj["model"] = defaultModel;
+    if (effort) configObj["model_reasoning_effort"] = effort;
     env["CODEX_CONFIG"] = JSON.stringify(configObj);
   }
 
@@ -64,6 +66,7 @@ export function buildCodexAcpArgs(
   acpBin: ResolvedBinaryCommand,
   reqMode: ExecutionMode,
   defaultModel?: string,
+  effort?: string,
 ): string[] {
   const args = [...acpBin.argsPrefix];
   // Node-based @agentclientprotocol/codex-acp@2.x reads INITIAL_AGENT_MODE and CODEX_CONFIG from env
@@ -76,8 +79,9 @@ export function buildCodexAcpArgs(
         : 'sandbox_mode="workspace-write"',
     );
     if (defaultModel) {
-      args.push("-c", `model="${defaultModel}"`);
+      args.push("-c", `model=${JSON.stringify(defaultModel)}`);
     }
+    if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
   }
   return args;
 }
@@ -87,10 +91,13 @@ export function buildCodexNativeExecArgs(
   lastMessagePath: string,
   defaultModel?: string,
 ): string[] {
+  const effort = req.settings?.effort;
+  const config = effort ? ["-c", `model_reasoning_effort="${effort}"`] : [];
   if (req.nativeSessionId) {
     const args: string[] = [
       "exec",
       "resume",
+      ...config,
       "--json",
       "-o",
       lastMessagePath,
@@ -107,6 +114,7 @@ export function buildCodexNativeExecArgs(
     req.mode === "workspace-write" ? "workspace-write" : "read-only";
   const args: string[] = [
     "exec",
+    ...config,
     "--json",
     "-C",
     req.workspace,
@@ -351,8 +359,9 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     if (this.preferAcp && this.cachedAcpVerified === true && acpBin) {
       this.activeTransport = "acp";
       this.handleTransport.set(req.dispatchId, "acp");
-      const acpArgs = buildCodexAcpArgs(acpBin, req.mode, this.defaultModel);
-      const acpEnv = buildCodexAcpEnv(req.mode, this.env, this.defaultModel);
+      const model = (req.settings ?? this).defaultModel;
+      const acpArgs = buildCodexAcpArgs(acpBin, req.mode, model, req.settings?.effort);
+      const acpEnv = buildCodexAcpEnv(req.mode, this.env, model, req.settings?.effort);
 
       const handle = await this.acpRunner.dispatch(
         {
@@ -392,7 +401,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     const execArgs = buildCodexNativeExecArgs(
       { ...req, workspace: realWorkspace },
       lastMessageFile,
-      this.defaultModel,
+      (req.settings ?? this).defaultModel,
     );
 
     const handle = await this.nativeRunner.dispatch(

@@ -1,3 +1,4 @@
+import type { WorkerConfigOverride } from "./config.js";
 import { z } from "zod";
 import {
   AuthStatusSchema,
@@ -67,6 +68,7 @@ export interface WorkerDispatchRequest {
   prompt: string;
   nativeSessionId?: string;
   expectedSessionModel?: string;
+  settings?: Pick<WorkerConfigOverride, "defaultModel" | "effort">;
   timeoutMs: number;
   artifactDir: string;
 }
@@ -90,7 +92,10 @@ export interface WorkerPermissionDecisionEvent {
 }
 
 export interface WorkerActivityEvent {
-  kind: "tool_call" | "tool_call_update" | "thought";
+  kind: "tool_call" | "tool_call_update" | "thought" | "settings";
+  model?: string | null;
+  effort?: string | null;
+  models?: string[];
   toolCallId?: string | null;
   title?: string | null;
   status?: string | null;

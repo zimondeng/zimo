@@ -76,7 +76,7 @@ export function parseHostCliArgs(
   };
 }
 
-function loadConfigIfPresent(zimoHome: string): ZimoConfig | null {
+function loadConfigIfPresent(zimoHome: string, strict = false): ZimoConfig | null {
   const configPath = path.join(zimoHome, "config.json");
   if (!fs.existsSync(configPath)) {
     return null;
@@ -87,11 +87,13 @@ function loadConfigIfPresent(zimoHome: string): ZimoConfig | null {
     if (parsed.success) {
       return parsed.data;
     }
+    if (strict) throw parsed.error;
     process.stderr.write(
       `[zimo-host] Ignoring invalid config.json at ${configPath}: ${parsed.error.message}\n`,
     );
     return null;
   } catch (err) {
+    if (strict) throw err;
     const msg = err instanceof Error ? err.message : String(err);
     process.stderr.write(
       `[zimo-host] Failed to read config.json at ${configPath}: ${msg}\n`,
@@ -155,6 +157,7 @@ async function main(): Promise<void> {
     zimoHome: args.zimoHome,
     allowedWorkspaces: mergedAllowedWorkspaces,
     adapters,
+    readWorkerConfig: (name) => loadConfigIfPresent(args.zimoHome, true)?.workers?.[name],
     tokenOptimizer: args.mockWorkers ? false : config?.tokenOptimizer,
     ...(config?.defaults?.timeoutMs !== undefined
       ? { defaultTimeoutMs: config.defaults.timeoutMs }

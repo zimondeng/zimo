@@ -5,7 +5,7 @@ import {
   SCHEMA_VERSION,
   SchemaVersionSchema,
 } from "./constants.js";
-import { WorkerNameSchema } from "./enums.js";
+import { ExecutionModeSchema, WorkerNameSchema } from "./enums.js";
 
 export const RunnerLlmApiSchema = z.enum([
   "openai-completions",
@@ -47,13 +47,17 @@ export const ModelProfileConfigSchema = z
 
 export type ModelProfileConfig = z.infer<typeof ModelProfileConfigSchema>;
 
+export const WorkerEffortSchema = z.enum(["none", "low", "medium", "high", "xhigh", "max"]);
+
 export const WorkerConfigOverrideSchema = z
   .object({
     enabled: z.boolean().default(true),
     timeoutMs: z.number().int().positive().optional(),
     preferAcp: z.boolean().default(true),
     binaryPath: z.string().min(1).optional(),
-    defaultModel: z.string().min(1).optional(),
+    defaultModel: z.string().trim().min(1).regex(/^[^-\s\x00-\x1f\x7f][^\x00-\x1f\x7f]*$/).optional(),
+    effort: WorkerEffortSchema.optional(),
+    maxMode: ExecutionModeSchema.optional(),
   })
   .strict();
 

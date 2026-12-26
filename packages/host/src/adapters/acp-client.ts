@@ -1494,11 +1494,12 @@ export class AcpRunner {
           | null
           | undefined;
 
-        const selectedModel = (options?: acp.SessionConfigOption[] | null) => {
-          const option = options?.find(opt =>
-            opt.category === "model" || opt.id.toLowerCase().includes("model"));
-          return option && "currentValue" in option && typeof option.currentValue === "string"
-            ? option.currentValue : null;
+        const setting = (category: "model" | "thought_level") =>
+          sessionConfigOptions?.find(opt => opt.category === category || opt.id === category ||
+            (category === "thought_level" && /^(reasoning_)?effort$/.test(opt.id)));
+        const selected = (category: "model" | "thought_level") => {
+          const value = setting(category)?.currentValue;
+          return typeof value === "string" ? value : null;
         };
         let prompt = req.prompt;
         if (req.nativeSessionId) {
@@ -1534,7 +1535,7 @@ export class AcpRunner {
                 `ACP agent "${config.worker}" does not advertise session/resume or session/load`,
               );
             }
-            const restoredModel = selectedModel(sessionConfigOptions);
+            const restoredModel = selected("model");
             if (req.expectedSessionModel && restoredModel && restoredModel !== req.expectedSessionModel)
               throw new Error("Restored ACP model differs from the recorded session model");
           } catch (err) {
@@ -1557,7 +1558,34 @@ export class AcpRunner {
           sessionConfigOptions = created.configOptions;
         }
 
-        model = selectedModel(sessionConfigOptions) ?? model;
+        // Model selection can change the available reasoning levels.
+        for (const [category, value] of [
+          ["model", req.settings?.defaultModel],
+          ["thought_level", req.settings?.effort],
+        ] as const) {
+          if (!value) continue;
+          const option = setting(category);
+          if (!option) {
+            // These adapters also pass both options at process startup.
+            if (config.worker === "codex" || config.worker === "grok") continue;
+            throw new Error(`${config.worker} ACP does not expose ${category} for this session`);
+          }
+          if (option.currentValue === value) continue;
+          const updated = await connection.agent.request(acp.methods.agent.session.setConfigOption,
+            { sessionId, configId: option.id, value });
+          sessionConfigOptions = updated.configOptions;
+          if (!sessionConfigOptions.some(opt => opt.id === option.id && opt.currentValue === value)) {
+            throw new Error(`${config.worker} did not apply ${category}=${value}`);
+          }
+        }
+        model = selected("model") ?? model;
+        const modelOption = setting("model");
+        const effort = selected("thought_level");
+        if (model || effort || modelOption) {
+          const models = modelOption?.type === "select" ? modelOption.options.flatMap(opt =>
+            "options" in opt ? opt.options.map(entry => entry.value) : [opt.value]) : [];
+          hooks.onActivity?.({ kind: "settings", model, effort, models });
+        }
         if (sessionModes) {
           recordTranscript({
             type: "session_modes",

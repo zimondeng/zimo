@@ -28,6 +28,7 @@ import {
   parseGrokStreamEvent,
 } from "../adapters/grok-adapter.js";
 import {
+  NativeCliRunner,
   assertPathInsideWorkspace,
   buildWindowsTaskkillArgs,
   createNdjsonLineParser,
@@ -411,6 +412,19 @@ describe("ACP permission guard & mode selection", () => {
     });
   });
 
+  it("forwards effort to native workers and preserves Codex sandbox and config", () => {
+    const req = makeDispatchReq(workspace, { settings: { effort: "high" } });
+    expect(buildAgyNativeArgs(req)).toEqual(expect.arrayContaining(["--effort", "high", "plan"]));
+    expect(buildClaudeNativeArgs(req)).toEqual(expect.arrayContaining(["--effort", "high", "plan"]));
+    expect(buildGrokNativeArgs(req)).toEqual(expect.arrayContaining(["--reasoning-effort", "high", "plan"]));
+    expect(buildGrokAcpArgs("test", "high").slice(-3)).toEqual(["--reasoning-effort", "high", "stdio"]);
+    expect(buildCodexNativeExecArgs(req, "last")).toEqual(expect.arrayContaining([
+      'model_reasoning_effort="high"', "read-only",
+    ]));
+    const env = buildCodexAcpEnv("read-only", { CODEX_CONFIG: '{"model":"test"}' }, undefined, "high");
+    expect(JSON.parse(env.CODEX_CONFIG!)).toEqual({ model: "test", model_reasoning_effort: "high" });
+  });
+
   it("configures codex-acp via INITIAL_AGENT_MODE/CODEX_CONFIG without legacy -c flags for Node binary", () => {
     const nodeEnv = buildCodexAcpEnv(
       "read-only",
@@ -652,6 +666,26 @@ describe("Command builders & registry", () => {
 });
 
 describe("Windows process kill helper & real AcpRunner stdio loop", () => {
+  it("reports native tool starts and completions without logging raw input or output", async () => {
+    const events = [
+      { type: "item.started", item: { type: "command_execution", id: "a", command: "private" } },
+      { type: "item.completed", item: { type: "command_execution", id: "a", status: "completed" } },
+      { type: "assistant", message: { content: [{ type: "tool_use", id: "b", name: "Read", input: "private" }] } },
+      { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "b", is_error: true, content: "private" }] } },
+    ];
+    const activity: unknown[] = [];
+    const handle = await new NativeCliRunner().dispatch({
+      dispatchId: "native", worker: "codex", command: process.execPath, cwd: process.cwd(), timeoutMs: 5000,
+      args: ["-e", `for (const e of ${JSON.stringify(events)}) console.log(JSON.stringify(e))`],
+    }, { onStarted() {}, onProgress() {}, onActivity: event => activity.push(event) });
+    expect((await handle.done).status).toBe("SUCCEEDED");
+    expect(activity).toMatchObject([
+      { toolCallId: "a", status: "in_progress" }, { toolCallId: "a", status: "completed" },
+      { toolCallId: "b", status: "in_progress" }, { toolCallId: "b", status: "failed" },
+    ]);
+    expect(JSON.stringify(activity)).not.toContain("private");
+  });
+
   it("formats taskkill arguments correctly and terminates a live child process cleanly", async () => {
     expect(buildWindowsTaskkillArgs(9876)).toEqual(["/PID", "9876", "/T", "/F"]);
 
@@ -677,6 +711,8 @@ describe("Windows process kill helper & real AcpRunner stdio loop", () => {
 import readline from "node:readline";
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const configOptions = [{ id: "model", category: "model", name: "Model", type: "select",
+  currentValue: "old", options: [{ value: "old", name: "Old" }, { value: "new", name: "New" }] }];
 let nextId = 100;
 const pending = new Map();
 
@@ -713,9 +749,19 @@ rl.on("line", async (line) => {
     send({
       jsonrpc: "2.0",
       id: msg.id,
-      result: { sessionId: "fake_sess_1" },
+      result: { sessionId: "fake_sess_1", configOptions },
     });
+  } else if (msg.method === "session/set_config_option") {
+    const option = configOptions.find(o => o.id === msg.params.configId);
+    option.currentValue = msg.params.value;
+    if (option.id === "model") configOptions.push({ id: "effort", category: "thought_level", name: "Effort",
+      type: "select", currentValue: "low", options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] });
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions } });
   } else if (msg.method === "session/prompt") {
+    if (configOptions[0].currentValue !== "new" || configOptions[1]?.currentValue !== "high") {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "settings not applied" } });
+      return;
+    }
     const readResp = await askClient("fs/read_text_file", {
       sessionId: "fake_sess_1",
       path: ${JSON.stringify(sampleFile)},
@@ -756,22 +802,26 @@ rl.on("line", async (line) => {
     try {
       const runner = new AcpRunner();
       const chunks: string[] = [];
+      const activity: unknown[] = [];
       const handle = await runner.dispatch(
         {
           worker: "agy",
           command: process.execPath,
           args: [fakeAgentScript],
         },
-        makeDispatchReq(tmpDir, { mode: "read-only" }),
+        makeDispatchReq(tmpDir, { mode: "read-only", settings: { defaultModel: "new", effort: "high" } }),
         {
           onStarted: () => {},
           onProgress: (c) => chunks.push(c),
+          onActivity: event => activity.push(event),
         },
       );
       const res = await handle.done;
       expect(res.status).toBe("SUCCEEDED");
       expect(res.transport).toBe("acp");
       expect(res.nativeSessionId).toBe("fake_sess_1");
+      expect(res.model).toBe("new");
+      expect(activity).toContainEqual({ kind: "settings", model: "new", effort: "high", models: ["old", "new"] });
       expect(res.outputText).toBe("hello from workspace|deny");
       expect(chunks.join("")).toBe("hello from workspace|deny");
       expect(res.usage).toEqual({

@@ -20,6 +20,8 @@ export interface ActiveWorkerSnapshot {
   worker: string;
   role: string | null;
   mode: string | null;
+  model?: string | null;
+  effort?: string | null;
   status: string;
   startedAt: string;
   lastActivityAt: string;
@@ -184,11 +186,12 @@ export function classifyHostEvent(event: TraceEvent): ClassifiedAttentionEvent {
       [
         taskId ? `task=${taskId}` : "",
         dispatchId ? `dispatch=${dispatchId}` : "",
+        event.model ? `model=${event.model}` : "",
         changedFiles !== null ? `changedFiles=${changedFiles}` : "",
         errorMsg ? `err=${errorMsg}` : "",
       ],
       status === "SUCCEEDED"
-        ? "Ask to inspect result or continue."
+        ? ""
         : "Review failure details before retrying.",
     );
 
@@ -334,6 +337,8 @@ export class AttentionGate {
         worker: asString(payload["worker"]) ?? event.source,
         role: asString(payload["role"]),
         mode: asString(payload["mode"]),
+        model: asString(payload["model"]),
+        effort: asString(payload["effort"]),
         status: event.status ?? "RUNNING",
         startedAt: event.timestamp,
         lastActivityAt: event.timestamp,
@@ -351,8 +356,12 @@ export class AttentionGate {
         asString(payload["title"]) ?? asString(payload["kind"]);
       if (existing) {
         existing.lastActivityAt = event.timestamp;
-        if (activityTitle) {
-          existing.lastActivity = activityTitle;
+        if (payload["kind"] === "settings") {
+          existing.model = asString(payload["model"]) ?? existing.model;
+          existing.effort = asString(payload["effort"]) ?? existing.effort;
+        } else if (activityTitle) {
+          const status = asString(payload["toolStatus"]);
+          existing.lastActivity = status ? `${activityTitle} · ${status}` : activityTitle;
         }
         existing.progressChunks += 1;
         existing.progressBytes += Math.max(0, Math.round(chunkBytes));

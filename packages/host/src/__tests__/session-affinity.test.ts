@@ -67,6 +67,40 @@ it("isolates sessions, serializes dispatch, deduplicates L0 and falls back once"
   }
 });
 
+it("reads settings on dispatch, enforces a lowered permission ceiling on resume and rejects model mismatch", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-settings-"));
+  const adapter = new MockWorkerAdapter({ name: "codex", transport: "acp", model: "v1" });
+  const dispatch = vi.spyOn(adapter, "dispatch");
+  let maxMode: "workspace-write" | "read-only" = "workspace-write";
+  let defaultModel = "v1";
+  const host = createHostService({
+    zimoHome: workspace, allowedWorkspaces: [workspace], adapters: [adapter], tokenOptimizer: false,
+    readWorkerConfig: () => ({ enabled: true, preferAcp: true, maxMode, defaultModel, effort: "high" }),
+  });
+  try {
+    const { taskId } = await host.createTask({ schemaVersion, workspace, goal: "build" });
+    const params = { taskId, schemaVersion, workspace, role: "developer", worker: "codex",
+      mode: "workspace-write", prompt: "build" };
+    const { sessionId } = await host.dispatchTask({ ...params, idempotencyKey: "first" });
+    await host.waitForAllActive();
+    expect(dispatch.mock.calls[0]?.[0].settings).toEqual({ defaultModel, effort: "high" });
+    const message = { schemaVersion, taskId, sessionId, idempotencyKey: "resume", prompt: "again" };
+    maxMode = "read-only";
+    await expect(host.dispatchTask({ ...params, idempotencyKey: "blocked" })).rejects.toThrow(/settings/);
+    await expect(host.messageWorker(message)).rejects.toThrow(/settings/);
+    maxMode = "workspace-write";
+    defaultModel = "v2";
+    await expect(host.messageWorker(message)).rejects.toThrow(/Incompatible session/);
+    const next = await host.dispatchTask({ ...params, mode: "read-only", idempotencyKey: "read" });
+    await host.waitForAllActive();
+    expect(next.sessionReused).toBe(false);
+    expect(dispatch.mock.calls[1]?.[0]).toMatchObject({ mode: "read-only", settings: { defaultModel: "v2" } });
+  } finally {
+    await host.close();
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
 it("does not count a reset as fresh usage", () => {
   const base = createUnavailableUsage("none");
   const delta = executionDelta({ ...base, inputTokens: 1 }, { ...base, inputTokens: 10 }, base, true);

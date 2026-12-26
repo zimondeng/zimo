@@ -43,6 +43,7 @@ export class PickerOverlay implements Component, Focusable {
       options.items,
       options.maxVisible ?? 10,
       createSelectListTheme(),
+      { minPrimaryColumnWidth: 10, maxPrimaryColumnWidth: 32 },
     );
     this.list.onSelect = options.onSelect;
     this.list.onCancel = options.onCancel;

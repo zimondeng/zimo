@@ -602,14 +602,6 @@ export class HostClient implements HostRpcClient {
         );
       };
 
-      if (options.signal) {
-        if (options.signal.aborted) {
-          onAbort();
-          return;
-        }
-        options.signal.addEventListener("abort", onAbort, { once: true });
-      }
-
       const timeoutTimer = setTimeout(() => {
         finish(() =>
           reject(
@@ -626,6 +618,14 @@ export class HostClient implements HostRpcClient {
         void checkAndResolve();
       }, pollFallbackIntervalMs);
       fallbackTimer.unref?.();
+
+      if (options.signal) {
+        if (options.signal.aborted) {
+          onAbort();
+          return;
+        }
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
     });
   }
 

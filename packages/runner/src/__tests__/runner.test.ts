@@ -13,6 +13,7 @@ import {
 import {
   HostClient,
   PiRunner,
+  SuperagentRunner,
   assertRunnerToolBoundary,
   buildRunnerTools,
   buildRunnerSystemPrompt,
@@ -766,6 +767,9 @@ describe("HostClient stdio NDJSON transport & event notifications", () => {
         prompt: "Draft a plan",
         mode: "read-only",
       });
+      await expect(client.waitForDispatch(dispatch.dispatchId, {
+        taskId: task.taskId, signal: AbortSignal.abort(),
+      })).rejects.toThrow(/aborted/);
       const result = await client.waitForDispatch(dispatch.dispatchId, {
         taskId: task.taskId,
         timeoutMs: 5_000,
@@ -813,6 +817,38 @@ describe("HostClient stdio NDJSON transport & event notifications", () => {
 });
 
 describe("Real PiRunner (pi-agent-core Agent) E2E against stdio Host", () => {
+  it("returns planner output to chat before the next developer dispatch", async () => {
+    const workspace = createTempDir("zimo-auto-");
+    const client = new HostClient(makeFakeHostClientOptions(
+      createFakeHostScript(workspace), path.join(workspace, "home"), [workspace], false));
+    const { taskId } = await client.createTask({ workspace, goal: "feature" });
+    const runner = new SuperagentRunner({
+      workspace, zimoHome: workspace, hostClient: client,
+      streamFn: createScriptedRunnerStreamFn([
+        { toolCalls: [{ name: "dispatch_task", arguments: {
+          taskId, workspace, worker: "agy", role: "planner", mode: "read-only", prompt: "plan", wait: false,
+        } }] },
+        context => {
+          const plan = getLastToolResultJson<{ result: { outputText: string } }>(context, "dispatch_task");
+          return { toolCalls: [{ name: "dispatch_task", arguments: {
+            taskId, workspace, worker: "codex", role: "developer", mode: "workspace-write",
+            prompt: plan!.result.outputText,
+          } }] };
+        },
+        { text: "running" },
+      ]),
+    });
+    try {
+      const result = await runner.sendMessage("implement");
+      expect(result.waitingForApproval).toBeNull();
+      expect(result.toolCalls[1]).toMatchObject({ isError: false, args: { prompt: expect.stringContaining("Add feature") } });
+      expect(result.toolCalls[1]?.result).not.toHaveProperty("result");
+    } finally {
+      runner.close();
+      await client.close();
+    }
+  });
+
   it("runs real Pi Agent tool loop: list_workers -> create_task -> dispatch_task -> read_result", async () => {
     const tmp = createTempDir("zimo-pirunner-");
     const scriptPath = createFakeHostScript(tmp);
@@ -1074,7 +1110,16 @@ describe("zimo CLI (doctor, direct plan-then-code + approve + continue, trace)",
       "grok",
     ]);
 
-    // 2. zimo run --direct (AGY plan -> WAITING_USER)
+    const auto = await runCli(["run", "Implement a feature", "--direct", "--json"]);
+    expect(auto.code).toBe(0);
+    const completed = JSON.parse(auto.out);
+    expect(completed).toMatchObject({
+      status: "SUCCEEDED", planResult: { worker: "agy" },
+      executionResult: { worker: "codex", taskId: completed.planResult.taskId },
+    });
+    expect(completed.approval).toBeUndefined();
+
+    // Explicit plan-then-code keeps the human review checkpoint.
     const planRes = await runCli([
       "run",
       "Add subtract function",

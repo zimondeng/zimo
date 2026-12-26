@@ -14,7 +14,7 @@ import {
 import {
   DEFAULT_LLM_API_KEY_ENV,
   RUNNER_NON_SECRET_ENV_KEYS,
-  initZimoConfig,
+  updateZimoConfig,
   loadZimoConfig,
   removeZimoEnvKeys,
   resolveEffectiveZimoEnv,
@@ -84,17 +84,17 @@ export function buildSuperagentSystemPrompt(
     "## Role & Delegation (DSH Superagent + MiniMax Bunny)",
     "- You are the single 1-on-1 conversation pulling the user's attention back from multiple CLI workers.",
     "- Strict 1-layer delegation: coordinate `agy` (planner, read-only), `codex` (developer, code/tests), `claude` (reviewer, diff/risk check), and `grok` (researcher, bounded web/doc reading). Never write project code directly and never invent worker outputs.",
-    "- Call `list_workers` before dispatching work so you know real availability, authStatus, transport, and resume capability.",
+    "- Call `list_workers` once if availability is unknown. Reuse that result across tasks and turns. Only refresh after a worker change.",
     "- Clarify genuine ambiguity concisely (1-2 targeted questions) before dispatching heavy write work; otherwise act promptly.",
     "- Preserve the user's verbatim intent, constraints, and acceptance criteria when passing `originalPrompt` / `handoff` to workers.",
     "- For independent work use a fresh `create_task` + `dispatch_task`. Leave active workers running. Never use `message_worker` to redirect or interrupt an active session.",
     "- For rework on the same task, reuse its completed worker session with dispatch_task and send only deltaPrompt and evidence references. Respect approval gates.",
-    "- Dispatch runs in the background. Report the taskId immediately and stop. Never poll `query_task` waiting for results.",
+    "- Planner dispatch waits for its result. Other dispatches run in the background. Report their taskId immediately and stop. Never poll `query_task` waiting for results.",
     "- Independent read-only work can run in parallel. On WORKSPACE_WRITE_CONFLICT explain the conflict and offer to wait, /cancel <taskId>, or use read-only.",
-    "- Always inspect worker outputs with `read_result` before claiming completion. Report unavailable workers, failures, and missing token/cost data honestly.",
+    "- Inspect worker outputs before claiming completion. Use `read_result` only for missing or truncated output. Report unavailable workers, failures, and missing token/cost data honestly.",
     "",
     "## Approval Gate & Attention Hygiene",
-    "- For non-trivial code edits (unless user opts out), run a read-only `planner` first and freeze the plan with `request_approval`.",
+    "- For non-trivial code edits (unless user opts out), run a read-only `planner` first. After success, dispatch a `developer` in `workspace-write` with the plan on the same task immediately. Stop for planning-only requests or failed planning. Only freeze a plan with `request_approval` if the user explicitly requests a review checkpoint.",
     "- When `request_approval` sets status `WAITING_USER`, STOP immediately and reply with a concise pyramid summary (conclusion, `approvalId`, `taskId`, `planVersion`, `planPath`) asking the user to approve or reject.",
     "- Never attempt to call `decide_approval` or bypass human approval.",
     "- Keep routine updates concise using pyramid style (conclusion -> key evidence/files -> next step, <= 450 chars unless deep detail is requested).",
@@ -211,7 +211,8 @@ export interface SuperagentRunnerOptions {
   onTextDelta?: (delta: string) => void;
   onAssistantEnd?: (text: string) => void;
   onToolStart?: (toolName: string, args: unknown, toolCallId: string) => void;
-  onToolEnd?: (toolName: string, isError: boolean, durationMs: number | undefined, toolCallId: string) => void;
+  onToolEnd?: (toolName: string, isError: boolean, durationMs: number | undefined, toolCallId: string, result?: unknown) => void;
+  onWorkerEvent?: (event: TraceEvent) => void;
   onL1Status?: (message: string, activeWorkers: ActiveWorkerSnapshot[]) => void;
   onL2Event?: (event: StoredOutboxEvent) => void;
   onActivityChange?: (activeWorkers: ActiveWorkerSnapshot[]) => void;
@@ -339,6 +340,7 @@ export class SuperagentRunner {
       ...(options.onActivityChange ? { onActivityChange: options.onActivityChange } : {}),
       ...(options.onApprovalRequested ? { onApprovalRequested: options.onApprovalRequested } : {}),
       onRawEvent: (event) => {
+        this.options.onWorkerEvent?.(event);
         void this.fireWorkerEventHooks(event);
       },
     });
@@ -573,12 +575,8 @@ export class SuperagentRunner {
 
     let persisted = false;
     if (options?.persist && this.loadedConfig) {
-      initZimoConfig({
-        zimoHome: this.zimoHome,
-        env: this.runtimeEnv,
-        allowedWorkspaces: this.loadedConfig.allowedWorkspaces,
-        runner: resolved.rawRunner,
-        overwrite: true,
+      updateZimoConfig(this.zimoHome, config => {
+        config.runner = resolved.rawRunner;
       });
       removeZimoEnvKeys(this.zimoHome, RUNNER_NON_SECRET_ENV_KEYS);
       if (resolved.apiKey) {
@@ -1038,7 +1036,7 @@ export class SuperagentRunner {
         this.attentionGate.getActiveWorkers(),
       );
     } else if (event.type === "tool_execution_end") {
-      this.options.onToolEnd?.(event.toolName, event.isError, event.durationMs, event.toolCallId);
+      this.options.onToolEnd?.(event.toolName, event.isError, event.durationMs, event.toolCallId, event.result);
       this.options.onL1Status?.(
         `tool ${event.isError ? "error" : "done"}: ${event.toolName}`,
         this.attentionGate.getActiveWorkers(),

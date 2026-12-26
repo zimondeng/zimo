@@ -21,6 +21,7 @@ import {
   type WorkerName,
   type WorkerRole,
 } from "@zimo/protocol";
+import { listWorkersOnce } from "../agent/tools.js";
 import { PiRunner } from "../agent/pi-runner.js";
 import { checkProxyEnvironment } from "../agent/provider.js";
 import {
@@ -1504,7 +1505,7 @@ async function handleRun(
       `Workspace: ${workspace}`,
       ...(noPlan
         ? ["Planning preference: --no-plan (skip planning approval gate if appropriate)."]
-        : ["Planning preference: Plan first and freeze via request_approval before workspace-write implementation."]),
+        : ["Planning preference: Proceed from planning to implementation unless the user asks for review or planning only."]),
       ...(worker ? [`Requested worker: ${worker}`] : []),
       ...(role ? [`Requested role: ${role}`] : []),
       ...(constraints.length > 0
@@ -1864,7 +1865,7 @@ async function handleChat(
         writeOut(
           [
             "Slash commands:",
-            "  /workers                     List local worker availability",
+            "  /workers [refresh]           List local worker availability and settings",
             "  /tasks [runId]               List recent tasks from Host SQLite",
             "  /status [taskId]             Query task status details",
             "  /inbox                       Show recent L2 outbox notifications",
@@ -1894,12 +1895,13 @@ async function handleChat(
         continue;
       }
 
-      if (trimmed === "/workers") {
+      if (trimmed === "/workers" || trimmed === "/workers refresh") {
         try {
-          const { workers } = await client.listWorkers();
+          const { workers } = await listWorkersOnce(client, trimmed === "/workers refresh");
           for (const w of workers) {
+            const settings = sessionConfig.config.workers?.[w.name];
             writeOut(
-              `  ${w.name.padEnd(7)} available=${String(w.available).padEnd(5)} transport=${w.transport.padEnd(10)} auth=${w.authStatus} version=${w.version ?? "n/a"}\n`,
+              `  ${w.name.padEnd(7)} available=${String(w.available).padEnd(5)} transport=${w.transport.padEnd(10)} auth=${w.authStatus} version=${w.version ?? "n/a"} model=${settings?.defaultModel ?? "default"} effort=${settings?.effort ?? "default"} maxMode=${settings?.maxMode ?? "workspace-write"}\n`,
             );
           }
         } catch (err) {

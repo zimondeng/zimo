@@ -15,6 +15,7 @@ import {
 } from "@earendil-works/pi-ai";
 import {
   DEFAULT_DISPATCH_TIMEOUT_MS,
+  type CreateTaskResult,
   type ExecutionMode,
   type ReadResultResult,
   type RequestApprovalResult,
@@ -157,7 +158,7 @@ function defaultModeForRole(role: WorkerRole): ExecutionMode {
 /**
  * Deterministic direct orchestrator that drives Host stdio RPCs without
  * requiring an external Runner LLM API key. Supports single bounded tasks and
- * the P0 `AGY plan -> WAITING_USER -> CLI approve -> Codex execute` workflow.
+ * optional review of a frozen plan via explicit --workflow plan-then-code.
  */
 export async function runDirectTask(
   client: HostRpcClient,
@@ -186,6 +187,16 @@ export async function runDirectTask(
     return await runPlanThenCodePhase1(client, workers, options, prompt);
   }
 
+  return dispatchDirect(client, workers, options, prompt);
+}
+
+async function dispatchDirect(
+  client: HostRpcClient,
+  workers: readonly WorkerProbeResult[],
+  options: DirectRunOptions,
+  prompt: string,
+  planned?: CreateTaskResult,
+): Promise<DirectRunResult> {
   const role: WorkerRole =
     options.role ?? inferRoleFromWorker(options.worker) ?? "developer";
   const selection = selectWorkerForRole(
@@ -207,7 +218,7 @@ export async function runDirectTask(
     };
   }
 
-  const created = await client.createTask({
+  const created = planned ?? await client.createTask({
     ...(options.runId ? { runId: options.runId } : {}),
     goal: prompt,
     workspace: options.workspace,
@@ -343,6 +354,20 @@ async function runPlanThenCodePhase1(
     planResult.summary?.trim() ||
     `# Plan for ${prompt}\n\n(Planner returned empty text; review output artifact.)`;
   const planSummary = summarizePlanText(planContent);
+
+  if (options.workflow !== "plan-then-code") {
+    if (!planResult.outputText?.trim() && !planResult.summary?.trim()) {
+      return {
+        workflow: "plan-then-code", runId: created.runId, taskId: created.taskId,
+        status: "FAILED", workerUsed: selection.worker.name, roleUsed: "planner",
+        planResult, error: "Planner returned no plan.",
+      };
+    }
+    const execution = await dispatchDirect(client, workers, options,
+      [prompt, "", "Implement and verify the following plan:", planContent].join("\n"), created);
+    return { ...execution, workflow: "plan-then-code", runId: created.runId,
+      taskId: created.taskId, planResult, planSummary };
+  }
 
   const approval = await client.requestApproval({
     taskId: created.taskId,

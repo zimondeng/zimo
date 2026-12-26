@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import type { Component } from "@earendil-works/pi-tui";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type {
@@ -77,8 +78,9 @@ export class WorkerStatusPanel implements Component {
         const perm = w.lastPermission ? ` · perm:${w.lastPermission}` : "";
         const bytes = w.progressBytes > 0 ? ` · ${formatBytes(w.progressBytes)}` : "";
         const task = w.taskId ? `${w.taskId.slice(0, 13)} ` : "";
-        const raw = `● ${task}${w.worker}${rolePart}${modePart} ${elapsed}${activity}${perm}${bytes}`;
-        const body = truncateToWidth(raw.replace(/[\r\n\t]/g, " "), innerWidth, "…", true);
+        const settings = [w.model, w.effort].filter(Boolean).join(" · ");
+        const raw = `● ${task}${w.worker}${rolePart}${modePart} ${elapsed}${settings ? " · " + settings : ""}${activity}${perm}${bytes}`;
+        const body = truncateToWidth(stripVTControlCharacters(raw).replace(/[\x00-\x1f\x7f-\x9f]/g, " "), innerWidth, "…", true);
         lines.push(framed ? `${style.cyan("│")} ${body} ${style.cyan("│")}` : body);
       }
 
