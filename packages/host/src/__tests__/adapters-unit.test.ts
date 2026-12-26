@@ -3,14 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import type * as acp from "@agentclientprotocol/sdk";
 import type { WorkerDispatchRequest } from "@zimo/protocol";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AcpRunner,
   evaluateAcpPermission,
   evaluateReadOnlyExecute,
   selectDefaultAcpMode,
 } from "../adapters/acp-client.js";
-import { buildAgyAcpArgs, buildAgyNativeArgs } from "../adapters/agy-adapter.js";
+import { AgyWorkerAdapter, buildAgyAcpArgs, buildAgyNativeArgs } from "../adapters/agy-adapter.js";
 import {
   buildClaudeNativeArgs,
   parseClaudeStreamEvent,
@@ -385,30 +385,22 @@ describe("ACP permission guard & mode selection", () => {
   });
 
   it("prefers non-cancelling decline option over cancel when rejecting permission", () => {
-    const decision = evaluateAcpPermission(
-      makePermReq(
-        { kind: "edit", locations: [{ path: path.join(workspace, "index.ts") }] },
-        [
-          { optionId: "allow_once", name: "Yes, proceed", kind: "allow_once" },
-          {
-            optionId: "cancel",
-            name: "No, and tell Codex what to do differently",
-            kind: "reject_once",
-          },
-          {
-            optionId: "decline",
-            name: "No, continue without running it",
-            kind: "reject_once",
-          },
-        ],
-      ),
-      { mode: "read-only", workspace },
-    );
-    expect(decision.allowed).toBe(false);
-    expect(decision.response.outcome).toEqual({
-      outcome: "selected",
-      optionId: "decline",
-    });
+    const options: acp.PermissionOption[] = [
+      { optionId: "allow_once", name: "Yes, proceed", kind: "allow_once" },
+      { optionId: "cancel", name: "No, and tell Codex what to do differently", kind: "reject_once" },
+      { optionId: "decline", name: "No, continue without running it", kind: "reject_once" },
+    ];
+    for (const first of options) {
+      const rest = options.filter(option => option !== first);
+      for (const order of [[first, ...rest], [first, ...rest.reverse()]]) {
+        const decision = evaluateAcpPermission(
+          makePermReq({ kind: "edit", locations: [{ path: path.join(workspace, "index.ts") }] }, order),
+          { mode: "read-only", workspace },
+        );
+        expect(decision.allowed).toBe(false);
+        expect(decision.response.outcome).toEqual({ outcome: "selected", optionId: "decline" });
+      }
+    }
   });
 
   it("configures codex-acp via INITIAL_AGENT_MODE/CODEX_CONFIG without legacy -c flags for Node binary", () => {
@@ -636,6 +628,28 @@ describe("Command builders & registry", () => {
     expect(buildGrokAcpArgs()).toEqual(["agent", "--no-leader", "stdio"]);
     expect(buildGrokNativeArgs(reqRo)).toContain("--no-memory");
     expect(buildGrokNativeArgs(reqRw)).toContain("-r");
+  });
+
+  it("cancels on the original transport even after a probe changes the default", async () => {
+    const adapter = new AgyWorkerAdapter({ binaryPath: process.execPath });
+    const hooks = { onStarted() {}, onProgress() {} };
+    const acp = adapter["acpRunner"];
+    const native = adapter["nativeRunner"];
+    const cancelAcp = vi.spyOn(acp, "cancel").mockResolvedValue();
+    const cancelNative = vi.spyOn(native, "cancel").mockResolvedValue();
+    const done = Promise.withResolvers<never>();
+    vi.spyOn(acp, "dispatch").mockResolvedValue({ dispatchId: "a", pid: null, done: done.promise });
+    vi.spyOn(native, "dispatch").mockResolvedValue({ dispatchId: "b", pid: null, done: done.promise });
+    const a = await adapter.dispatch(makeDispatchReq(process.cwd(), { dispatchId: "a" }), hooks);
+    adapter["cachedAcpVerified"] = false;
+    const b = await adapter.resume({ ...makeDispatchReq(process.cwd(), { dispatchId: "b" }),
+      nativeSessionId: "resume" }, hooks);
+    for (const handle of [a, b, b, a]) await adapter.cancel(handle, 123);
+    expect(cancelAcp.mock.calls).toEqual([[a, 123], [a, 123]]);
+    expect(cancelNative.mock.calls).toEqual([[b, 123], [b, 123]]);
+    done.reject(new Error("stopped"));
+    await Promise.allSettled([a.done, b.done]);
+    expect(adapter["running"].size).toBe(0);
   });
 
   it("creates all 4 default adapters from registry", () => {

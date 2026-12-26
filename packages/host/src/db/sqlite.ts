@@ -1002,23 +1002,16 @@ export class HostDatabase {
            e.usage_json,
            e.started_at,
            e.ended_at,
-           (
-             SELECT ev.duration_ms
-             FROM events ev
-             WHERE ev.dispatch_id = e.dispatch_id AND ev.event_type = 'worker.finished'
-             ORDER BY ev.seq DESC
-             LIMIT 1
-           ) AS event_duration_ms,
-           (
-             SELECT ev.payload_json
-             FROM events ev
-             WHERE ev.dispatch_id = e.dispatch_id AND ev.event_type = 'worker.finished'
-             ORDER BY ev.seq DESC
-             LIMIT 1
-           ) AS finished_payload_json
+           finished.duration_ms AS event_duration_ms,
+           finished.payload_json AS finished_payload_json
          FROM executions e
          JOIN tasks t ON t.task_id = e.task_id
          LEFT JOIN sessions s ON s.session_id = e.session_id
+         LEFT JOIN events finished ON finished.seq = (
+           SELECT ev.seq FROM events ev
+           WHERE ev.dispatch_id = e.dispatch_id AND ev.event_type = 'worker.finished'
+           ORDER BY ev.seq DESC LIMIT 1
+         )
          ${whereSql}
          ORDER BY e.started_at DESC
          LIMIT ?`,

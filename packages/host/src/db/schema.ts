@@ -122,6 +122,8 @@ CREATE INDEX IF NOT EXISTS idx_approvals_task_id ON approvals(task_id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_task_id ON artifacts(task_id);
 CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id);
 CREATE INDEX IF NOT EXISTS idx_events_task_id ON events(task_id);
+CREATE INDEX IF NOT EXISTS idx_events_finished ON events(dispatch_id)
+  WHERE event_type = 'worker.finished';
 `;
 
 export const HOST_MEMORY_SQLITE_DDL = `

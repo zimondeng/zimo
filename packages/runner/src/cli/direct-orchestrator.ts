@@ -14,7 +14,6 @@ import {
   type Usage as PiUsage,
 } from "@earendil-works/pi-ai";
 import {
-  DEFAULT_DISPATCH_TIMEOUT_MS,
   type ExecutionMode,
   type ReadResultResult,
   type RequestApprovalResult,
@@ -23,7 +22,7 @@ import {
   type WorkerRole,
 } from "@zimo/protocol";
 import {
-  DEFAULT_WAIT_GRACE_BUFFER_MS,
+  dispatchWaitMs,
   type HostRpcClient,
 } from "../rpc/host-client.js";
 
@@ -230,7 +229,7 @@ export async function runDirectTask(
 
   const result = await client.waitForDispatch(dispatch.dispatchId, {
     taskId: created.taskId,
-    timeoutMs: (options.timeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS) + DEFAULT_WAIT_GRACE_BUFFER_MS,
+    timeoutMs: dispatchWaitMs(options.timeoutMs),
   });
 
   return {
@@ -317,7 +316,7 @@ async function runPlanThenCodePhase1(
 
   const planResult = await client.waitForDispatch(dispatch.dispatchId, {
     taskId: created.taskId,
-    timeoutMs: (options.timeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS) + DEFAULT_WAIT_GRACE_BUFFER_MS,
+    timeoutMs: dispatchWaitMs(options.timeoutMs),
   });
 
   if (planResult.status !== "SUCCEEDED") {
@@ -450,7 +449,7 @@ async function continueApprovedDirectTask(
 
   const executionResult = await client.waitForDispatch(dispatch.dispatchId, {
     taskId: queried.task.taskId,
-    timeoutMs: (options.timeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS) + DEFAULT_WAIT_GRACE_BUFFER_MS,
+    timeoutMs: dispatchWaitMs(options.timeoutMs),
   });
 
   return {
@@ -686,7 +685,7 @@ export async function runParallelDirectWorkflow(
 
         const result = await client.waitForDispatch(dispatch.dispatchId, {
           taskId: created.taskId,
-          timeoutMs: (timeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS) + DEFAULT_WAIT_GRACE_BUFFER_MS,
+          timeoutMs: dispatchWaitMs(timeoutMs),
         });
 
         const endedAt = new Date().toISOString();
@@ -784,7 +783,7 @@ export async function runParallelDirectWorkflow(
         });
         const result = await client.waitForDispatch(dispatch.dispatchId, {
           taskId: created.taskId,
-          timeoutMs: (timeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS) + DEFAULT_WAIT_GRACE_BUFFER_MS,
+          timeoutMs: dispatchWaitMs(timeoutMs),
         });
         synthesis = {
           id: "synthesize",

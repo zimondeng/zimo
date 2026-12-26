@@ -295,26 +295,27 @@ export function removeZimoEnvKeys(
   }
   const raw = fs.readFileSync(envFilePath, "utf8");
   const lines = raw.split(/\r?\n/);
-  const keyPatterns = keys.map(
-    (key) => new RegExp(`^\\s*(?:export\\s+)?${key}\\s*=`),
-  );
-  let removed = false;
   const nextLines = lines.filter((line) => {
-    if (keyPatterns.some((pattern) => pattern.test(line))) {
-      removed = true;
-      return false;
-    }
-    return true;
+    const key = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line)?.[1];
+    return !key || !keys.includes(key);
   });
-  if (!removed) {
-    return false;
-  }
+  if (nextLines.length === lines.length) return false;
   const trimmed = nextLines.join("\n").replace(/\n*$/, "");
   fs.writeFileSync(envFilePath, trimmed ? `${trimmed}\n` : "", {
     encoding: "utf8",
     mode: 0o600,
   });
   return true;
+}
+
+function mergeEnv(dotEnvValues: Record<string, string>, rawEnv: NodeJS.ProcessEnv) {
+  const effectiveEnv: NodeJS.ProcessEnv = { ...dotEnvValues };
+  for (const [k, v] of Object.entries(rawEnv)) {
+    if (v !== undefined) {
+      effectiveEnv[k] = v;
+    }
+  }
+  return effectiveEnv;
 }
 
 export function resolveEffectiveZimoEnv(
@@ -327,12 +328,7 @@ export function resolveEffectiveZimoEnv(
 } {
   const { envFilePath, envFileExists, values: dotEnvValues } =
     loadZimoEnvFile(zimoHome);
-  const effectiveEnv: NodeJS.ProcessEnv = { ...dotEnvValues };
-  for (const [k, v] of Object.entries(rawEnv)) {
-    if (v !== undefined) {
-      effectiveEnv[k] = v;
-    }
-  }
+  const effectiveEnv = mergeEnv(dotEnvValues, rawEnv);
   return { envFilePath, envFileExists, effectiveEnv };
 }
 
@@ -343,12 +339,7 @@ export function loadZimoConfig(
   const zimoHome = resolveZimoHome(options.zimoHome, rawEnv);
   const { envFilePath, envFileExists, values: dotEnvValues } =
     loadZimoEnvFile(zimoHome);
-  const effectiveEnv: NodeJS.ProcessEnv = { ...dotEnvValues };
-  for (const [k, v] of Object.entries(rawEnv)) {
-    if (v !== undefined) {
-      effectiveEnv[k] = v;
-    }
-  }
+  const effectiveEnv = mergeEnv(dotEnvValues, rawEnv);
 
   const configPath = path.join(zimoHome, "config.json");
   const configFileExists = fs.existsSync(configPath);
@@ -471,37 +462,16 @@ function resolveRunnerLlmConfig(
   dotEnvValues: Record<string, string>,
   effectiveEnv: NodeJS.ProcessEnv,
 ): ResolvedRunnerLlmConfig | null {
-  const shellProvider = shellEnv["ZIMO_LLM_PROVIDER"]?.trim();
-  const shellModel = shellEnv["ZIMO_LLM_MODEL"]?.trim();
-  const shellApiRaw = shellEnv["ZIMO_LLM_API"]?.trim();
-  const shellBaseUrl = shellEnv["ZIMO_LLM_BASE_URL"]?.trim();
-  const shellContextWindowRaw = shellEnv["ZIMO_LLM_CONTEXT_WINDOW"]?.trim();
-  const shellDirectKey = shellEnv[DEFAULT_LLM_API_KEY_ENV]?.trim();
-
-  // Only fall back to non-secret routing keys in `.env` when `config.json` has no `runner` block,
-  // so stale `.env` entries can never silently override `config.json`.
-  const dotFallback = fileRunner ? undefined : dotEnvValues;
-  const envProvider = shellProvider || dotFallback?.["ZIMO_LLM_PROVIDER"]?.trim();
-  const envModel = shellModel || dotFallback?.["ZIMO_LLM_MODEL"]?.trim();
-  const envApiRaw = shellApiRaw || dotFallback?.["ZIMO_LLM_API"]?.trim();
-  const envBaseUrl = shellBaseUrl || dotFallback?.["ZIMO_LLM_BASE_URL"]?.trim();
-  const envContextWindowRaw =
-    shellContextWindowRaw || dotFallback?.["ZIMO_LLM_CONTEXT_WINDOW"]?.trim();
-
-  const hasShellRoutingOverride = Boolean(
-    shellProvider ||
-      shellModel ||
-      shellApiRaw ||
-      shellBaseUrl ||
-      shellContextWindowRaw ||
-      shellDirectKey,
-  );
-  const usedDotEnvRouting = Boolean(
-    !fileRunner && (dotFallback?.["ZIMO_LLM_PROVIDER"]?.trim() || dotFallback?.["ZIMO_LLM_MODEL"]?.trim()),
-  );
-
-  const provider = shellProvider || fileRunner?.provider || envProvider;
-  const model = shellModel || fileRunner?.model || envModel;
+  // A runner block disables all stale .env routes, including optional fields.
+  const route = (key: string) =>
+    shellEnv[key]?.trim() || (!fileRunner ? dotEnvValues[key]?.trim() : undefined);
+  const provider = route("ZIMO_LLM_PROVIDER") || fileRunner?.provider;
+  const model = route("ZIMO_LLM_MODEL") || fileRunner?.model;
+  const baseUrl = route("ZIMO_LLM_BASE_URL") || fileRunner?.baseUrl;
+  const envApiRaw = route("ZIMO_LLM_API");
+  const envContextWindowRaw = route("ZIMO_LLM_CONTEXT_WINDOW");
+  const fromEnv = !fileRunner || RUNNER_NON_SECRET_ENV_KEYS.some(key => shellEnv[key]?.trim())
+    || Boolean(shellEnv[DEFAULT_LLM_API_KEY_ENV]?.trim());
 
   if (!provider || !model) {
     return null;
@@ -514,8 +484,8 @@ function resolveRunnerLlmConfig(
 
   let contextWindow: number | undefined = fileRunner?.contextWindow;
   if (envContextWindowRaw) {
-    const parsedWindow = Number.parseInt(envContextWindowRaw, 10);
-    if (!Number.isInteger(parsedWindow) || parsedWindow <= 0) {
+    const parsedWindow = Number(envContextWindowRaw);
+    if (!/^\+?\d+$/.test(envContextWindowRaw) || !Number.isSafeInteger(parsedWindow) || parsedWindow <= 0) {
       throw new Error(
         `Invalid ZIMO_LLM_CONTEXT_WINDOW: expected positive integer, got "${envContextWindowRaw}"`,
       );
@@ -523,7 +493,6 @@ function resolveRunnerLlmConfig(
     contextWindow = parsedWindow;
   }
 
-  const baseUrl = shellBaseUrl || fileRunner?.baseUrl || envBaseUrl;
   const effectiveDirectKey = effectiveEnv[DEFAULT_LLM_API_KEY_ENV]?.trim();
   const apiKeyEnv = effectiveDirectKey
     ? DEFAULT_LLM_API_KEY_ENV
@@ -553,7 +522,7 @@ function resolveRunnerLlmConfig(
       ? { maxTurns: fileRunner.maxTurns }
       : {}),
     apiKeyConfigured,
-    source: hasShellRoutingOverride || usedDotEnvRouting ? "env" : "config",
+    source: fromEnv ? "env" : "config",
   };
 }
 

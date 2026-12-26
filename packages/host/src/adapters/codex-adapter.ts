@@ -1,3 +1,4 @@
+import { WorkerTransportAdapter } from "./worker-transport.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,10 +14,9 @@ import type {
   WorkerRunHandle,
   WorkerTransport,
 } from "@zimo/protocol";
-import { AcpRunner, probeAcpAgent } from "./acp-client.js";
+import { probeAcpAgent } from "./acp-client.js";
 import {
   extractUsageFromObject,
-  NativeCliRunner,
   resolveCodexAcpBinary,
   resolveCodexNativeCommand,
   runCommandCapture,
@@ -175,34 +175,17 @@ export function parseCodexJsonEvent(
   return {};
 }
 
-export class CodexWorkerAdapter implements WorkerAdapter {
+export class CodexWorkerAdapter extends WorkerTransportAdapter implements WorkerAdapter {
   readonly name = "codex" as const;
   readonly defaultRoles: WorkerRole[] = ["developer", "reviewer"];
 
-  private readonly preferAcp: boolean;
-  private readonly binaryOverride?: string;
   private readonly acpBinaryOverride?: string;
-  readonly defaultModel?: string;
-  private readonly env?: NodeJS.ProcessEnv;
-  private readonly acpRunner = new AcpRunner();
-  private readonly nativeRunner = new NativeCliRunner();
-  private readonly handleTransport = new Map<string, WorkerTransport>();
-
-  private activeTransport: WorkerTransport = "native-cli";
-  private cachedAcpVerified: boolean | null = null;
   private cachedAcpReason: string | undefined;
-  private cachedVersion: string | null = null;
 
   constructor(options: CodexAdapterOptions = {}) {
-    this.preferAcp = options.preferAcp ?? true;
-    this.binaryOverride = options.binaryPath;
+    super(options);
     this.acpBinaryOverride = options.acpBinaryPath;
-    this.defaultModel = options.defaultModel;
-    this.env = options.env;
-  }
-
-  get transport(): WorkerTransport {
-    return this.activeTransport;
+    this.activeTransport = "native-cli";
   }
 
   private resolveAcpBinary(): ResolvedBinaryCommand | null {
@@ -350,7 +333,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     const acpBin = this.resolveAcpBinary();
     if (this.preferAcp && this.cachedAcpVerified === true && acpBin) {
       this.activeTransport = "acp";
-      this.handleTransport.set(req.dispatchId, "acp");
       const acpArgs = buildCodexAcpArgs(acpBin, req.mode, this.defaultModel);
       const acpEnv = buildCodexAcpEnv(req.mode, this.env, this.defaultModel);
 
@@ -364,13 +346,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
         { ...req, workspace: realWorkspace },
         hooks,
       );
-      return {
-        dispatchId: handle.dispatchId,
-        pid: handle.pid,
-        done: handle.done.finally(() => {
-          this.handleTransport.delete(req.dispatchId);
-        }),
-      };
+      return this.track(handle, this.acpRunner);
     }
 
     const nativeCmd = resolveCodexNativeCommand(this.binaryOverride);
@@ -379,7 +355,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     }
 
     this.activeTransport = "native-cli";
-    this.handleTransport.set(req.dispatchId, "native-cli");
 
     const lastMsgDir = fs.existsSync(req.artifactDir)
       ? req.artifactDir
@@ -439,29 +414,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       hooks,
     );
 
-    return {
-      dispatchId: handle.dispatchId,
-      pid: handle.pid,
-      done: handle.done.finally(() => {
-        this.handleTransport.delete(req.dispatchId);
-      }),
-    };
-  }
-
-  async resume(
-    req: WorkerDispatchRequest & { nativeSessionId: string },
-    hooks: WorkerHooks,
-  ): Promise<WorkerRunHandle> {
-    return this.dispatch(req, hooks);
-  }
-
-  async cancel(handle: WorkerRunHandle, gracePeriodMs?: number): Promise<void> {
-    const transport =
-      this.handleTransport.get(handle.dispatchId) ?? this.activeTransport;
-    if (transport === "acp") {
-      await this.acpRunner.cancel(handle, gracePeriodMs);
-    } else {
-      await this.nativeRunner.cancel(handle, gracePeriodMs);
-    }
+    return this.track(handle, this.nativeRunner);
   }
 }

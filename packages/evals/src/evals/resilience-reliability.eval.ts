@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -52,7 +53,7 @@ afterEach(() => {
 });
 
 describe("Layer 4.5: Resilience, Timeout Flush, Trace Coalescing & Partial Parallelism", () => {
-  it("preserves partial output, artifacts, and worker.finished on timeout without false UNKNOWN reconciliation", async () => {
+  it.each([50, 300])("at %i ms preserves partial output, artifacts, and worker.finished on timeout without false UNKNOWN reconciliation", async (timeoutMs) => {
     const root = makeTempDir("zimo-resil-timeout-");
     const zimoHome = path.join(root, "home");
     const workspace = path.join(root, "ws");
@@ -85,7 +86,7 @@ describe("Layer 4.5: Resilience, Timeout Flush, Trace Coalescing & Partial Paral
         worker: "grok",
         role: "researcher",
         mode: "read-only",
-        timeoutMs: 300,
+        timeoutMs,
       });
 
       expect(result.status).toBe("FAILED");
@@ -131,7 +132,7 @@ describe("Layer 4.5: Resilience, Timeout Flush, Trace Coalescing & Partial Paral
     }
   });
 
-  it("flushes active executions and writes artifacts on graceful HostService.close()", async () => {
+  it.each([0, 80])("flushes artifacts when closing after %i ms", async (delay) => {
     const root = makeTempDir("zimo-resil-close-");
     const zimoHome = path.join(root, "home");
     const workspace = path.join(root, "ws");
@@ -165,7 +166,7 @@ describe("Layer 4.5: Resilience, Timeout Flush, Trace Coalescing & Partial Paral
       timeoutMs: 30_000,
     });
 
-    await new Promise((r) => setTimeout(r, 80));
+    if (delay) await new Promise((r) => setTimeout(r, delay));
     await host.close();
 
     const reopened = createHostService({
@@ -272,9 +273,12 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
     return send({ id, result: { sessionId: "act-sess-1" } });
   }
   if (method === "session/prompt") {
-    send({ method: "session/update", params: { sessionId: "act-sess-1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } } } });
-    send({ method: "session/update", params: { sessionId: "act-sess-1", update: { sessionUpdate: "tool_call", toolCallId: "tc-1", title: "Inspect repo", status: "pending", kind: "read" } } });
-    send({ method: "session/update", params: { sessionId: "act-sess-1", update: { sessionUpdate: "tool_call_update", toolCallId: "tc-1", title: "Inspect repo", status: "completed", kind: "read" } } });
+    for (const toolCallId of ["tc-1", "tc-2", "tc-3"]) {
+      const update = data => send({ method: "session/update", params: { sessionId: "act-sess-1", update: data } });
+      update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } });
+      update({ sessionUpdate: "tool_call", toolCallId, title: "Inspect repo", status: "pending", kind: "read" });
+      update({ sessionUpdate: "tool_call_update", toolCallId, title: "Inspect repo", status: "completed", kind: "read" });
+    }
     return send({ id, result: { stopReason: "end_turn" } });
   }
 });
@@ -336,15 +340,14 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
       const progressKinds = events
         .filter((e) => e.eventType === "worker.progress")
         .map((e) => e.payload?.["kind"]);
-      expect(progressKinds).toContain("thought");
-      expect(progressKinds).toContain("tool_call");
-      expect(progressKinds).toContain("tool_call_update");
+      expect(progressKinds).toEqual(["thought", ...Array(3).fill(["tool_call", "tool_call_update"]).flat()]);
     } finally {
       await host.close();
     }
   });
 
   it("attaches zero-token git verification metadata on workspace-write worker.finished", async () => {
+    const names = ["temp-note.txt", " leading.txt", "中文 notes.txt"];
     const root = makeTempDir("zimo-resil-verify-");
     const zimoHome = path.join(root, "home");
     const fixture = createIsolatedFixtureCopy({
@@ -357,7 +360,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
         name: "codex",
         handler: async (req) => {
           fs.appendFileSync(path.join(req.workspace, "src", "math.ts"), "\n// touched\n", "utf8");
-          fs.writeFileSync(path.join(req.workspace, "temp-note.txt"), "note\n", "utf8");
+          execFileSync("git", ["mv", "src/strings.ts", "src/new strings.ts"], { cwd: req.workspace });
+          for (const name of names) fs.writeFileSync(path.join(req.workspace, name), "note\n", "utf8");
           return { outputText: "updated math", status: "SUCCEEDED" };
         },
       });
@@ -412,8 +416,10 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
         };
         expect(verification?.emptyOutput).toBe(false);
         expect(verification?.gitChecked).toBe(true);
-        expect(verification?.changedFiles).toContain("src/math.ts");
-        expect(verification?.untrackedFiles).toContain("temp-note.txt");
+        expect(verification?.changedFiles).toEqual(expect.arrayContaining([
+          "src/math.ts", "src/strings.ts", "src/new strings.ts",
+        ]));
+        expect(verification?.untrackedFiles).toEqual(expect.arrayContaining(names));
       } finally {
         await host.close();
       }

@@ -34,6 +34,14 @@ Zimo intentionally does **not** run `install.sh`, `codex-install`, `antigravity-
 - Direct ACP usage values are never overwritten with lower-fidelity data; `token-optimizer` enriches missing fields (`cacheReadTokens`, `cacheCreationTokens`, `reasoningTokens`, `costUsd`, `model`, `contextFillPct`, `contextWindowTokens`, `qualityScore`, `qualityGrade`).
 - Under `--mock-workers` or mock-only `HostService` instances, `TokenOptimizerTelemetry` is automatically disabled so unit tests and offline evals remain 100% hermetic.
 
+### Why each execution contributes at most one completion
+
+For a dispatch ID `d`, let `F(d)` be the set of event sequence numbers with that ID and type `worker.finished` in one SQLite statement snapshot. If `F(d)` is empty, the scalar subquery returns SQL NULL. The left join retains the execution with both event fields NULL. Otherwise the finite set has a greatest element `m`. Since `events.seq` is a primary key, exactly one row has sequence `m`. Both the original scalar projections and the joined row therefore return the same duration and payload. The partial index contains precisely the eligible events. It changes the lookup cost and preserves this argument even when the latest payload is malformed.
+
+### When cumulative token counts are conserved
+
+For a reused session with no worker-native override, let `c₀ ≤ … ≤ cₙ` be nonnegative safe integer snapshots of one counter. Each delta is `cᵢ − cᵢ₋₁`. Summing cancels every interior term, yielding `cₙ − c₀`. A missing prior value or a decrease breaks the premise. For example, snapshots 10 and 1 could represent a reset followed by 1 token or an unobserved increase followed by a reset. The increment is indeterminate, so `executionDelta` returns null. Worker-native values take precedence. Floating-point costs are outside this exact integer argument.
+
 ## Configuration
 
 Optional `tokenOptimizer` block in `~/.zimo/config.json`:

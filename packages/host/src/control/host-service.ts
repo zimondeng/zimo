@@ -2686,7 +2686,7 @@ export class HostService {
       try {
         const gitRes = spawnSync(
           "git",
-          ["-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=all"],
+          ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
           {
             cwd: active.workspace,
             encoding: "utf8",
@@ -2697,18 +2697,14 @@ export class HostService {
         if (gitRes.status === 0 && typeof gitRes.stdout === "string") {
           const changedFiles: string[] = [];
           const untrackedFiles: string[] = [];
-          for (const rawLine of gitRes.stdout.trimEnd().split(/\r?\n/)) {
-            if (rawLine.length < 4) continue;
-            const code = rawLine.slice(0, 2);
-            const rest = rawLine.slice(3).trim();
-            const paths = rest.includes(" -> ")
-              ? rest.split(" -> ").map((p) => p.trim().replace(/\\/g, "/"))
-              : [rest.replace(/\\/g, "/")];
-            if (code === "??") {
-              untrackedFiles.push(...paths);
-            } else {
-              changedFiles.push(...paths);
-            }
+          const records = gitRes.stdout.split("\0");
+          for (let i = 0; i < records.length; i++) {
+            const record = records[i]!;
+            if (record.length < 4) continue;
+            const code = record.slice(0, 2);
+            // In -z mode a rename or copy lists the destination before the source.
+            if (/[RC]/.test(code) && records[i + 1]) changedFiles.push(records[++i]!);
+            (code === "??" ? untrackedFiles : changedFiles).push(record.slice(3));
           }
           verification = {
             ...verification,

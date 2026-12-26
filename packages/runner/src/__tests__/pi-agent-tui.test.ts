@@ -1,3 +1,5 @@
+import { removeZimoEnvKeys, RUNNER_NON_SECRET_ENV_KEYS } from "../config/config.js";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -481,10 +483,46 @@ describe("Interactive `zimo init` wizard & global Host resolution", () => {
     );
   });
 
+  it("links into an isolated global bin and forwards arguments from another cwd", () => {
+    const root = makeTempDir("zimo link ");
+    const win = process.platform === "win32";
+    const script = path.join(root, "scripts/link-global.mjs");
+    const entry = path.join(root, "packages/runner/dist/bin/zimo.js");
+    for (const file of [script, entry]) fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.copyFileSync(new URL("../../../../scripts/link-global.mjs", import.meta.url), script);
+    fs.writeFileSync(entry, '#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)))\n');
+    const npm = path.join(root, win ? "npm.cmd" : "npm");
+    fs.writeFileSync(npm, win ? "@echo %CD%\r\n" : "#!/bin/sh\npwd\n", { mode: 0o755 });
+    const env = { PATH: root, ComSpec: process.env.ComSpec, SystemRoot: process.env.SystemRoot };
+    execFileSync(process.execPath, [script], { cwd: root, env, stdio: "pipe" });
+    const bin = win ? root : path.join(root, "bin");
+    const cwd = makeTempDir("unrelated-");
+    for (const arg of ["--help", "two words", "中文"]) {
+      const command = win ? process.env.ComSpec! : "zimo";
+      const args = win ? ["/d", "/c", "zimo.cmd", arg] : [arg];
+      const output = execFileSync(command, args, {
+        cwd, encoding: "utf8",
+        env: { ...env, PATH: [bin, path.dirname(process.execPath)].join(path.delimiter) },
+      });
+      expect(JSON.parse(output)).toEqual([arg]);
+    }
+  });
+
   it("resolves @zimo/host bin script regardless of cwd", () => {
     const resolved = resolveDefaultHostScriptPath();
     expect(resolved.endsWith(path.join("dist", "bin", "zimo-host.js"))).toBe(true);
     expect(fs.existsSync(resolved)).toBe(true);
+  });
+
+  it("rejects malformed or unsafe context sizes from either environment", () => {
+    const zimoHome = makeTempDir("zimo-size-");
+    const env = { ZIMO_LLM_PROVIDER: "gateway", ZIMO_LLM_MODEL: "model" };
+    for (const size of ["12abc", "1.5", "1e6", "0", "-1", "9007199254740993"]) {
+      fs.writeFileSync(path.join(zimoHome, ".env"), "ZIMO_LLM_CONTEXT_WINDOW=" + size);
+      expect(() => loadZimoConfig({ zimoHome, env })).toThrow(/CONTEXT_WINDOW/);
+      expect(() => loadZimoConfig({ zimoHome, env: { ...env, ZIMO_LLM_CONTEXT_WINDOW: size } }))
+        .toThrow(/CONTEXT_WINDOW/);
+    }
   });
 
   it("lets config.json override stale .env routing keys while preserving shell overrides and .env secrets", () => {
@@ -516,20 +554,34 @@ describe("Interactive `zimo init` wizard & global Host resolution", () => {
       ].join("\n") + "\n",
     );
 
-    const loaded = loadZimoConfig({ zimoHome, env: {} });
-    expect(loaded.runner?.provider).toBe("magpie");
-    expect(loaded.runner?.model).toBe("codex/gpt-6.3-astra");
-    expect(loaded.runner?.baseUrl).toBe("https://relay.example.test:8445/v1");
-    expect(loaded.apiKeyConfigured).toBe(true);
-    expect(loaded.runner?.source).toBe("config");
-
-    const shellOverride = loadZimoConfig({
-      zimoHome,
-      env: { ZIMO_LLM_MODEL: "override-model" },
+    const keys = ["ZIMO_LLM_PROVIDER", "ZIMO_LLM_MODEL", "ZIMO_LLM_BASE_URL"];
+    const shell = ["mock", "override-model", "https://shell.example.test"];
+    const file = ["magpie", "codex/gpt-6.3-astra", "https://relay.example.test:8445/v1"];
+    for (let mask = 0; mask < 8; mask++) {
+      const env: NodeJS.ProcessEnv = {};
+      keys.forEach((key, i) => { if (mask & (1 << i)) env[key] = shell[i]; });
+      const loaded = loadZimoConfig({ zimoHome, env });
+      expect([loaded.runner?.provider, loaded.runner?.model, loaded.runner?.baseUrl])
+        .toEqual(keys.map((key, i) => env[key] ?? file[i]));
+      expect(loaded.apiKeyConfigured).toBe(true);
+      expect(loaded.runner?.source).toBe(mask ? "env" : "config");
+    }
+    fs.unlinkSync(path.join(zimoHome, "config.json"));
+    expect(loadZimoConfig({ zimoHome, env: {} }).runner).toMatchObject({
+      provider: "anthropic", model: "claude-sonnet-5", baseUrl: "http://stale.example.test",
     });
-    expect(shellOverride.runner?.model).toBe("override-model");
-    expect(shellOverride.runner?.provider).toBe("magpie");
-    expect(shellOverride.runner?.source).toBe("env");
+  });
+
+  it("removes only routing assignments and is idempotent", () => {
+    const home = makeTempDir("zimo-routing-");
+    const file = path.join(home, ".env");
+    for (const key of RUNNER_NON_SECRET_ENV_KEYS) {
+      const keep = "# " + key + "=comment\n" + key + "_EXTRA=yes\nZIMO_LLM_API_KEY=secret\n";
+      fs.writeFileSync(file, keep + key + "=old\n export " + key + " = stale\n");
+      expect(removeZimoEnvKeys(home, RUNNER_NON_SECRET_ENV_KEYS)).toBe(true);
+      expect(removeZimoEnvKeys(home, RUNNER_NON_SECRET_ENV_KEYS)).toBe(false);
+      expect(fs.readFileSync(file, "utf8")).toBe(keep);
+    }
   });
 
   it("cleans stale non-secret routing keys from .env during runInitWizard", async () => {
@@ -587,14 +639,17 @@ describe("Interactive `zimo init` wizard & global Host resolution", () => {
     );
 
     const loaded = loadZimoConfig({ zimoHome, env: { ZIMO_LLM_API_KEY: "dummy" } });
-    const resolved = resolveModelChoice("auto/gpt-5.6-luna", {
-      loadedConfig: loaded,
-      env: { ZIMO_LLM_API_KEY: "dummy" },
-      ccSwitchDbPath: path.join(dir, "missing.db"),
-    });
-    expect(resolved.rawRunner.provider).toBe("magpie");
-    expect(resolved.rawRunner.model).toBe("auto/gpt-5.6-luna");
-    expect(resolved.rawRunner.baseUrl).toBe("https://relay.example.test:8445/v1");
+    for (const prefix of ["auto", "nested/vendor", "gateway/team/region"]) {
+      const model = prefix + "/gpt-5.6-luna";
+      const resolved = resolveModelChoice(model, {
+        loadedConfig: loaded,
+        env: { ZIMO_LLM_API_KEY: "dummy" },
+        ccSwitchDbPath: path.join(dir, "missing.db"),
+      });
+      expect(resolved.rawRunner).toMatchObject({
+        provider: "magpie", model, baseUrl: "https://relay.example.test:8445/v1",
+      });
+    }
   });
 });
 
@@ -1056,22 +1111,29 @@ describe("Streaming Pi-TUI & bare `zimo` CLI entrypoint", () => {
         return lines.slice(lines.lastIndexOf("prompt") + 1);
       };
       type Reply = Awaited<ReturnType<typeof app.superagent.sendMessage>>;
-      let pending: string[] = [];
-      send.mockImplementationOnce(async () => {
-        delta("之前");
-        start("a");
-        delta("之间");
-        start("b");
-        end("b", true);
-        pending = replies();
-        end("a", false);
-        delta("最");
-        delta("终");
-        return { finalText: "最终完整回复" } as Reply;
-      });
-      await app.sendUserPrompt("prompt");
-      expect(pending).toEqual(["之前", "▸ read …", "之间", "✖ read (1.0s)"]);
-      expect(replies()).toEqual(["之前", "✔ read (1.0s)", "之间", "✖ read (1.0s)", "最终完整回复"]);
+      for (const order of ["abc", "acb", "bac", "bca", "cab", "cba"]) {
+        send.mockImplementationOnce(async () => {
+          for (const id of "abc") {
+            delta("before " + id);
+            start(id);
+          }
+          const finished = new Set<string>();
+          for (const id of order) {
+            end(id, id === "b");
+            finished.add(id);
+            expect(replies()).toEqual([..."abc"].flatMap(key => [
+              "before " + key,
+              !finished.has(key) ? "▸ read …" : key === "b" ? "✖ read (1.0s)" : "✔ read (1.0s)",
+            ]));
+          }
+          delta("最");
+          delta("终");
+          return { finalText: "最终完整回复" } as Reply;
+        });
+        await app.sendUserPrompt("prompt");
+        expect(replies()).toEqual(["before a", "✔ read (1.0s)", "before b", "✖ read (1.0s)",
+          "before c", "✔ read (1.0s)", "最终完整回复"]);
+      }
 
       send.mockImplementationOnce(async () => {
         delta("前言");
@@ -1131,7 +1193,7 @@ describe("Streaming Pi-TUI & bare `zimo` CLI entrypoint", () => {
         approvalId: "审批", planVersion: null, taskId: null, planPath: null, summary: null, createdAt: "",
       };
       panel.setState([worker], [approval]);
-      for (const width of [1, 4, 5, 8, 15, 26, 27, 28, 39, 100]) {
+      for (let width = 1; width <= 120; width++) {
         const rows = panel.render(width);
         expect(rows.map(visibleWidth)).toEqual(rows.map(() => width));
         if (width >= 5) expect(stripVTControlCharacters(rows[0]!)).toMatch(/^┌.*┐$/);

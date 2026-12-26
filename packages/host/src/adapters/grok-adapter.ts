@@ -1,3 +1,4 @@
+import { WorkerTransportAdapter } from "./worker-transport.js";
 import fs from "node:fs";
 import path from "node:path";
 import type {
@@ -11,10 +12,9 @@ import type {
   WorkerRunHandle,
   WorkerTransport,
 } from "@zimo/protocol";
-import { AcpRunner, probeAcpAgent } from "./acp-client.js";
+import { probeAcpAgent } from "./acp-client.js";
 import {
   extractUsageFromObject,
-  NativeCliRunner,
   resolveExecutable,
   runCommandCapture,
 } from "./process-utils.js";
@@ -134,32 +134,12 @@ export function parseGrokStreamEvent(
   };
 }
 
-export class GrokWorkerAdapter implements WorkerAdapter {
+export class GrokWorkerAdapter extends WorkerTransportAdapter implements WorkerAdapter {
   readonly name = "grok" as const;
   readonly defaultRoles: WorkerRole[] = ["researcher", "reviewer"];
 
-  private readonly preferAcp: boolean;
-  private readonly binaryOverride?: string;
-  readonly defaultModel?: string;
-  private readonly env?: NodeJS.ProcessEnv;
-  private readonly acpRunner = new AcpRunner();
-  private readonly nativeRunner = new NativeCliRunner();
-  private readonly handleTransport = new Map<string, WorkerTransport>();
-
-  private activeTransport: WorkerTransport;
-  private cachedAcpVerified: boolean | null = null;
-  private cachedVersion: string | null = null;
-
   constructor(options: GrokAdapterOptions = {}) {
-    this.preferAcp = options.preferAcp ?? true;
-    this.binaryOverride = options.binaryPath;
-    this.defaultModel = options.defaultModel;
-    this.env = options.env;
-    this.activeTransport = this.preferAcp ? "acp" : "native-cli";
-  }
-
-  get transport(): WorkerTransport {
-    return this.activeTransport;
+    super(options);
   }
 
   private resolveBinary(): string | null {
@@ -273,7 +253,6 @@ export class GrokWorkerAdapter implements WorkerAdapter {
 
     if (this.preferAcp && this.cachedAcpVerified !== false) {
       this.activeTransport = "acp";
-      this.handleTransport.set(req.dispatchId, "acp");
       const handle = await this.acpRunner.dispatch(
         {
           worker: this.name,
@@ -284,22 +263,16 @@ export class GrokWorkerAdapter implements WorkerAdapter {
         { ...req, workspace: realWorkspace },
         hooks,
       );
-      return {
-        dispatchId: handle.dispatchId,
-        pid: handle.pid,
-        done: handle.done
-          .then((res) => ({
-            ...res,
-            agentVersion: res.agentVersion ?? this.cachedVersion,
-          }))
-          .finally(() => {
-            this.handleTransport.delete(req.dispatchId);
-          }),
-      };
+      return this.track({
+        ...handle,
+        done: handle.done.then(res => ({
+          ...res,
+          agentVersion: res.agentVersion ?? this.cachedVersion,
+        })),
+      }, this.acpRunner);
     }
 
     this.activeTransport = "native-cli";
-    this.handleTransport.set(req.dispatchId, "native-cli");
     const nativeArgs = buildGrokNativeArgs(
       { ...req, workspace: realWorkspace },
       this.defaultModel,
@@ -329,29 +302,6 @@ export class GrokWorkerAdapter implements WorkerAdapter {
       hooks,
     );
 
-    return {
-      dispatchId: handle.dispatchId,
-      pid: handle.pid,
-      done: handle.done.finally(() => {
-        this.handleTransport.delete(req.dispatchId);
-      }),
-    };
-  }
-
-  async resume(
-    req: WorkerDispatchRequest & { nativeSessionId: string },
-    hooks: WorkerHooks,
-  ): Promise<WorkerRunHandle> {
-    return this.dispatch(req, hooks);
-  }
-
-  async cancel(handle: WorkerRunHandle, gracePeriodMs?: number): Promise<void> {
-    const transport =
-      this.handleTransport.get(handle.dispatchId) ?? this.activeTransport;
-    if (transport === "acp") {
-      await this.acpRunner.cancel(handle, gracePeriodMs);
-    } else {
-      await this.nativeRunner.cancel(handle, gracePeriodMs);
-    }
+    return this.track(handle, this.nativeRunner);
   }
 }

@@ -165,6 +165,10 @@ const TERMINAL_EXECUTION_STATUSES: ReadonlySet<ExecutionStatus> = new Set([
 const MAX_STDERR_LINES = 200;
 export const DEFAULT_WAIT_GRACE_BUFFER_MS = 15_000;
 
+export function dispatchWaitMs(timeoutMs = DEFAULT_DISPATCH_TIMEOUT_MS): number {
+  return timeoutMs + DEFAULT_WAIT_GRACE_BUFFER_MS;
+}
+
 export function isHarmlessHostStderrLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed) {

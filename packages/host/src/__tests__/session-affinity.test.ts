@@ -28,8 +28,13 @@ it("isolates sessions, serializes dispatch, deduplicates L0 and falls back once"
     const session = host.db.getSession(first.sessionId)!;
     const target = { ...session, workspace, supportsResume: true };
     expect(selectReusableSession([session], target).session).toBe(session);
-    for (const key of ["taskId", "mode", "role", "model", "worker", "workspace", "transport"]) {
-      expect(selectReusableSession([session], { ...target, [key]: "different" }).session).toBeNull();
+    const keys = ["taskId", "mode", "role", "model", "worker", "workspace", "transport"];
+    for (let mask = 0; mask < 2 ** keys.length; mask++) {
+      const candidate = { ...target };
+      keys.forEach((key, i) => {
+        if (mask & (1 << i)) Object.assign(candidate, { [key]: "different" });
+      });
+      expect(selectReusableSession([session], candidate).session).toBe(mask ? null : session);
     }
     const before = host.memoryStore.getBrief({ schemaVersion, scopeType: "workspace", scopeId: workspace,
       includeGlobalRules: true, maxChars: 1200, includeRecentEntries: false });
@@ -67,11 +72,21 @@ it("isolates sessions, serializes dispatch, deduplicates L0 and falls back once"
   }
 });
 
-it("does not count a reset as fresh usage", () => {
+it("conserves cumulative counters and never charges a reset or missing baseline", () => {
   const base = createUnavailableUsage("none");
-  const delta = executionDelta({ ...base, inputTokens: 1 }, { ...base, inputTokens: 10 }, base, true);
-  expect(delta.inputTokens).toBeNull();
-  expect(delta.reason).toContain("reset");
+  for (const key of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheCreationTokens",
+    "cacheTokens", "reasoningTokens", "costUsd"] as const) {
+    for (const previous of [null, 0, 1, 100]) {
+      for (const current of [0, 1, 100]) {
+        const now = { ...base, [key]: current };
+        const prior = { ...base, [key]: previous };
+        const delta = executionDelta(now, prior, base, true);
+        expect(delta[key]).toBe(previous === null || previous > current ? null : current - previous);
+        expect(executionDelta(now, prior, base, false)[key]).toBe(current);
+        expect(executionDelta(now, prior, { ...base, [key]: 9 }, true)[key]).toBe(9);
+      }
+    }
+  }
 });
 
 it("never turns opaque cache totals into cache reads", () => {

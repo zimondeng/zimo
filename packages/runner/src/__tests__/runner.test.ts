@@ -1,9 +1,11 @@
+import { dispatchWaitMs, DEFAULT_WAIT_GRACE_BUFFER_MS } from "../rpc/host-client.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  DEFAULT_DISPATCH_TIMEOUT_MS,
   CLI_ONLY_RPC_METHODS,
   RUNNER_TOOL_METHODS,
   SCHEMA_VERSION,
@@ -1010,6 +1012,13 @@ describe("Real PiRunner (pi-agent-core Agent) E2E against stdio Host", () => {
 });
 
 describe("zimo CLI (doctor, direct plan-then-code + approve + continue, trace)", () => {
+  it("adds exactly one grace period to every dispatch deadline", () => {
+    for (const timeout of [undefined, 1, 999, 1000, 60_000, 3_600_000]) {
+      expect(dispatchWaitMs(timeout) - (timeout ?? DEFAULT_DISPATCH_TIMEOUT_MS))
+        .toBe(DEFAULT_WAIT_GRACE_BUFFER_MS);
+    }
+  });
+
   it("runs zimo doctor with masked API key, direct AGY plan -> WAITING_USER -> approve -> Codex execute, and zimo trace", async () => {
     const tmp = createTempDir("zimo-cli-");
     const scriptPath = createFakeHostScript(tmp);
@@ -1380,32 +1389,21 @@ describe("zimo CLI (doctor, direct plan-then-code + approve + continue, trace)",
       "utf8",
     );
 
-    const loadedFromDotEnv = loadZimoConfig({ zimoHome, env: {} });
-    expect(loadedFromDotEnv.envFileExists).toBe(true);
-    expect(loadedFromDotEnv.apiKeyConfigured).toBe(true);
-    expect(JSON.stringify(loadedFromDotEnv)).not.toContain(secretFromFile);
-    expect(
-      resolveRunnerApiKey(
-        loadedFromDotEnv.runner,
-        resolveEffectiveZimoEnv(zimoHome, {}).effectiveEnv,
-      ),
-    ).toBe(secretFromFile);
-
-    const redacted = redactConfigForDisplay(loadedFromDotEnv);
-    expect(JSON.stringify(redacted)).not.toContain(secretFromFile);
-
-    // Shell env must override .env
-    const loadedWithShell = loadZimoConfig({
-      zimoHome,
-      env: { MY_GATEWAY_KEY: secretFromShell },
-    });
-    expect(
-      resolveRunnerApiKey(
-        loadedWithShell.runner,
-        resolveEffectiveZimoEnv(zimoHome, { MY_GATEWAY_KEY: secretFromShell })
-          .effectiveEnv,
-      ),
-    ).toBe(secretFromShell);
+    for (const value of [undefined, secretFromShell]) {
+      const env = { MY_GATEWAY_KEY: value };
+      const config = loadZimoConfig({ zimoHome, env });
+      const expected = value ?? secretFromFile;
+      expect(config.envFileExists).toBe(true);
+      expect(config.apiKeyConfigured).toBe(true);
+      for (const view of [config, redactConfigForDisplay(config)]) {
+        expect(JSON.stringify(view)).not.toContain(secretFromFile);
+        expect(JSON.stringify(view)).not.toContain(secretFromShell);
+      }
+      const effective = resolveEffectiveZimoEnv(zimoHome, env).effectiveEnv;
+      expect(resolveRunnerApiKey(config.runner, effective)).toBe(expected);
+      const runner = new PiRunner({ hostClient: new HostClient(), config, env });
+      expect(await runner["agent"].getApiKey?.("openai")).toBe(expected);
+    }
   });
 
   it("supports --workflow parallel --plan-file and --prompt-file in direct CLI", async () => {

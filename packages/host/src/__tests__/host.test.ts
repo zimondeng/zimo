@@ -705,6 +705,49 @@ describe("HostService core control plane", () => {
     expect(errorEvents.every((e) => e.status === "UNKNOWN")).toBe(true);
   });
 
+  it("flushes progress exactly once before terminal events across chunk and shutdown boundaries", async () => {
+    for (const size of [1, 511, 512, 513, 4095, 4096, 4097]) {
+      const chunks = ["start", "文".repeat(size), "end"];
+      const { host, zimoHome, workspace } = setupEnv({
+        grok: { shouldTimeout: true, progressChunks: chunks },
+      });
+      const schemaVersion = SCHEMA_VERSION;
+      const { taskId, runId } = await host.createTask({ schemaVersion, goal: "flush", workspace });
+      const { dispatchId } = await host.dispatchTask({
+        schemaVersion, taskId, workspace, worker: "grok", role: "researcher", mode: "read-only",
+        prompt: "flush", idempotencyKey: "flush",
+      });
+      if (size % 2) await host.cancelTask({ schemaVersion, taskId, dispatchId });
+      await host.close();
+      const events = readTraceFile(zimoHome, runId).filter(e => e.dispatchId === dispatchId);
+      const finished = events.filter(e => e.eventType === "worker.finished");
+      expect(finished).toHaveLength(1);
+      expect(finished[0]?.status).toBe("CANCELLED");
+      const progress = events.filter(e => e.eventType === "worker.progress" && e.source === "worker");
+      expect(progress.map(e => e.payload?.chunk).join("")).toBe(chunks.join(""));
+      expect(events.indexOf(progress.at(-1)!)).toBeLessThan(events.indexOf(finished[0]!));
+    }
+  });
+
+  it("prioritizes timeout over cancellation and emits a single terminal event", async () => {
+    for (const timedOut of [false, true]) for (const cancelled of [false, true]) {
+      const { host, workspace, zimoHome } = setupEnv({
+        grok: { handler: async () => ({ timedOut, cancelled }) },
+      });
+      const schemaVersion = SCHEMA_VERSION;
+      const { runId, taskId } = await host.createTask({ schemaVersion, workspace, goal: "race" });
+      const { dispatchId } = await host.dispatchTask({
+        schemaVersion, taskId, workspace, idempotencyKey: "race", prompt: "run",
+        worker: "grok", role: "researcher", mode: "read-only",
+      });
+      await host.waitForAllActive();
+      const expected = timedOut ? "FAILED" : cancelled ? "CANCELLED" : "SUCCEEDED";
+      const events = readTraceFile(zimoHome, runId).filter(e => e.eventType === "worker.finished");
+      expect(events.map(e => e.status)).toEqual([expected]);
+      expect(host.db.getExecution(dispatchId)?.status).toBe(expected);
+    }
+  });
+
   it("handles execution timeout and explicit cancel_task cleanly", async () => {
     const { host, zimoHome, workspace } = setupEnv({
       grok: {
