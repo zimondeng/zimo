@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -415,6 +416,63 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
 
     const exitCode = await runnerHost.close();
     expect(exitCode).toBe(0);
+  });
+
+  it("validates memory provenance, paging, expiry and brief invalidation", async () => {
+    const { zimoHome, workspace } = createDirs();
+    const client = new TestStdioClient(["--zimo-home", zimoHome, "--allowed-workspace", workspace, "--mock-workers"]);
+    clients.push(client);
+    const schemaVersion = SCHEMA_VERSION;
+    const { taskId } = RPC_METHOD_SCHEMAS.create_task.result.parse(
+      await client.call("create_task", { schemaVersion, workspace, goal: "工具 " + "🧪".repeat(200) }),
+    );
+    const note = { schemaVersion, scopeType: "workspace", scopeId: workspace, slug: "tests", category: "rule",
+      title: "检查", body: "先运行测试", taskId };
+    expect(await client.callRaw("memory_upsert_note", { ...note, sourceEntryIds: ["missing"] })).toHaveProperty("error");
+    const created = RPC_METHOD_SCHEMAS.memory_upsert_note.result.parse(await client.call("memory_upsert_note", {
+      ...note, manualSource: { title: "manual", content: "source" },
+    }));
+    const { sourceEntryIds } = created.note;
+    expect(created.created).toBe(true);
+    const page = RPC_METHOD_SCHEMAS.memory_read.result.parse(
+      await client.call("memory_read", { schemaVersion, taskId, order: "asc", maxChars: 257 }),
+    );
+    expect(page).toMatchObject({ totalMatched: 2, truncated: true, nextFromSeq: 2 });
+    expect(page.entries[0]!.content.length).toBe(257);
+    expect(await client.call("memory_read", { schemaVersion, fromSeq: page.nextFromSeq }))
+      .toMatchObject({ entries: [{ entryId: sourceEntryIds[0], kind: "manual.note" }] });
+    const profile = { schemaVersion, key: "preference" };
+    await client.call("memory_profile", { ...profile, action: "set", value: "old", expiresAt: "2020-01-01T00:00:00Z" });
+    expect(await client.call("memory_profile", { ...profile, action: "get" })).toMatchObject({ profile: null });
+    expect(RPC_METHOD_SCHEMAS.memory_profile.result.parse(await client.call("memory_profile", {
+      ...profile, action: "set", value: "zh", sourceEntryIds,
+    }))).toMatchObject({ profile: { value: "zh" } });
+    const brief = async () => RPC_METHOD_SCHEMAS.memory_get_brief.result.parse(await client.call("memory_get_brief", {
+      schemaVersion, scopeType: "workspace", scopeId: workspace,
+    }));
+    expect(await brief()).toMatchObject({ cacheHit: false, profileCount: 1, noteCount: 1 });
+    expect(await brief()).toMatchObject({ cacheHit: true });
+    expect(await client.call("memory_upsert_note", { ...note, sourceEntryIds, body: "更新规则" }))
+      .toMatchObject({ created: false, note: { version: 2 } });
+    expect(await brief()).toMatchObject({ cacheHit: false, contentMd: expect.stringContaining("更新规则") });
+    for (const query of ["更新", "更新规则", "检查 规则"]) {
+      expect(RPC_METHOD_SCHEMAS.memory_search.result.parse(await client.call("memory_search", {
+        schemaVersion, query, categories: ["rule"], workspace,
+      }))).toMatchObject({ hits: [{ layer: "l1", id: created.note.noteId, sourceEntryIds }] });
+    }
+    const db = new DatabaseSync(path.join(zimoHome, "state.sqlite"));
+    try {
+      db.prepare("DELETE FROM memory_entries WHERE kind='task.created' AND task_id=?").run(taskId);
+    } finally {
+      db.close();
+    }
+    const backfill = async (dryRun: boolean) => RPC_METHOD_SCHEMAS.memory_backfill.result.parse(
+      await client.call("memory_backfill", { schemaVersion, dryRun }),
+    );
+    expect(await backfill(true)).toMatchObject({ inserted: 1, byKind: { "task.created": 1 } });
+    expect(await backfill(false)).toMatchObject({ inserted: 1 });
+    expect(await backfill(false)).toMatchObject({ inserted: 0, skipped: 1 });
+    expect(await client.call("memory_profile", { ...profile, action: "delete" })).toMatchObject({ deleted: true });
   });
 
   it.runIf(rustHost)("shares state across TS, Rust and TS without replaying a write", async () => {

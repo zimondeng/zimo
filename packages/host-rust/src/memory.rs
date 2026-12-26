@@ -8,7 +8,60 @@ use rusqlite::{
 };
 use std::time::{Duration, Instant};
 
+pub fn clip(s: &str, mut limit: usize) -> &str {
+    if s.len() <= limit {
+        return s;
+    }
+    for (i, c) in s.char_indices() {
+        if c.len_utf16() > limit {
+            return &s[..i];
+        }
+        limit -= c.len_utf16()
+    }
+    s
+}
+
 impl Host {
+    pub fn memory_read(&self, p: &Value) -> Result<Value> {
+        let order = match p["order"].as_str() {
+            Some("asc") => "ASC",
+            None if p.get("fromSeq").or(p.get("toSeq")).is_some() => "ASC",
+            _ => "DESC",
+        };
+        let limit = p["limit"].as_i64().unwrap_or(20);
+        let mut remaining = p["maxChars"].as_u64().unwrap_or(32768) as usize;
+        let rows=self.rows(&format!("SELECT *,count(*) OVER() total FROM memory_entries WHERE
+             (?1 IS NULL OR entry_id=?1) AND (?2 IS NULL OR entry_id IN (SELECT value FROM json_each(?2)))
+             AND (?3 IS NULL OR run_id=?3) AND (?4 IS NULL OR task_id=?4) AND (?5 IS NULL OR dispatch_id=?5)
+             AND (?6 IS NULL OR session_id=?6) AND (?7 IS NULL OR workspace=?7) AND (?8 IS NULL OR worker=?8)
+             AND (?9 IS NULL OR kind=?9) AND (?10 IS NULL OR seq>=?10) AND (?11 IS NULL OR seq<=?11)
+             ORDER BY seq {order} LIMIT ?12"),
+             params![p["entryId"].as_str(),p.get("entryIds"),p["runId"].as_str(),p["taskId"].as_str(),p["dispatchId"].as_str(),p["sessionId"].as_str(),p["workspace"].as_str(),p["worker"].as_str(),p["kind"].as_str(),p["fromSeq"].as_i64(),p["toSeq"].as_i64(),limit+1])?;
+        let total = rows.first().and_then(|r| r["total"].as_u64()).unwrap_or(0);
+        let mut entries = vec![];
+        let mut next = Value::Null;
+        let mut clipped = false;
+        for mut row in rows {
+            row.as_object_mut().unwrap().remove("total");
+            let body = row["content"]
+                .as_str()
+                .ok_or_else(|| invalid("Invalid memory entry"))?;
+            let len = body.encode_utf16().count();
+            if !entries.is_empty() && (len > remaining || entries.len() == limit as usize) {
+                next = row["seq"].clone();
+                break;
+            }
+            if len > remaining {
+                row["content"] = json!(clip(body, remaining));
+                clipped = true;
+            }
+            remaining = remaining.saturating_sub(len);
+            entries.push(row);
+        }
+        Ok(
+            json!({"totalMatched":total,"entries":entries,"nextFromSeq":next,"truncated":clipped||entries.len()<total as usize}),
+        )
+    }
     pub fn remember(
         &self,
         ctx: &Value,
@@ -23,8 +76,16 @@ impl Host {
         for v in [&mut title, &mut content, &mut meta] {
             storage::redact(v, 0)
         }
+        let content = content.as_str().unwrap();
+        if content.encode_utf16().count() > 65536 {
+            meta["originalChars"] = json!(body.encode_utf16().count());
+            if meta["artifactLocator"].is_null() {
+                meta["artifactLocator"] = json!(source)
+            }
+        }
+        let key = if kind == "event.error" { "event" } else { kind };
         self.db.execute("INSERT INTO memory_entries(entry_id,idempotency_key,source_ref,run_id,task_id,dispatch_id,session_id,worker,role,workspace,kind,title,content,metadata_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(idempotency_key) DO NOTHING",
-            params![id("mem"),format!("l2:{kind}:{source}"),source,ctx["runId"].as_str(),ctx["taskId"].as_str(),ctx["dispatchId"].as_str(),ctx["sessionId"].as_str(),ctx["worker"].as_str(),ctx["role"].as_str(),ctx["workspace"].as_str(),kind,title.as_str().unwrap().chars().take(256).collect::<String>(),content.as_str(),meta,now()])?;
+            params![id("mem"),format!("l2:{key}:{source}"),source,ctx["runId"].as_str(),ctx["taskId"].as_str(),ctx["dispatchId"].as_str(),ctx["sessionId"].as_str(),ctx["worker"].as_str(),ctx["role"].as_str(),ctx["workspace"].as_str(),kind,clip(title.as_str().unwrap(),256),clip(content,65536),meta,ctx["entryTime"].as_str().map(String::from).unwrap_or_else(now)])?;
         Ok(())
     }
     pub fn memory_stats(&self) -> Result<Value> {
@@ -49,21 +110,135 @@ impl Host {
         Ok(stats)
     }
     pub fn search(&self, p: &Value) -> Result<Value> {
-        let query = p["query"].as_str().unwrap().trim();
+        let query = p["query"]
+            .as_str()
+            .ok_or_else(|| invalid("Missing query"))?;
+        let terms = query.split_whitespace().collect::<Vec<_>>();
         let limit = p["limit"].as_i64().unwrap_or(20);
-        let hits=self.rows("WITH matches AS (
-            SELECT 'l2' layer,entry_id id,seq,title,substr(content,1,320) snippet,kind,NULL category,NULL scope_type,NULL scope_id,workspace,run_id,task_id,worker,created_at FROM memory_entries
-            WHERE ?2!='l1' AND (?3 IS NULL OR worker=?3) AND (?4 IS NULL OR kind IN (SELECT value FROM json_each(?4))) AND (?5 IS NULL OR workspace=?5)
-            AND (instr(lower(title),lower(?1)) OR instr(lower(content),lower(?1)))
-            UNION ALL
-            SELECT 'l1',note_id,seq,title,substr(body,1,320),NULL,category,scope_type,scope_id,NULL,run_id,task_id,NULL,created_at FROM memory_notes
-            WHERE ?2!='l2' AND status=?6 AND (?7 IS NULL OR category IN (SELECT value FROM json_each(?7))) AND (?5 IS NULL OR (scope_type='workspace' AND scope_id=?5))
-            AND (instr(lower(title),lower(?1)) OR instr(lower(body),lower(?1)) OR instr(lower(tags_json),lower(?1))))
-            SELECT *,0 score,'like' match_source,count(*) OVER() total FROM matches WHERE (?8 IS NULL OR run_id=?8) AND (?9 IS NULL OR task_id=?9) AND (?10 IS NULL OR created_at>=?10) ORDER BY created_at DESC,seq DESC LIMIT ?11",
-            params![query,p["layer"].as_str().unwrap_or("all"),p["worker"].as_str(),p.get("kinds"),p["workspace"].as_str(),p["status"].as_str().unwrap_or("active"),p.get("categories"),p["runId"].as_str(),p["taskId"].as_str(),p["since"].as_str(),limit])?;
-        Ok(
-            json!({"query":query,"hits":hits,"totalMatched":hits.first().map_or(0,|v|v["total"].as_i64().unwrap_or(0)),"engine":"like"}),
-        )
+        let mut hits = vec![];
+        let mut total = 0;
+        let mut engine = "like";
+        let fts = terms
+            .iter()
+            .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let use_fts = !terms.is_empty()
+            && terms.iter().all(|s| s.chars().count() >= 3)
+            && !query.contains('\0');
+        for fulltext in [use_fts, false] {
+            for (notes, table, body) in [
+                (false, "memory_entries", "content"),
+                (true, "memory_notes", "body"),
+            ] {
+                if (notes
+                    && (p["layer"] == "l2"
+                        || p.get("worker").is_some()
+                        || p["kinds"].as_array().is_some_and(|a| !a.is_empty())))
+                    || (!notes
+                        && (p["layer"] == "l1"
+                            || p["categories"].as_array().is_some_and(|a| !a.is_empty())))
+                {
+                    continue;
+                }
+                let (fields, filters, order, layer) = if notes {
+                    ("note_id id,category,scope_type,scope_id,source_entry_ids_json",
+                    "status=?4 AND (?5 IS NULL OR category IN (SELECT value FROM json_each(?5)))
+                    AND (?3 IS NULL OR (scope_type='workspace' AND scope_id=?3)) AND (?6 IS NULL OR updated_at>=?6)
+                    AND (status!='active' OR EXISTS(SELECT 1 FROM json_each(source_entry_ids_json) JOIN memory_entries ON entry_id=value))",
+                    "version DESC,updated_at DESC,","l1")
+                } else {
+                    ("entry_id id,kind,workspace,worker",
+                    "(?4 IS NULL OR worker=?4) AND (?5 IS NULL OR kind IN (SELECT value FROM json_each(?5)))
+                    AND (?3 IS NULL OR workspace=?3) AND (?6 IS NULL OR created_at>=?6)","","l2")
+                };
+                let (join, priority, pattern) = if fulltext
+                    && self
+                        .db
+                        .table_exists(None, format!("{table}_fts_u61").as_str())?
+                {
+                    engine = "fts5_u61";
+                    let mut branches = format!(
+                        "SELECT rowid rid,1 priority FROM {table}_fts_u61 WHERE {table}_fts_u61 MATCH ?7"
+                    );
+                    if self
+                        .db
+                        .table_exists(None, format!("{table}_fts_tri").as_str())?
+                    {
+                        engine = "fts5_dual";
+                        branches += &format!(
+                            " UNION ALL SELECT rowid rid,2 priority FROM {table}_fts_tri WHERE {table}_fts_tri MATCH ?7"
+                        );
+                    }
+                    (
+                        format!(
+                            "JOIN (SELECT rid,min(priority) priority FROM ({branches}) GROUP BY rid) ON seq=rid WHERE"
+                        ),
+                        "priority",
+                        fts.clone(),
+                    )
+                } else {
+                    let tags = if notes {
+                        " AND instr(lower(tags_json),lower(value))=0"
+                    } else {
+                        ""
+                    };
+                    (
+                        format!(
+                            "WHERE NOT EXISTS(SELECT 1 FROM json_each(?7) WHERE instr(lower(title),lower(value))=0 AND instr(lower({body}),lower(value))=0{tags}) AND"
+                        ),
+                        "3",
+                        json!(terms).to_string(),
+                    )
+                };
+                let sql = format!(
+                    "SELECT {fields},seq,title,substr({body},1,320) snippet,run_id,task_id,created_at,{priority} AS priority,count(*) OVER() total FROM {table} {join} (?1 IS NULL OR run_id=?1) AND (?2 IS NULL OR task_id=?2) AND {filters} ORDER BY priority,{order}seq DESC LIMIT ?8"
+                );
+                let rows = self.rows(
+                    &sql,
+                    params![
+                        p["runId"].as_str(),
+                        p["taskId"].as_str(),
+                        p["workspace"].as_str(),
+                        if notes {
+                            Some(p["status"].as_str().unwrap_or("active"))
+                        } else {
+                            p["worker"].as_str()
+                        },
+                        p.get(if notes { "categories" } else { "kinds" }),
+                        p["since"].as_str(),
+                        pattern,
+                        limit
+                    ],
+                )?;
+                total += rows.first().and_then(|r| r["total"].as_i64()).unwrap_or(0);
+                for mut hit in rows {
+                    let priority = hit["priority"].as_i64().unwrap_or(3);
+                    hit["matchSource"] = json!(match priority {
+                        1 => "fts_u61",
+                        2 => "fts_tri",
+                        _ => "like",
+                    });
+                    hit["score"] = json!(4 - priority);
+                    hit["layer"] = json!(layer);
+                    hit.as_object_mut().unwrap().remove("total");
+                    hit.as_object_mut().unwrap().remove("priority");
+                    hits.push(hit);
+                }
+            }
+            if !hits.is_empty()
+                || !fulltext
+                || !query
+                    .chars()
+                    .any(|c| !c.is_alphanumeric() && !c.is_whitespace())
+            {
+                break;
+            }
+            engine = "like";
+        }
+        hits.sort_by_key(|h| std::cmp::Reverse(h["score"].as_i64()));
+        hits.truncate(limit as usize);
+        Ok(json!({"engine":engine,"hits":hits,"query":query,"totalMatched":total}))
     }
     pub fn sql(&self, p: &Value) -> Result<Value> {
         let start = Instant::now();

@@ -1,5 +1,7 @@
 mod acceptance;
+mod backfill;
 mod memory;
+mod notes;
 mod process;
 mod recovery;
 mod storage;
@@ -215,6 +217,11 @@ impl Host {
             "request_approval" => self.request_approval(p),
             "decide_approval" => self.decide_approval(p),
             "memory_stats" => self.memory_stats(),
+            "memory_profile" => self.profile(p),
+            "memory_get_brief" => self.brief(p),
+            "memory_upsert_note" => self.upsert_note(p),
+            "memory_read" => self.memory_read(p),
+            "memory_backfill" => self.backfill(p),
             "memory_search" => self.search(p),
             "memory_query_sql" => self.sql(p),
             _ => Err(unsupported("Method not yet available in native Host")),

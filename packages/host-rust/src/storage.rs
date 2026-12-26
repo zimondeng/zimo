@@ -193,7 +193,7 @@ impl Host {
         self.db.execute("INSERT INTO artifacts(artifact_id,run_id,task_id,kind,version,locator,sha256,producer,size_bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",params![art,text(task,"runId")?,text(task,"taskId")?,kind,version,captured.path.to_str(),captured.sha,producer,captured.size,now()])?;
         self.one("SELECT * FROM artifacts WHERE artifact_id=?", [art])
     }
-    pub fn verify(&self, art: &Value, mut output: impl Write) -> Result<()> {
+    fn artifact_file(&self, art: &Value) -> Result<fs::File> {
         let path = Path::new(text(art, "locator")?);
         let mut parts = vec!["artifacts", text(art, "runId")?, text(art, "taskId")?];
         if let Some((_, dispatch)) = text(art, "producer")?.split_once(':') {
@@ -203,7 +203,22 @@ impl Host {
         if path.parent() != Some(&dir) || dunce::canonicalize(path)? != path {
             return Err(invalid("Unexpected artifact path"));
         }
-        let mut file = fs::File::open(path)?;
+        let file = fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(invalid("Expected regular file"));
+        }
+        Ok(file)
+    }
+    pub fn preview(&self, art: &Value, limit: u64) -> Result<String> {
+        use io::Read;
+        let mut bytes = vec![];
+        self.artifact_file(art)?
+            .take(limit)
+            .read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+    pub fn verify(&self, art: &Value, mut output: impl Write) -> Result<()> {
+        let mut file = self.artifact_file(art)?;
         let mut hash = Sha256::new();
         let mut buf = [0; 64 * 1024];
         loop {
