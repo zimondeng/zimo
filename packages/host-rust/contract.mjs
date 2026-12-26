@@ -7,6 +7,7 @@ import { initializeHostSchema, HOST_SQLITE_PRAGMAS } from "../host/dist/db/schem
 import { ALLOWED_MEMORY_SQL_TABLES } from "../host/dist/memory/sql-sandbox.js";
 import { createMockWorkerAdapters } from "../host/dist/adapters/mock-adapter.js";
 import { createDefaultWorkerAdapterList } from "../host/dist/adapters/registry.js";
+import { WORKER_TOKEN_OPTIMIZER_META } from "../host/dist/telemetry/token-optimizer.js";
 import { buildCodexNativeExecArgs } from "../host/dist/adapters/codex-adapter.js";
 import { buildClaudeNativeArgs } from "../host/dist/adapters/claude-adapter.js";
 import { buildAgyNativeArgs } from "../host/dist/adapters/agy-adapter.js";
@@ -33,7 +34,7 @@ const params = Object.fromEntries(Object.entries(RPC_METHOD_SCHEMAS).map(([metho
   [method, z.toJSONSchema(rule.params, { io: "input" })]));
 writeFileSync(join(out, "contract.json"), JSON.stringify({
   version: SCHEMA_VERSION, privileged: CLI_ONLY_RPC_METHODS, errors: RPC_ERROR_NUMERIC_CODES,
-  tables: ALLOWED_MEMORY_SQL_TABLES, params, native,
+  tables: ALLOWED_MEMORY_SQL_TABLES, params, native, telemetry: WORKER_TOKEN_OPTIMIZER_META,
   config: z.toJSONSchema(ZimoConfigSchema, { io: "input" }),
   mocks: await Promise.all(createMockWorkerAdapters().map(adapter => adapter.probe())),
 }));

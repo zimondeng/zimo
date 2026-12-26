@@ -75,7 +75,10 @@ impl Outcome {
         let input = u["input_tokens"].as_u64();
         let output = u["output_tokens"].as_u64();
         if input.is_some() || output.is_some() {
-            self.usage = json!({"inputTokens":input,"outputTokens":output,"cacheTokens":u["cached_input_tokens"].as_u64().or(u["cache_read_input_tokens"].as_u64()),"costUsd":v["total_cost_usd"].as_f64().filter(|v|*v>=0.),"source":"worker_cli","reason":null});
+            let read = u["cached_input_tokens"]
+                .as_u64()
+                .or(u["cache_read_input_tokens"].as_u64());
+            self.usage = json!({"inputTokens":input,"outputTokens":output,"cacheTokens":read,"cacheReadTokens":read,"cacheCreationTokens":u["cache_creation_input_tokens"].as_u64(),"reasoningTokens":u["reasoning_output_tokens"].as_u64(),"usageScope":"execution_delta","costUsd":v["total_cost_usd"].as_f64().filter(|v|*v>=0.),"source":"worker_cli","reason":null});
         }
     }
 }

@@ -6,6 +6,7 @@ mod process;
 mod recovery;
 mod storage;
 mod tasks;
+mod usage;
 mod worker;
 
 use chrono::{SecondsFormat, Utc};
@@ -208,6 +209,7 @@ impl Host {
             "list_workers" => Ok(self.workers()),
             "cancel_task" => self.cancel(p),
             "recovery_status" => self.recovery_status(),
+            "usage_summary" => self.usage_summary(p),
             "create_task" => self.create_task(p),
             "query_task" => self.query_task(p),
             "dispatch_task" => self.dispatch(p, false),

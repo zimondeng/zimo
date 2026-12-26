@@ -375,6 +375,10 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     expect(result.usage.outputTokens).toBeNull();
     expect(result.usage.costUsd).toBeNull();
     expect(result.usage.source).toBe("unavailable");
+    const usage = RPC_METHOD_SCHEMAS.usage_summary.result.parse(
+      await runnerHost.call("usage_summary", { schemaVersion, taskId: created.taskId }),
+    );
+    expect(usage.totals).toMatchObject({ executions: 1, withCost: 0, inputTokens: null, costUsd: null });
 
     // 4. complete_task enforces verified evidence over stdio before DONE / Run COMPLETED
     const incomplete = RPC_METHOD_SCHEMAS.complete_task.result.parse(
@@ -589,7 +593,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
         process.stderr.write("x".repeat(256 * 1024));
         console.log(JSON.stringify({ type: "thread.started", thread_id: "session-1" }));
         console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "完成" } }));
-        console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 22, output_tokens: 3 } }));
+        console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 22, cached_input_tokens: 11, output_tokens: 3 } }));
       } else if (prompt === "fail") {
         process.exitCode = 7;
       } else {
@@ -627,6 +631,18 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     });
     expect(client.events.find(e => e.dispatchId === ok.dispatchId && e.eventType === "worker.progress"))
       .toMatchObject({ source: "worker", payload: { chunk: "完成" } });
+    const usage = RPC_METHOD_SCHEMAS.usage_summary.result.parse(
+      await client.call("usage_summary", { schemaVersion, taskId: ok.taskId }),
+    );
+    expect(usage.totals).toMatchObject({ executions: 1, normalizedTotalInputTokens: 22, uncachedInputTokens: 11,
+      cacheHitRate: 0.5, costUsd: null });
+    const ts = new TestStdioClient(["--zimo-home", zimoHome, "--mock-workers"], "");
+    clients.push(ts);
+    const comparison = RPC_METHOD_SCHEMAS.usage_summary.result.parse(
+      await ts.call("usage_summary", { schemaVersion, taskId: ok.taskId }),
+    );
+    expect(usage.totals).toEqual(comparison.totals);
+    expect(usage.byWorker).toEqual(comparison.byWorker);
     expect(await client.call("complete_task", { schemaVersion, taskId: ok.taskId,
       checks: [{ criterion: "large stderr", passed: true, evidenceArtifactId: success.stderrRef!.artifactId }],
     })).toMatchObject({ completed: true });

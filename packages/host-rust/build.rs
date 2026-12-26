@@ -7,6 +7,7 @@ fn main() {
         "../host/dist/db",
         "../host/dist/memory/sql-sandbox.js",
         "../host/dist/adapters",
+        "../host/dist/telemetry/token-optimizer.js",
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
