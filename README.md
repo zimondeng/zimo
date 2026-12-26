@@ -61,6 +61,8 @@ Running bare `zimo` opens the streaming `@earendil-works/pi-tui` interface (`--p
 
 See [docs/superagent-runner.md](docs/superagent-runner.md) for architecture details and non-interactive CLI flags.
 
+The [performance and Rust adoption proposal](docs/performance-and-rust-spec.md) defines measurement criteria, compatibility checks, and rollback conditions.
+
 The [open-source reuse guide](docs/open-source-reuse.md) lists tools, licenses, and integration constraints by module.
 
 See the [autonomous delivery roadmap](docs/p1-implementation-checklist.md) for priorities and acceptance criteria, and the [GitHub implementation guide](docs/p1-implementation-checklist.md#github-实现与复用决策) for reusable components and upstream tests.
