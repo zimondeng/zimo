@@ -98,7 +98,7 @@ pnpm --filter @zimo/evals exec vitest run --config vitest.evals.config.ts src/ev
 
 本轮通过构建、类型检查、244 项测试和 68 项离线评测。默认资源基准 10 个冒烟组合通过。`negative-paths` 验证取消和超时后真实 Node 子进程被回收，第 7.3 节另测 Host 崩溃时的受控 Node 进程树。未运行付费评测。
 
-**保留 TS 默认入口。** 第 7.9 节四路 mock 负载的控制面峰值内存达到目标。上述离线评测直接调用 TS Host 的场景仍需通过 Rust 进程边界复跑，不能计入 Rust Q1 通过数。
+**保留 TS 默认入口。** 第 7.9 节四路 mock 负载的控制面峰值内存达到目标。`pnpm test:rust` 会编译 Rust 二进制，运行 stdio 契约、`negative-paths` 和 `security-adversarial`。两套评测通过 HostClient 调用 Rust，覆盖拒绝、过期版本和已消费审批、真实子进程失败、超时与取消、ACP 权限决定和文件访问。其余直接调用 TS Host 的场景仍需通过 Rust 进程边界复跑，尤其是 `autonomous-delivery` 和 `worker-scenarios`。
 
 ## 7. 下一位 Agent 的执行顺序
 
@@ -303,7 +303,9 @@ R0.1 两组使用相同 Host。显式网关按协议加载适配器，延迟加�
 
 候选实现位于 [packages/host-rust](../packages/host-rust)。需要 Rust 2024 工具链与已安装的工作区依赖。构建时从协议和 Host 导出校验规则、SQLite 表结构、索引与触发器。运行时使用原生 stdio 和 SQLite。开发测试使用临时目录，旧库先用 TS Host 升级。生产入口仍使用 TS，不在写入后自动重试。
 
-共享契约覆盖 mock 派发、计划审批、验收及结果读取。跨实现回归覆盖 TS 建任务、Rust 审批派发、TS 去重与读取。原生 CLI 路径使用构建期导出的参数模板。Windows 本地测试程序覆盖并发、双管道、超时、取消进程树、Host 强制退出、跨进程恢复、会话隔离及任务预算。中断执行记为 UNKNOWN，不自动重试。记忆已支持分页、FTS、笔记、摘要缓存和历史回填，用量汇总已有 TS 对照。尚需核对中文检索排序、ACP 用量、真实厂商 CLI 和其他平台。共享生命周期通过不能替代 Q1。
+共享契约覆盖 mock 派发、计划审批、验收及结果读取。跨实现回归覆盖 TS 建任务、Rust 审批派发、TS 去重与读取。原生 CLI 路径使用构建期导出的参数模板。Windows 本地测试程序覆盖并发、双管道、超时、取消进程树、Host 强制退出、跨进程恢复、会话隔离及任务预算。中断执行记为 UNKNOWN，不自动重试。记忆已支持分页、FTS、笔记、摘要缓存和历史回填，用量汇总已有 TS 对照。尚需核对中文检索排序、真实厂商 CLI 和其他平台。共享生命周期通过不能替代 Q1。
+
+Rust 管理 ACP 子进程及会话。Runner 从 Host 包解析 Codex 和 Claude 的 Node 入口，agy 和 grok 使用自身的 ACP 参数。显式模型目标或 preferAcp=false 走原生 CLI。四种 Worker 的本地协议代理覆盖初始化、历史回放隔离、恢复模型不匹配、分段 token 和费用计数。取消时先发 session/cancel，宽限期后回收进程树。只读命令仅放行部分简单查询，复杂命令及模式匹配仍须对齐 TS。权限事件在任务结束时落盘，异常退出前的决定可能丢失。尚未验证厂商登录、实际模型调用、恢复失败后的安全新会话降级或安装包内运行。
 
 Rust Worker 队列沿用 TS 的进程内排队语义。依赖等待验收完成，容量和写冲突按 queueOnConflict 排队。按优先级、创建时间和任务 ID 排序，启动时复核工作区、审批及预算。已验证八路容量、跨 Host 依赖变化、审批过期、取消和正常关闭。进程崩溃后不会自动重放内存队列。
 

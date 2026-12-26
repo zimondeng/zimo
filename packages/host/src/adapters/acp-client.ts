@@ -80,7 +80,7 @@ const MUTATING_KINDS = new Set<acp.ToolKind>([
   "switch_mode",
 ]);
 
-const FORBIDDEN_COMMAND_PATTERNS: ReadonlyArray<{
+export const FORBIDDEN_COMMAND_PATTERNS: ReadonlyArray<{
   pattern: RegExp;
   reason: string;
 }> = [

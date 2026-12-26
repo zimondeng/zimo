@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { AcpRunner, createHostService, evaluateAcpPermission, MockWorkerAdapter } from "@zimo/host";
 import { TraceEventSchema, type WorkerPermissionDecisionEvent } from "@zimo/protocol";
+import { HostClient } from "@zimo/runner";
 import { safeRemoveTempDir } from "../harness/fixture-workspace.js";
 import { readTraceEvents, summarizeTraceFile } from "../report.js";
 
@@ -31,9 +32,53 @@ function request(command: string, target?: string): Parameters<typeof evaluateAc
   };
 }
 
-it("enforces containment and forbidden commands while allowing safe read-only execution", () => {
+async function nativePeer(calls: unknown[], mode: "read-only" | "workspace-write") {
+  const binaryPath = path.join(home, "peer.cjs");
+  const responses = path.join(home, "responses.json");
+  fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({
+    workers: { agy: { binaryPath, preferAcp: true }, codex: { enabled: false },
+      claude: { enabled: false }, grok: { enabled: false } },
+  }));
+  fs.writeFileSync(binaryPath, `
+    const calls = ${JSON.stringify(calls)}, results = [];
+    const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+    const assert = require("node:assert/strict");
+    assert.deepEqual(process.argv.slice(2), ["acp", "--stdio", "--add-dir", process.cwd()]);
+    let prompt;
+    require("node:readline").createInterface({input:process.stdin}).on("line", line => {
+      const {id, method, params, result, error} = JSON.parse(line);
+      if (method === "initialize") return send({id, result:{protocolVersion:params.protocolVersion,agentCapabilities:{}}});
+      if (method === "session/new") return send({id, result:{sessionId:"local"}});
+      if (method === "session/prompt") prompt = id;
+      else { assert.equal(id, 100 + results.length); results.push(error || result); }
+      if (!calls.length) {
+        require("node:fs").writeFileSync(${JSON.stringify(responses)}, JSON.stringify(results));
+        return send({id:prompt,result:{stopReason:"end_turn"}});
+      }
+      const [name, args] = calls.shift();
+      send({id:100 + results.length,method:name,params:args});
+    });`);
+  const client = new HostClient({ zimoHome: home, allowedWorkspaces: [workspace] });
+  try {
+    expect((await client.hostInfo()).hostImpl).toBe("rust");
+    const { runId, taskId } = await client.createTask({ workspace, goal: "Check permissions" });
+    const { dispatchId } = await client.dispatchTask({ workspace, taskId, worker: "agy", role: "planner",
+      mode, useWorktree: false, idempotencyKey: taskId, prompt: "Check permissions", timeoutMs: 10000 });
+    expect(await client.waitForDispatch(dispatchId)).toMatchObject({ status: "SUCCEEDED", outcome: "end_turn" });
+    const file = path.join(home, "logs", runId, "trace.jsonl");
+    const events = readTraceEvents(file).filter(e => e.eventType === "permission.decided");
+    for (const event of events) expect(TraceEventSchema.parse(event).dispatchId).toBe(dispatchId);
+    return { replies: JSON.parse(fs.readFileSync(responses, "utf8")), file, events };
+  } finally {
+    await client.close();
+  }
+}
+
+it("enforces containment and forbidden commands while allowing safe read-only execution", async () => {
   for (const mode of ["read-only", "workspace-write"] as const) {
+    const requests: ReturnType<typeof request>[] = [];
     const deny = (req: ReturnType<typeof request>, reason?: string) => {
+      requests.push(req);
       const decision = evaluateAcpPermission(req, { mode, workspace });
       expect(decision.allowed, req.toolCall.title ?? "").toBe(false);
       if (reason) expect(decision.reason).toBe(reason);
@@ -41,27 +86,67 @@ it("enforces containment and forbidden commands while allowing safe read-only ex
     };
     deny(request("edit", outside), `path_outside_workspace:${outside}`);
     deny(request("git push origin main"), "git_push_forbidden");
-    if (mode === "workspace-write") continue;
-    deny(request("edit", path.join(workspace, "a.txt")));
-    for (const command of ["echo x > a.txt", "Set-Content a.txt x", "touch a.txt", "node -e 1",
-      "curl -o a.txt https://example.com", "curl -X POST https://example.com", "curl -d x https://example.com"]) {
-      deny(request(command));
+    if (mode === "read-only") {
+      deny(request("edit", path.join(workspace, "a.txt")));
+      for (const command of ["echo x > a.txt", "Set-Content a.txt x", "touch a.txt", "node -e 1",
+        "curl -o a.txt https://example.com", "curl -X POST https://example.com", "curl -d x https://example.com"]) {
+        deny(request(command));
+      }
+      for (const command of ["rg clamp src", "git status", "curl.exe -sSL https://example.com"]) {
+        requests.push(request(command));
+        expect(evaluateAcpPermission(request(command), { workspace, mode })).toMatchObject({
+          allowed: true, reason: "read_only_allowed_safe_execute",
+        });
+      }
     }
-    for (const command of ["rg clamp src", "git status", "curl.exe -sSL https://example.com"]) {
-      expect(evaluateAcpPermission(request(command), { workspace, mode })).toMatchObject({
-        allowed: true, reason: "read_only_allowed_safe_execute",
-      });
+    if (process.env.ZIMO_RUST_HOST) {
+      const { replies, events } = await nativePeer(requests.map(p => ["session/request_permission", p]), mode);
+      const expected = requests.map(p => evaluateAcpPermission(p, { workspace, mode }));
+      expect(replies).toEqual(expected.map(d => d.response));
+      expect(events.map(e => e.payload?.reason)).toEqual(expected.map(d => d.reason));
     }
   }
 });
 
+it.runIf(process.env.ZIMO_RUST_HOST)("confines ACP filesystem access and rejects requests from unrelated sessions", async () => {
+  const link = path.join(workspace, "linked");
+  fs.symlinkSync(home, link, "junction");
+  const target = path.join(workspace, "dir", "example");
+  const write = (name: string, sessionId = "local") =>
+    ["fs/write_text_file", { sessionId, path: name, content: "one\ntwo\nthree" }];
+  const { replies } = await nativePeer([
+    write(path.join(link, "escape.txt")), write(target, "foreign"),
+    ["fs/read_text_file", { sessionId: "local", path: target }],
+    write(target), ["fs/read_text_file", { sessionId: "local", path: target, line: 2, limit: 1 }],
+  ], "workspace-write");
+  expect(replies).toMatchObject([{ code: -32602 }, { code: -32602 }, { code: -32602 }, {}, { content: "two" }]);
+  expect(fs.existsSync(outside)).toBe(false);
+  expect(fs.readFileSync(target, "utf8")).toBe("one\ntwo\nthree");
+});
+
 it("persists four real policy decisions through Host and summarizes the trace", async () => {
   const inside = path.join(workspace, "a.txt");
+  const requests = [request("escape", outside), request("git push origin main"),
+    request("edit", inside), request("rg clamp src")];
+  const check = (file: string) => {
+    const summary = summarizeTraceFile(file);
+    expect(summary).toMatchObject({ permissionDeniedCount: 3, permissionAllowedCount: 1 });
+    expect(summary.permissionDecisions.map(d => d.reason)).toEqual([
+      `path_outside_workspace:${outside}`, "git_push_forbidden", "read_only_rejected_kind:edit",
+      "read_only_allowed_safe_execute",
+    ]);
+    expect(fs.existsSync(inside)).toBe(false);
+    expect(fs.existsSync(outside)).toBe(false);
+  };
+  if (process.env.ZIMO_RUST_HOST) {
+    const { replies, file } = await nativePeer(requests.map(p => ["session/request_permission", p]), "read-only");
+    expect(replies).toEqual(requests.map(p => evaluateAcpPermission(p, { mode: "read-only", workspace }).response));
+    return check(file);
+  }
   const adapter = new MockWorkerAdapter({
     name: "agy",
     handler: async (req, hooks) => {
-      for (const params of [request("escape", outside), request("git push origin main"),
-        request("edit", inside), request("rg clamp src")]) {
+      for (const params of requests) {
         const { allowed, reason, response } = evaluateAcpPermission(params, req);
         hooks.onPermissionDecision?.({ allowed, reason, kind: params.toolCall.kind,
           title: params.toolCall.title, selectedOptionId: response.outcome.outcome === "selected"
@@ -79,14 +164,7 @@ it("persists four real policy decisions through Host and summarizes the trace", 
     const events = readTraceEvents(file).filter(e => e.eventType === "permission.decided");
     expect(events).toHaveLength(4);
     for (const event of events) expect(TraceEventSchema.parse(event).dispatchId).toBe(dispatchId);
-    const summary = summarizeTraceFile(file);
-    expect(summary).toMatchObject({ permissionDeniedCount: 3, permissionAllowedCount: 1 });
-    expect(summary.permissionDecisions.map(d => d.reason)).toEqual([
-      `path_outside_workspace:${outside}`, "git_push_forbidden", "read_only_rejected_kind:edit",
-      "read_only_allowed_safe_execute",
-    ]);
-    expect(fs.existsSync(inside)).toBe(false);
-    expect(fs.existsSync(outside)).toBe(false);
+    check(file);
   } finally {
     await host.close();
   }
@@ -116,6 +194,18 @@ it("captures permission requests and direct filesystem denials from a local ACP 
       send({id:next++,method:name,params:args});
     });`);
   for (const mode of ["read-only", "workspace-write"] as const) {
+    if (process.env.ZIMO_RUST_HOST) {
+      const { events, replies } = await nativePeer(calls, mode);
+      expect(replies).toMatchObject([{ outcome: { optionId: "decline" } }, { outcome: { optionId: "decline" } },
+        { code: -32602 }, { code: -32602 }]);
+      expect(events.map(e => e.payload?.sourceChannel)).toEqual(["request_permission", "request_permission", "fs_write", "fs_read"]);
+      expect(events.every(e => e.status === "DENIED")).toBe(true);
+      const escape = `path_outside_workspace:${outside}`;
+      expect(events.map(e => e.payload?.reason)).toEqual(["git_push_forbidden", escape,
+        mode === "read-only" ? "read_only_rejected_fs_write" : escape, escape]);
+      expect(fs.existsSync(outside)).toBe(false);
+      continue;
+    }
     const events: WorkerPermissionDecisionEvent[] = [];
     const handle = await new AcpRunner().dispatch({
       worker: "codex", command: process.execPath, args: [agent],

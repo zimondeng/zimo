@@ -1,4 +1,5 @@
 mod acceptance;
+mod acp;
 mod authorization;
 mod backfill;
 mod delivery;
@@ -311,7 +312,7 @@ fn main() -> Result<()> {
             .map(|(d, _)| d.clone())
             .collect();
         for d in ready {
-            host.reap(&d, closing)?;
+            host.reap(&d, closing.then_some(0))?;
         }
         if !host.queued.is_empty() {
             let version = (

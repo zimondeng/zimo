@@ -1,6 +1,87 @@
 use super::*;
 use rusqlite::params;
 
+// Merge partial observations from a single turn. Later counters replace earlier snapshots.
+pub fn observe(usage: &mut Value, event: &Value) {
+    for record in [&event["message"], event, &event["_meta"]] {
+        if !record.is_object() {
+            continue;
+        }
+        let u = record.get("usage").unwrap_or(record);
+        let mut fields = json!({});
+        for (key, aliases) in [
+            (
+                "inputTokens",
+                &["input_tokens", "prompt_tokens", "promptTokens"][..],
+            ),
+            (
+                "outputTokens",
+                &["output_tokens", "completion_tokens", "completionTokens"][..],
+            ),
+            (
+                "cacheReadTokens",
+                &[
+                    "cache_read_input_tokens",
+                    "cached_input_tokens",
+                    "cachedReadTokens",
+                ][..],
+            ),
+            (
+                "cacheCreationTokens",
+                &[
+                    "cache_creation_input_tokens",
+                    "cache_write_input_tokens",
+                    "cacheWriteTokens",
+                ][..],
+            ),
+            (
+                "reasoningTokens",
+                &["reasoning_tokens", "reasoning_output_tokens"][..],
+            ),
+            ("cacheTokens", &["cache_tokens"][..]),
+        ] {
+            if let Some(n) = std::iter::once(key)
+                .chain(aliases.iter().copied())
+                .find_map(|k| u[k].as_u64())
+                .filter(|n| *n <= 9_007_199_254_740_991)
+            {
+                fields[key] = json!(n);
+            }
+        }
+        let cost = ["total_cost_usd", "cost_usd", "costUsd"]
+            .iter()
+            .find_map(|k| record[k].as_f64().or(u[k].as_f64()))
+            .or_else(|| {
+                record["cost"]["currency"]
+                    .as_str()
+                    .filter(|c| c.eq_ignore_ascii_case("USD"))
+                    .and_then(|_| record["cost"]["amount"].as_f64())
+            });
+        if let Some(value) = cost.filter(|v| *v >= 0.) {
+            fields["costUsd"] = json!(value);
+            if record["cost"]["amount"].is_number() {
+                fields["costSource"] = json!("acp_reported");
+            }
+        }
+        let fields = fields.as_object().unwrap();
+        if fields.is_empty() {
+            continue;
+        }
+        if usage.is_null() {
+            *usage = json!({"inputTokens":null,"outputTokens":null,"cacheTokens":null,"costUsd":null,"source":"worker_cli","reason":null,"usageScope":"execution_delta"});
+        }
+        for (key, value) in fields {
+            usage[key] = value.clone();
+        }
+        if !usage["cacheReadTokens"].is_null() || !usage["cacheCreationTokens"].is_null() {
+            usage["cacheTokens"] = json!(
+                usage["cacheReadTokens"].as_u64().unwrap_or(0)
+                    + usage["cacheCreationTokens"].as_u64().unwrap_or(0)
+            );
+        }
+    }
+}
+
 fn aggregate(rows: &[&Value]) -> Value {
     let count = |status: &str| rows.iter().filter(|r| r["status"] == status).count();
     let mut metrics = json!({

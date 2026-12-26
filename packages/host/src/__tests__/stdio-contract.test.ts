@@ -42,10 +42,10 @@ class TestStdioClient {
     resolve: (evt: TraceEvent) => void;
   }> = [];
 
-  constructor(args: string[], native = rustHost) {
+  constructor(args: string[], native = rustHost, env: NodeJS.ProcessEnv = {}) {
     this.child = spawn(native || process.execPath, native ? args : [HOST_BIN, ...args], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, ZIMO_ALLOWED_WORKSPACES: "" },
+      env: { ...process.env, ...env, ZIMO_ALLOWED_WORKSPACES: "" },
     });
 
     this.child.stdout.setEncoding("utf8");
@@ -978,6 +978,127 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     expect(await observer.call("query_task", { schemaVersion, taskId: pending.taskId }))
       .toMatchObject({ task: { status: "CANCELLED", stopReason: "host_closed_before_dispatch" }, executions: [] });
   }, 15000);
+
+  it.runIf(rustHost).each(["codex", "claude", "agy", "grok"])(
+    "keeps %s ACP history and usage scoped to the current turn", async worker => {
+      const { rootDir, zimoHome, workspace } = createDirs();
+      const binaryPath = path.join(rootDir, "peer.cjs");
+      fs.mkdirSync(zimoHome);
+      fs.writeFileSync(path.join(zimoHome, "config.json"), JSON.stringify({
+        allowedWorkspaces: [workspace], workers: { [worker]: { binaryPath, preferAcp: true, defaultModel: "fixture" } },
+      }));
+      fs.writeFileSync(binaryPath, `
+        const assert = require("node:assert/strict");
+        const worker = ${JSON.stringify(worker)};
+        const expected = worker === "agy" ? ["acp", "--stdio", "--add-dir", process.cwd()]
+          : worker === "grok" ? ["agent", "--no-leader", "--model", "fixture", "stdio"] : [];
+        assert.deepEqual(process.argv.slice(2), expected);
+        if (worker === "codex") {
+          assert.equal(process.env.INITIAL_AGENT_MODE, "read-only");
+          assert.equal(JSON.parse(process.env.CODEX_CONFIG).model, "fixture");
+        }
+        const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+        const update = (data, sessionId = "current") => send({method:"session/update", params:{sessionId,update:data}});
+        const chunk = text => ({sessionUpdate:"agent_message_chunk",content:{type:"text",text}});
+        let restored = false;
+        require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+          const {id, method, params} = JSON.parse(line);
+          if (method === "initialize") {
+            assert.equal(params.clientCapabilities.fs.writeTextFile, false);
+            return send({id,result:{protocolVersion:1,agentCapabilities:{loadSession:true}}});
+          }
+          if (method === "session/load") {
+            assert.equal(params.sessionId, "current");
+            restored = true;
+            update(chunk("history"));
+            update({sessionUpdate:"usage_update", _meta:{inputTokens:9999}});
+            const model = require("node:fs").existsSync("mismatch") ? "other" : "fixture";
+            return send({id,result:{configOptions:[{id:"model",currentValue:model}]}});
+          }
+          if (method === "session/new") return send({id,result:{sessionId:"current",
+            modes:{currentModeId:"default",availableModes:[{id:"plan", name:"Plan"}]}}});
+          if (method === "session/set_mode") {
+            assert.equal(params.modeId,"plan");
+            return send({id,result:{}});
+          }
+          assert.equal(method, "session/prompt");
+          assert.equal(params.prompt[0].text, restored ? "delta" : "full");
+          update(chunk("other"), "unrelated");
+          update(chunk("answer"));
+          update({sessionUpdate:"usage_update",cost:{currency:"USD",amount:0.01},_meta:{usage:{input_tokens:10,cache_read_input_tokens:3,cache_creation_input_tokens:2}}});
+          send({id,result:{stopReason:"end_turn",usage:{outputTokens:4}}});
+        });`);
+      const client = new TestStdioClient(["--zimo-home", zimoHome], rustHost, {
+        ZIMO_ACP_CODEX: binaryPath, ZIMO_ACP_CLAUDE: binaryPath, ZIMO_NODE_EXECUTABLE: process.execPath,
+      });
+      clients.push(client);
+      const schemaVersion = SCHEMA_VERSION;
+      const { taskId } = RPC_METHOD_SCHEMAS.create_task.result.parse(await client.call("create_task",
+        { schemaVersion, workspace, goal: "read" }));
+      for (const resume of [false, true]) {
+        const dispatch = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(await client.call("dispatch_task", {
+          schemaVersion, taskId, worker, workspace, role: "reviewer", prompt: "full", mode: "read-only",
+          idempotencyKey: resume ? "next" : "first", ...(resume && { deltaPrompt: "delta", sessionPolicy: "require_resume" }),
+        }));
+        expect(dispatch.sessionReused).toBe(resume);
+        const dispatchId = dispatch.dispatchId;
+        await client.waitForEvent(e => e.eventType === "worker.finished" && e.dispatchId === dispatchId);
+        const result = RPC_METHOD_SCHEMAS.read_result.result.parse(await client.call("read_result", { schemaVersion, dispatchId }));
+        expect(result).toMatchObject({ status: "SUCCEEDED", nativeSessionId: "current", outputText: "answer",
+          usage: { inputTokens: 10, outputTokens: 4, cacheReadTokens: 3, cacheCreationTokens: 2, cacheTokens: 5, costUsd: 0.01 } });
+      }
+      fs.writeFileSync(path.join(workspace, "mismatch"), "");
+      const { dispatchId } = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(await client.call("dispatch_task", {
+        schemaVersion, taskId, worker, workspace, role: "reviewer", prompt: "full", mode: "read-only",
+        idempotencyKey: "mismatch", deltaPrompt: "delta", sessionPolicy: "require_resume",
+      }));
+      await client.waitForEvent(e => e.eventType === "worker.finished" && e.dispatchId === dispatchId);
+      expect(await client.call("read_result", { schemaVersion, dispatchId }))
+        .toMatchObject({ status: "FAILED", errorMessage: "ACP session/load failed: PermissionDenied", outputText: "" });
+    }, 10000);
+
+  it.runIf(rustHost)("cancels a live ACP session and escalates only when it ignores cancellation", async () => {
+    const { rootDir, zimoHome, workspace } = createDirs();
+    const binaryPath = path.join(rootDir, "cancel.cjs");
+    fs.mkdirSync(zimoHome);
+    fs.writeFileSync(path.join(zimoHome, "config.json"), JSON.stringify({
+      allowedWorkspaces: [workspace], workers: { agy: { binaryPath, preferAcp: true } },
+    }));
+    fs.writeFileSync(binaryPath, `
+      const fs = require("node:fs");
+      const send = msg => console.log(JSON.stringify({jsonrpc:"2.0", ...msg}));
+      let prompt, key;
+      require("node:readline").createInterface({input:process.stdin}).on("line", line => {
+        const {id, method, params} = JSON.parse(line);
+        if (method === "initialize") send({id,result:{protocolVersion:1,agentCapabilities:{}}});
+        if (method === "session/new") send({id,result:{sessionId:"live"}});
+        if (method === "session/prompt") {
+          key = params.prompt[0].text;
+          prompt = id;
+          fs.writeFileSync(key + ".ready", "");
+        }
+        if (method === "session/cancel" && params.sessionId === "live") {
+          fs.writeFileSync(key + ".cancel", "");
+          if (key === "cooperative") send({id:prompt,result:{stopReason:"cancelled"}});
+        }
+      });`);
+    const client = new TestStdioClient(["--zimo-home", zimoHome]);
+    clients.push(client);
+    const schemaVersion = SCHEMA_VERSION;
+    for (const prompt of ["cooperative", "ignore"]) {
+      const { taskId } = RPC_METHOD_SCHEMAS.create_task.result.parse(
+        await client.call("create_task", { schemaVersion, workspace, goal: prompt }));
+      const { dispatchId } = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(await client.call("dispatch_task", {
+        schemaVersion, taskId, worker: "agy", workspace, role: "reviewer", prompt, mode: "read-only", idempotencyKey: prompt,
+      }));
+      await expect.poll(() => fs.existsSync(path.join(workspace, prompt + ".ready"))).toBe(true);
+      expect(await client.call("cancel_task", { schemaVersion, taskId, dispatchId, gracePeriodMs: 350 }))
+        .toMatchObject({ cancelled: true, forcedKill: prompt === "ignore" });
+      expect(fs.existsSync(path.join(workspace, prompt + ".cancel"))).toBe(true);
+      expect(await client.call("read_result", { schemaVersion, dispatchId }))
+        .toMatchObject({ status: "CANCELLED", outcome: "cancelled" });
+    }
+  }, 10000);
 
   it.runIf(rustHost)("drains both pipes, supervises a process tree and keeps RPC responsive", async () => {
     const { rootDir, zimoHome, workspace } = createDirs();

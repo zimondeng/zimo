@@ -10,8 +10,9 @@ import { createDefaultWorkerAdapterList } from "../host/dist/adapters/registry.j
 import { WORKER_TOKEN_OPTIMIZER_META } from "../host/dist/telemetry/token-optimizer.js";
 import { buildCodexNativeExecArgs } from "../host/dist/adapters/codex-adapter.js";
 import { buildClaudeNativeArgs } from "../host/dist/adapters/claude-adapter.js";
-import { buildAgyNativeArgs } from "../host/dist/adapters/agy-adapter.js";
-import { buildGrokNativeArgs } from "../host/dist/adapters/grok-adapter.js";
+import { buildAgyAcpArgs, buildAgyNativeArgs } from "../host/dist/adapters/agy-adapter.js";
+import { buildGrokAcpArgs, buildGrokNativeArgs } from "../host/dist/adapters/grok-adapter.js";
+import { FORBIDDEN_COMMAND_PATTERNS } from "../host/dist/adapters/acp-client.js";
 
 const out = process.argv[2];
 const { z } = createRequire(new URL("../protocol/package.json", import.meta.url))("zod");
@@ -35,6 +36,10 @@ const params = Object.fromEntries(Object.entries(RPC_METHOD_SCHEMAS).map(([metho
 writeFileSync(join(out, "contract.json"), JSON.stringify({
   version: SCHEMA_VERSION, privileged: CLI_ONLY_RPC_METHODS, errors: RPC_ERROR_NUMERIC_CODES,
   tables: ALLOWED_MEMORY_SQL_TABLES, params, native, telemetry: WORKER_TOKEN_OPTIMIZER_META,
+  acp: {
+    node: [], agy: buildAgyAcpArgs("$workspace"), grok: [buildGrokAcpArgs(), buildGrokAcpArgs("$model")],
+    forbidden: FORBIDDEN_COMMAND_PATTERNS.map(({ pattern, reason }) => [pattern.source, reason]),
+  },
   config: z.toJSONSchema(ZimoConfigSchema, { io: "input" }),
   mocks: await Promise.all(createMockWorkerAdapters().map(adapter => adapter.probe())),
 }));

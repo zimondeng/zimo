@@ -134,7 +134,7 @@ impl Host {
                 "SELECT * FROM executions WHERE task_id=? ORDER BY attempt",
                 [t]
             )?);
-            out["sessions"]=json!(self.rows("SELECT session_id,worker,role,target_json,mode,model,status,reuse_count,last_used_at,(status='ACTIVE' AND native_session_id IS NOT NULL AND transport IN ('mock','native-cli')) resumable FROM sessions WHERE task_id=? ORDER BY updated_at DESC",[t])?);
+            out["sessions"]=json!(self.rows("SELECT session_id,worker,role,target_json,mode,model,status,reuse_count,last_used_at,(status='ACTIVE' AND native_session_id IS NOT NULL AND transport IN ('mock','native-cli','acp')) resumable FROM sessions WHERE task_id=? ORDER BY updated_at DESC",[t])?);
             out["approvals"] = json!(self.rows(
                 "SELECT * FROM approvals WHERE task_id=? ORDER BY plan_version",
                 [t]

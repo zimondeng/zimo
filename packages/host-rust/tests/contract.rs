@@ -14,3 +14,21 @@ fn shared_stdio_contract() {
         .unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn native_failure_and_permission_evals() {
+    let status = Command::new("node")
+        .current_dir("../evals")
+        .args([
+            "../../node_modules/vitest/vitest.mjs",
+            "run",
+            "--config",
+            "vitest.evals.config.ts",
+            "src/evals/negative-paths.eval.ts",
+            "src/evals/security-adversarial.eval.ts",
+        ])
+        .env("ZIMO_RUST_HOST", env!("CARGO_BIN_EXE_zimo-host"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+}

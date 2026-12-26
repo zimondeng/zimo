@@ -272,6 +272,12 @@ export class HostClient implements HostRpcClient {
     if (native && !path.isAbsolute(native)) {
       throw new Error("ZIMO_RUST_HOST requires an absolute executable path");
     }
+    if (native && !this.options.mockWorkers) {
+      const binaries: typeof import("@zimo/host/worker-binaries") = createRequire(import.meta.url)("@zimo/host/worker-binaries");
+      env["ZIMO_ACP_CODEX"] = binaries.resolveCodexAcpBinary()?.resolvedPath;
+      env["ZIMO_ACP_CLAUDE"] = binaries.resolveClaudeCodeAcpBinary()?.resolvedPath;
+      env["ZIMO_NODE_EXECUTABLE"] = process.execPath;
+    }
     const command = this.options.hostCommand ?? (native || process.execPath);
     const args = this.options.hostArgs
       ? [...this.options.hostArgs]

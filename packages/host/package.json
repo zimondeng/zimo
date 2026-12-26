@@ -28,6 +28,7 @@
       "import": "./dist/db/search.js"
     },
     "./package.json": "./package.json",
+    "./worker-binaries": "./dist/adapters/process-utils.js",
     "./bin/zimo-host": "./dist/bin/zimo-host.js"
   },
   "scripts": {

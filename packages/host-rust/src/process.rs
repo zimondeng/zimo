@@ -12,6 +12,9 @@ use storage::Capture;
 
 #[derive(Default)]
 pub struct Outcome {
+    pub forced: bool,
+    pub permissions: Vec<Value>,
+    pub stop_reason: Option<String>,
     pub logs: Option<(Capture, Capture)>,
     pub duration_ms: u64,
     pub output: String,
@@ -71,22 +74,14 @@ impl Outcome {
             }
             _ => (),
         }
-        let u = v.get("usage").unwrap_or(&v["message"]["usage"]);
-        let input = u["input_tokens"].as_u64();
-        let output = u["output_tokens"].as_u64();
-        if input.is_some() || output.is_some() {
-            let read = u["cached_input_tokens"]
-                .as_u64()
-                .or(u["cache_read_input_tokens"].as_u64());
-            self.usage = json!({"inputTokens":input,"outputTokens":output,"cacheTokens":read,"cacheReadTokens":read,"cacheCreationTokens":u["cache_creation_input_tokens"].as_u64(),"reasoningTokens":u["reasoning_output_tokens"].as_u64(),"usageScope":"execution_delta","costUsd":v["total_cost_usd"].as_f64().filter(|v|*v>=0.),"source":"worker_cli","reason":null});
-        }
+        usage::observe(&mut self.usage, v);
     }
 }
 
 pub struct Active {
     pub ctx: Value,
     pub progress: mpsc::Receiver<String>,
-    pub cancel: mpsc::Sender<()>,
+    pub cancel: mpsc::Sender<Duration>,
     pub handle: thread::JoinHandle<Outcome>,
 }
 
@@ -166,11 +161,36 @@ fn resolve(bin: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+fn acp_script(worker: &str) -> Option<PathBuf> {
+    let var = match worker {
+        "codex" => "ZIMO_ACP_CODEX",
+        "claude" => "ZIMO_ACP_CLAUDE",
+        _ => return None,
+    };
+    let path = PathBuf::from(env::var_os(var)?);
+    (path.is_absolute() && path.is_file()).then_some(path)
+}
+
 impl Host {
-    pub fn binary(&self, worker: &str) -> Option<PathBuf> {
+    pub fn transport(&self, worker: &str, targeted: bool) -> &'static str {
+        if self.mock {
+            return "mock";
+        }
+        if !targeted
+            && self.config["workers"][worker]["preferAcp"] != false
+            && (matches!(worker, "agy" | "grok") || acp_script(worker).is_some())
+        {
+            return "acp";
+        }
+        "native-cli"
+    }
+    pub fn binary(&self, worker: &str, transport: &str) -> Option<PathBuf> {
         let cfg = &self.config["workers"][worker];
         if cfg["enabled"] == false {
             return None;
+        }
+        if transport == "acp" && matches!(worker, "codex" | "claude") {
+            return acp_script(worker);
         }
         let path = resolve(cfg["binaryPath"].as_str().unwrap_or(worker))?;
         if cfg!(windows)
@@ -186,25 +206,32 @@ impl Host {
     pub fn workers(&self) -> Value {
         let mut workers = vec![];
         for name in ["agy", "codex", "claude", "grok"] {
-            let bin = self.binary(name);
-            workers.push(json!({"name":name,"available":bin.is_some(),"version":null,"authStatus":"unknown","roles":CONTRACT["native"][name]["roles"],"supportsResume":bin.is_some(),"binaryPath":bin,"transport":"native-cli"}))
+            let transport = self.transport(name, false);
+            let bin = self.binary(name, transport);
+            workers.push(json!({"name":name,"available":bin.is_some(),"version":null,"authStatus":"unknown","roles":CONTRACT["native"][name]["roles"],"supportsResume":bin.is_some(),"binaryPath":bin,"transport":transport}))
         }
         json!({"workers":workers})
     }
     pub fn command(&self, p: &Value, ctx: &Value, prompt: &str) -> Result<Command> {
         let worker = text(ctx, "worker")?;
-        let bin = self.binary(worker).ok_or_else(|| {
-            Failure(
-                "WORKER_UNAVAILABLE",
-                "Worker binary not found or disabled".into(),
-            )
-        })?;
+        let bin = self
+            .binary(worker, text(ctx, "transport")?)
+            .ok_or_else(|| {
+                Failure(
+                    "WORKER_UNAVAILABLE",
+                    "Worker binary not found or disabled".into(),
+                )
+            })?;
         let mut cmd = if matches!(
             bin.extension().and_then(|s| s.to_str()),
             Some("js" | "mjs" | "cjs")
         ) {
             let mut c = Command::new(
-                resolve("node").ok_or_else(|| unsupported("Missing Node for JS worker"))?,
+                env::var_os("ZIMO_NODE_EXECUTABLE")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .or_else(|| resolve("node"))
+                    .ok_or_else(|| unsupported("Missing Node for JS worker"))?,
             );
             c.arg(bin);
             c
@@ -224,9 +251,28 @@ impl Host {
         let mask = model.is_some() as usize
             + 2 * effort.is_some() as usize
             + 4 * session.is_some() as usize;
-        let args = CONTRACT["native"][worker]["args"][mode][mask]
-            .as_array()
-            .ok_or_else(|| unsupported("Missing native CLI arguments"))?;
+        let args = match (ctx["transport"].as_str(), worker) {
+            (Some("acp"), "codex" | "claude") => {
+                if worker == "codex" {
+                    cmd.env("INITIAL_AGENT_MODE", mode);
+                    if let Some(model) = model {
+                        let mut config = env::var("CODEX_CONFIG")
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| json!({}));
+                        config["model"] = json!(model);
+                        cmd.env("CODEX_CONFIG", config.to_string());
+                    }
+                }
+                &CONTRACT["acp"]["node"]
+            }
+            (Some("acp"), "agy") => &CONTRACT["acp"]["agy"],
+            (Some("acp"), "grok") => &CONTRACT["acp"]["grok"][model.is_some() as usize],
+            _ => &CONTRACT["native"][worker]["args"][mode][mask],
+        }
+        .as_array()
+        .ok_or_else(|| unsupported("Missing native CLI arguments"))?;
         for token in args {
             let arg = token.as_str().unwrap();
             match arg {
@@ -288,13 +334,40 @@ pub fn start(
     let stdout = child.inner().stdout.take().unwrap();
     let stderr = child.inner().stderr.take().unwrap();
     let stdout_path = dir.join("stdout.log");
-    let stdout = thread::spawn(move || capture(stdout, stdout_path, Some(tx)));
+    let is_acp = ctx["transport"] == "acp";
+    let (stdout, input, channel) = if is_acp {
+        let request = ctx.clone();
+        let (writer, frames) = mpsc::sync_channel::<Value>(8);
+        let channel = std::sync::Arc::new(acp::Channel::new(writer));
+        let reader = channel.clone();
+        (
+            thread::spawn(move || acp::run(stdout, &reader, stdout_path, &request, prompt, tx)),
+            thread::spawn(move || {
+                for frame in frames {
+                    writeln!(stdin, "{frame}")?;
+                    stdin.flush()?;
+                }
+                Ok::<_, io::Error>(())
+            }),
+            Some(channel),
+        )
+    } else {
+        (
+            thread::spawn(move || capture(stdout, stdout_path, Some(tx))),
+            thread::spawn(move || stdin.write_all(prompt.as_bytes())),
+            None,
+        )
+    };
     let stderr = thread::spawn(move || capture(stderr, dir.join("stderr.log"), None));
-    let (cancel, rx) = mpsc::channel();
-    let input = thread::spawn(move || stdin.write_all(prompt.as_bytes()));
+    let (cancel, rx) = mpsc::channel::<Duration>();
     let handle = thread::spawn(move || {
         let mut out = Outcome::default();
         loop {
+            if is_acp && stdout.is_finished() {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
             match child.try_wait() {
                 Ok(Some(status)) => {
                     out.code = status.code();
@@ -310,13 +383,25 @@ pub fn start(
                 out.error = Some("EXECUTION_TIMEOUT".into());
                 break;
             }
-            if !matches!(
-                rx.recv_timeout(Duration::from_millis(10)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
-                out.cancelled = true;
-                break;
+            let grace = match rx.recv_timeout(Duration::from_millis(10)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => Duration::ZERO,
+                Ok(grace) => grace,
+            };
+            out.cancelled = true;
+            if let Some(channel) = &channel
+                && channel.cancel()
+            {
+                let requested = Instant::now();
+                while !stdout.is_finished()
+                    && requested.elapsed() < grace
+                    && start.elapsed() < timeout
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
             }
+            out.forced = !stdout.is_finished();
+            break;
         }
         if out.error.is_some() || out.cancelled {
             let _ = child.kill();
@@ -329,7 +414,8 @@ pub fn start(
             let _ = child.kill();
         }
         drop(child);
-        if !matches!(input.join(), Ok(Ok(()))) && out.error.is_none() {
+        drop(channel);
+        if !matches!(input.join(), Ok(Ok(()))) && out.error.is_none() && !out.cancelled {
             out.error = Some("Worker stdin failed".into());
         }
         match (stdout.join(), stderr.join()) {
@@ -338,7 +424,13 @@ pub fn start(
                 out.output = parsed.output;
                 out.session = parsed.session;
                 out.usage = parsed.usage;
-                if out.error.is_none() {
+                out.permissions = parsed.permissions;
+                if is_acp && out.error.is_none() && !out.cancelled {
+                    out.code = parsed.code;
+                    out.cancelled = parsed.cancelled;
+                    out.stop_reason = parsed.stop_reason;
+                }
+                if out.error.is_none() && !out.cancelled {
                     out.error = parsed.error
                 }
             }
@@ -351,7 +443,7 @@ pub fn start(
                 None => "CLI terminated without an exit code".into(),
             })
         }
-        if out.output.is_empty() && out.status() == "SUCCEEDED" {
+        if !is_acp && out.output.is_empty() && out.status() == "SUCCEEDED" {
             out.error = Some("Worker returned no structured result".into())
         }
         out

@@ -234,7 +234,8 @@ impl Host {
                 return Err(Failure("INVALID_STATE_TRANSITION", reason.into()));
             }
         }
-        if !self.mock && self.binary(worker).is_none() {
+        let transport = self.transport(worker, !p["target"].is_null());
+        if !self.mock && self.binary(worker, transport).is_none() {
             return Err(Failure("WORKER_UNAVAILABLE", "Worker unavailable".into()));
         }
         if p["sessionPolicy"] == "require_resume"
@@ -281,14 +282,13 @@ impl Host {
             }
         }
         let at = now();
-        let transport = if self.mock { "mock" } else { "native-cli" };
         let model = p["target"]["model"]
             .as_str()
             .or(self.config["workers"][worker]["defaultModel"].as_str());
         let forced = p["sessionPolicy"] == "force_new"
             || (p["sessionPolicy"] != "require_resume"
                 && env::var("ZIMO_SESSION_AFFINITY").as_deref() == Ok("off"));
-        let prior = if !forced && (self.mock || message) {
+        let prior = if !forced && (transport != "native-cli" || message) {
             self.rows("SELECT * FROM sessions WHERE task_id=?1 AND worker=?2 AND role=?3 AND mode=?4 AND workspace=?5 AND transport=?6 AND model IS ?7 AND status='ACTIVE' AND native_session_id IS NOT NULL AND (?8 IS NULL OR session_id=?8) ORDER BY last_used_at DESC",
                 params![t,worker,role,mode,ws.to_str(),transport,model,p["preferredSessionId"].as_str()])?.into_iter().find(|s|s["target"]==p["target"])
         } else {
@@ -304,7 +304,7 @@ impl Host {
             "affinity_match"
         } else if forced {
             "force_new"
-        } else if !self.mock {
+        } else if transport == "native-cli" {
             "resume_unsupported"
         } else {
             "no_session"
@@ -329,7 +329,7 @@ impl Host {
             );
         }
         let prompt = assembled.as_str();
-        let ctx = json!({"worktreePath":wt["path"],"worktreeBranch":wt["branch"],"baseCommit":wt["baseCommit"],"targetBranch":wt["targetBranch"],"repoCommonDir":wt["repoCommonDir"],"baseline":wt["baseline"],"sessionReused":reused,"sessionReuseReason":reason,"nativeSessionId":prior["nativeSessionId"],"runId":task["runId"],"taskId":t,"dispatchId":dispatch,"sessionId":session,"worker":worker,"role":role,"workspace":ws,"mode":mode,"attempt":attempt,"startedAt":at,"status":"RUNNING","idempotentHit":false,"transport":transport});
+        let ctx = json!({"worktreePath":wt["path"],"worktreeBranch":wt["branch"],"baseCommit":wt["baseCommit"],"targetBranch":wt["targetBranch"],"repoCommonDir":wt["repoCommonDir"],"baseline":wt["baseline"],"sessionReused":reused,"sessionReuseReason":reason,"nativeSessionId":prior["nativeSessionId"],"runId":task["runId"],"taskId":t,"dispatchId":dispatch,"sessionId":session,"worker":worker,"role":role,"workspace":ws,"mode":mode,"attempt":attempt,"startedAt":at,"status":"RUNNING","idempotentHit":false,"transport":transport,"model":model});
         let dir = storage::directory(
             &self.home,
             &["artifacts", text(&task, "runId")?, t, &dispatch],
@@ -379,7 +379,7 @@ impl Host {
                 .as_u64()
                 .or(self.config["defaults"]["timeoutMs"].as_u64())
                 .unwrap_or(600000);
-            let input = if matches!(worker, "codex" | "claude") {
+            let input = if transport == "acp" || matches!(worker, "codex" | "claude") {
                 prompt.to_owned()
             } else {
                 String::new()
@@ -437,19 +437,19 @@ impl Host {
         Ok(ctx)
     }
 
-    pub fn reap(&mut self, d: &str, kill: bool) -> Result<bool> {
+    pub fn reap(&mut self, d: &str, grace: Option<u64>) -> Result<(bool, bool)> {
         let a = self
             .active
             .remove(d)
             .ok_or_else(|| invalid("No local worker"))?;
-        if kill {
-            let _ = a.cancel.send(());
+        if let Some(ms) = grace {
+            let _ = a.cancel.send(std::time::Duration::from_millis(ms));
         }
         let result = a.handle.join().unwrap_or_else(|_| process::Outcome {
             error: Some("Worker supervisor failed".into()),
             ..Default::default()
         });
-        let cancelled = result.cancelled;
+        let cancelled = (result.cancelled, result.forced);
         self.finish(a.ctx, result)?;
         Ok(cancelled)
     }
@@ -482,8 +482,11 @@ impl Host {
             if !self.active.contains_key(key) {
                 return Err(unsupported("Execution owned by another Host"));
             }
-            forced = self.reap(key, true)?;
-            cancelled = forced;
+            let grace = p["gracePeriodMs"]
+                .as_u64()
+                .or(self.config["defaults"]["cancelGracePeriodMs"].as_u64())
+                .unwrap_or(5000);
+            (cancelled, forced) = self.reap(key, Some(grace))?;
         } else if d.is_none()
             && !matches!(
                 task["status"].as_str(),
@@ -539,7 +542,7 @@ impl Host {
         let output = self.artifact(&ctx, "output", 1, "output.txt", &result.output, &producer)?;
         let out = text(&output, "artifactId")?.to_owned();
         artifacts.push(output);
-        let outcome = match status {
+        let outcome = result.stop_reason.as_deref().unwrap_or(match status {
             "CANCELLED" => "cancelled",
             "SUCCEEDED" if self.mock => "completed",
             "SUCCEEDED" => "end_turn",
@@ -552,7 +555,7 @@ impl Host {
                 "launch_failed"
             }
             _ => "error",
-        };
+        });
         self.db.execute("UPDATE executions SET status=?,exit_code=?,outcome=?,output_artifact_id=?,usage_json=?,ended_at=?,error_message=? WHERE dispatch_id=?",params![status,result.code,outcome,out,usage,at,result.error,dispatch])?;
         self.db.execute("UPDATE sessions SET status=?,native_session_id=coalesce(?,native_session_id),updated_at=?,last_used_at=? WHERE session_id=?",params![if status=="SUCCEEDED"{"ACTIVE"}else{"CLOSED"},result.session,at,at,session])?;
         self.db.execute("UPDATE tasks SET status=?,updated_at=?,version=version+1,stop_reason=? WHERE task_id=?",params![task_status,at,result.cancelled.then_some("explicit_cancel"),t])?;
@@ -566,6 +569,14 @@ impl Host {
             json!({"outputArtifactId":out}),
         )?;
         let mut events = Vec::with_capacity(artifacts.len() + 1);
+        for permission in result.permissions {
+            let decision = if permission["allowed"] == true {
+                "ALLOWED"
+            } else {
+                "DENIED"
+            };
+            events.push(self.record_event(&ctx, "permission.decided", decision, permission)?);
+        }
         for art in &artifacts {
             events.push(self.record_event(&ctx,"artifact.registered",status,json!({"artifactRef":art["artifactId"],"kind":art["kind"],"locator":art["locator"],"sha256":art["sha256"],"sizeBytes":art["sizeBytes"]}))?);
         }
