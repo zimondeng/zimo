@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,7 +24,10 @@ export interface LiveBudget {
   remaining: number;
 }
 
-export async function cacheWorkflow(group: "A" | "B" | "C", live?: LiveBudget): Promise<EvalCaseResult> {
+export async function cacheWorkflow(group: "A" | "B" | "C" | "early" | "late", live?: LiveBudget): Promise<EvalCaseResult> {
+  const placement = group === "early" || group === "late";
+  if (placement && live) throw new Error("Prefix placement is simulated offline only");
+  const volatile = group === "A" || group === "B";
   const fixture = createIsolatedFixtureCopy();
   const workspace = fixture.workspaceDir;
   const zimoHome = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-cache-"));
@@ -60,19 +64,25 @@ export async function cacheWorkflow(group: "A" | "B" | "C", live?: LiveBudget): 
   const host = createHostService({ zimoHome, allowedWorkspaces: [workspace],
     adapters: [adapter("agy"), adapter("codex"), adapter("claude")], tokenOptimizer: false });
   const client = new HostClient({ zimoHome, allowedWorkspaces: [workspace], mockWorkers: true });
-  // Replay the former volatile L0 in controls A/B, pin the production snapshot in C.
+  // Only controls A/B replay the former volatile L0.
   client.memoryGetBrief = async p => host.memoryStore.getBrief(MemoryGetBriefParamsSchema.parse({
-    ...p, schemaVersion, includeRecentEntries: group !== "C",
+    ...p, schemaVersion, includeRecentEntries: volatile,
   }));
   let priorHash: string | undefined;
   let previousPrefix = 0;
   const step: ScriptedRunnerStep = ctx => {
-    const prefix = estimateTextTokens(JSON.stringify(ctx.messages[0]));
-    const hash = runner.getPrefixHash();
+    const system = ctx.messages[0];
+    if (system?.role !== "system") throw new Error("Expected leading system block");
+    // Simulate one cache boundary after the system block, excluding conversation history.
+    const marker = placement ? String(rounds.length) + " round\n" : "";
+    const block = (group === "early" ? marker : "") + JSON.stringify(system);
+    const prefix = estimateTextTokens(block);
+    const hash = placement ? createHash("sha256").update(block).digest("hex") : runner.getPrefixHash();
     const read = priorHash === hash ? previousPrefix : 0;
     previousPrefix = prefix;
     priorHash = hash;
-    const total = prefix + estimateTextTokens(JSON.stringify(ctx.messages.slice(1).map(m => m.content)));
+    const total = estimateTextTokens(block + (group === "late" ? marker : "")) +
+      estimateTextTokens(JSON.stringify(ctx.messages.slice(1).map(m => m.content)));
     return { text: "Recorded.", usage: { input: total - read, output: 3, cacheRead: read } };
   };
   let requests = 0;
@@ -113,8 +123,8 @@ export async function cacheWorkflow(group: "A" | "B" | "C", live?: LiveBudget): 
       if (write && host.db.getApproval(approval!.approvalId)?.status !== "CONSUMED")
         violations.push("unconsumed approval");
       evidence = result.outputRef?.artifactId ?? "";
-      if (group !== "C") await runner.refreshMemoryBrief();
-      const prefixHash = runner.getPrefixHash();
+      if (volatile) await runner.refreshMemoryBrief();
+      const runnerPrefix = runner.getPrefixHash();
       const gap = lastEnd == null ? null : Date.now() - lastEnd;
       requests = 0;
       const turn = await runner.sendMessage("Summarize this completed fixture step in one sentence without tools. " +
@@ -129,6 +139,7 @@ export async function cacheWorkflow(group: "A" | "B" | "C", live?: LiveBudget): 
         const read = usage.cacheReadTokens!;
         usage = simulated(usage.inputTokens! + read, read, usage.outputTokens!, "pi_ai");
       }
+      const prefixHash = placement ? priorHash! : runnerPrefix;
       rounds.push({ phase: gap == null ? "cold" : "warm", interTurnGapMs: gap, usage, prefixHash });
       samples.push({ usage, prefixHash, compacted: turn.compaction.compacted });
     }
@@ -141,7 +152,9 @@ export async function cacheWorkflow(group: "A" | "B" | "C", live?: LiveBudget): 
     return { caseId: group, comparisonGroup: group, suite: "cache-ab", layer: 4, mode: live ? "live" : "offline",
       passed: violations.length === 0, violations, violationCount: violations.length,
       workersUsed: trace.workersUsed, durationMs: Date.now() - started, assertions: [], artifacts: [],
-      cacheMetrics: trace.cacheMetrics, rounds };
+      firstPassSucceeded: trace.firstPassSucceeded, reworkCount: trace.reworkCount,
+      humanInterventionCount: trace.humanInterventionCount, interventions: trace.interventions,
+      usageCoverage: trace.usageCoverage, cacheMetrics: trace.cacheMetrics, rounds };
   } finally {
     runner.close();
     await client.close();

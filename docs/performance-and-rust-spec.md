@@ -125,13 +125,16 @@ node scripts/bench-usage.mjs
 node scripts/bench-help.mjs
 node scripts/bench-rpc.mjs
 node scripts/bench-resources.mjs
+node scripts/bench-resources.mjs --external
 ```
 
 运行 [帮助基准](../scripts/bench-help.mjs) 前确认 PATH 中的 `zimo`（Windows 使用 `zimo.cmd`）指向当前构建。脚本交替采样直接入口与已安装命令，校验帮助输出一致。当前命令不覆盖交互就绪或双 Host 对照。真实模型评测使用 `pnpm evals:live`，需另行配置对应套件、凭据、隔离工作区及费用预算。跳过的用例不得计为通过。
 
 [四场景回放](../packages/evals/src/evals/worker-scenarios.eval.ts) 使用独立仓库、实际审批流程与 Host 调度，固定 mock 输出并估算输入。返工分别测新会话完整提示、复用完整提示、复用增量提示。结果见 `eval-reports/worker-scenarios.json` 和同名的 `-B`、`-C` 报告。按[交接文档第 7.1 节](./performance-handoff.md#71-c1-返工增量提示对照结果)交替运行，单独核对回退路径。脚本不推断真实模型质量。
 
-[资源基准](../scripts/bench-resources.mjs) 可用 `--smoke` 先检查 10 个组合。正式运行向 stdout 写入 JSONL，分别给出首次结果与预热后 30 次的 P50、P95。Runner 只加载 HostClient，mock Worker 在 Host 内运行。两进程 RSS 合计可能重复统计共享页。脚本检查 Host 退出和崩溃恢复状态，外部 CLI 及其后代需另测。详见[交接文档](./performance-handoff.md)。
+[缓存对照](../packages/evals/src/evals/cache-ab-offline.eval.ts) 的 early 和 late 组固定会话策略和总输入，只改变轮次标记相对系统块的位置。分别读取 `eval-reports/prefix-early.json` 和 `prefix-late.json`，按主模型和 Worker 核对归一化输入、未缓存输入及缓存读写。模拟费用单列。
+
+[资源基准](../scripts/bench-resources.mjs) 可用 `--smoke` 先检查 10 个组合。正式运行向 stdout 写入 JSONL，分别给出首次结果与预热后 30 次的 P50、P95。Runner 只加载 HostClient。默认在 Host 内运行 mock，`--external` 为每路启动一个 Node Worker 和一个辅助进程。控制面看 `peakMiB` 和 `cpuMs`，整树看 `treePeakMiB` 和 `treeCpuMs`。空闲时尚无 Worker，两者共用空闲值和任务吞吐。RSS 合计可能重复统计共享页。脚本核对进程退出和崩溃恢复状态，真实供应商 CLI 需另测。详见[交接文档](./performance-handoff.md)。
 
 [F2 基准](../scripts/bench-rpc.mjs) 每轮新建隔离仓库和 mock Host，用 Git fsmonitor 模拟 150 ms 延迟。确认 Git 已进入慢操作后，通过 stdio 并发发送 4 个 `query_task`，统计从发出到全部返回的墙钟时间。传入基线构建入口即可交替采样，例如 `node scripts/bench-rpc.mjs ../zimo-base/packages/host/dist/bin/zimo-host.js`。该脚本只比较 Node Host。取消、写入互斥和延迟遥测由 [Host 回归测试](../packages/host/src/__tests__/responsiveness.test.ts) 验证。
 

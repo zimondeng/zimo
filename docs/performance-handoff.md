@@ -1,20 +1,17 @@
 # Zimo 性能优化交接 · 2026-12-26
 
-**下一步测 C1 稳定缓存前缀，再补 C2 外部进程。** [本地验证失败摘要](#本地验证失败摘要)基于 `3217040`，按行补读基于 `9776fad`，审查对照基于 `d19006c`，返工对照基于 `43f2ae6`。主规格见 [性能优化与 Rust 引入规格](./performance-and-rust-spec.md)。当前分支 `main`。
+**下一步测 TUI 首次可输入和首次可见响应。** 本轮基于 `32c8608`，完成[等量前缀对照](#等量前缀对照)和第 7.3 节的外部 Node 进程测量。C1 每成功任务 Worker 输入下降 30% 的目标仍未达成。主规格见 [性能优化与 Rust 引入规格](./performance-and-rust-spec.md)。当前分支 `main`。
 
 ## 1. 先保护工作区
 
-仓库位于 `E:\work_space\zimo`。当前工作区有大量其他并行改动，尤其是模型路由、会话、记忆、适配器和验收逻辑。先核对以下输出，不要整仓暂存、重置或覆盖他人改动。
+仓库位于 `E:\work_space\zimo`。F2 期间曾存在并行改动，本轮开始时工作区干净。接手时先核对以下输出，避免覆盖他人改动。
 
 ```powershell
 git status --short
 git log -3 --oneline
 git diff --cached --stat
-git diff --cached -- packages/host/src/control/host-service.ts
-git diff -- packages/host/src/control/host-service.ts
+git diff --stat
 ```
-
-F2 提交之后，[host-service.ts](../packages/host/src/control/host-service.ts) 仍会显示 `MM` 或未暂存差异：那是其他任务的模型路由与验收逻辑，不是 F2。**不要对该文件整文件执行 git add，也不要使用 git commit -a。** 工作区里的 README、适配器、schema、runner、锁文件和模型路由文档都不属于 F2。
 
 ## 2. 已完成的工作
 
@@ -99,7 +96,7 @@ pnpm --filter @zimo/evals exec vitest run --config vitest.evals.config.ts src/ev
 
 固定回归集包括 Host 的审批范围、幂等和 Git 子进程回收，以及离线评测中的 `negative-paths`、`security-adversarial`、`autonomous-delivery` 和 `worker-scenarios`。四场景每轮 5 次模拟审批、1 次返工、0 项违规。恢复后读回原证据，重复提交同一幂等键不增加执行次数。跨会话防泄漏及审批绕过另由反例测试验证。模拟审批次数不等于真人操作耗时。
 
-独立快照通过类型检查、208 项测试和 53 项离线评测。另对默认构建排除的新增评测文件执行了 TypeScript 检查。`negative-paths` 验证了取消和超时后真实 Node 子进程被回收，尚未验证 Host 突然崩溃时外部 Worker 的整棵进程树。
+本轮通过构建、类型检查、244 项测试和 68 项离线评测。默认资源基准 10 个冒烟组合通过。`negative-paths` 验证取消和超时后真实 Node 子进程被回收，第 7.3 节另测 Host 崩溃时的受控 Node 进程树。未运行付费评测。
 
 **保留 TS。** 另跑三次四路成功场景，用 Node CPU profiler 同时采集 Runner 和 Host。Host 非空闲采样点分别为 140、126、123，项目中命中最多的 `initializeHostSchema` 只有 4、4、5 个点。内存库 5 万事件的 Usage 查询九轮中位数约 0.47 ms。短样本不足以确认值得迁移的计算热点。没有 Rust 对照或发布依据，继续使用 TS 默认路径，无需切换数据库或回退二进制。
 
@@ -181,11 +178,52 @@ Windows x64、Node 24.3.0。三轮交替先后顺序，每组各轮结果一致�
 pnpm --filter @zimo/evals exec vitest run --config vitest.evals.config.ts src/evals/worker-scenarios.eval.ts -t "local verification"
 ```
 
-下一项基于 `cache-workflow.ts` 固定会话复用策略，仅改变前缀稳定性。主模型与 Worker 分列，分别比较缓存读取、未缓存输入和归一化总输入。
+#### 等量前缀对照
 
-### 7.3 C2 补齐外部进程与交互测量
+原 A/B/C 基线中 B 刷新近期记忆，C 固定快照，两者主模型归一化输入分别为 25,928 和 25,051，相差 877。新增 [early / late](../packages/evals/src/harness/cache-workflow.ts) 沿用 C 的固定快照、自动复用、后两轮增量提示和五次派发。离线计量时将同一个轮次标记放在序列化系统消息之前或之后。只模拟系统块结束处的一个缓存边界，按相邻两次前缀完全相同计读，不模拟历史命中、过期或写入费用。
 
-扩展[资源基准](../scripts/bench-resources.mjs)，先用可控的本地 Node 子进程及其后代模拟外部 Worker。复用第 5 节的 1 路、4 路和五种场景。按同一时间点分别汇总控制面和整棵进程树的 RSS、CPU 及吞吐。优先验证 Host 突然退出后，所属进程全部退出、原派发保持 UNKNOWN、没有自动重试，也不影响其他会话。另测 TUI 启动至首次可输入、首次输入至可见响应，单列结果。
+| 每成功任务 | 归一化输入 | 缓存读 / 写 | 未缓存输入 | 估算美元 |
+|---|---:|---:|---:|---:|
+| 主模型 early | 25,066 | 0 / 0 | 25,066 | 0.0251110 |
+| 主模型 late | 25,066 | 19,328 / 0 | 5,738 | 0.0077158 |
+| Worker 两组各自合计 | 1,482 | 585 / 0 | 897 | 0.0010995 |
+
+三轮按 early 先、late 先、early 先运行，各组数值无波动。每组最终通过 3/3，刻意错修使首交通过 0/3。每次两次模拟审批、一次返工、零违规，Worker 用量覆盖 5/5，复用 2/5。主模型 late 首轮冷读为零，随后四轮各读 4,832，模拟未缓存输入下降 77.11%。按每百万输入、读取、输出分别 1、0.1、3 美元估算。Worker 归一化输入降幅为零，保留默认策略。该结果只描述模拟缓存边界，无法推断供应商账单。
+
+构建后运行下列命令，分组报告在 `eval-reports/prefix-{early,late}.json`，历史副本在 `eval-reports/history/`。
+
+```powershell
+foreach ($reverse in 0,1,0) {
+  $env:ZIMO_PREFIX_REVERSE = "$reverse"
+  pnpm --filter @zimo/evals exec vitest run --config vitest.evals.config.ts src/evals/cache-ab-offline.eval.ts -t "isolates prefix"
+}
+Remove-Item Env:ZIMO_PREFIX_REVERSE
+```
+
+### 7.3 C2 外部进程测量
+
+在第 5 节同一机器上运行[资源基准](../scripts/bench-resources.mjs)。每路 mock 适配器启动一个 Node Worker，Worker 再启动一个 Node 辅助进程。成功和慢响应分别等待 30、150 ms，超时设为 400 ms 以覆盖启动。取消和崩溃先等全部进程上报，再等 20 ms。与第 5 节负载不同，不据此计算性能回退。
+
+Host 每 10 ms 上报，Runner 同时取自身 RSS 和各后代最近样本求和，再取最大值。采样存在时间偏差，短峰可能漏计，共享页可能重复。CPU 含启动，突然退出只计至最后样本。墙钟从派发到取回结果，恢复包含退出检查和重启。空闲时两种范围相同，吞吐按同一批成功任务计算。
+
+每格新进程预热 3 次、正式测 30 次，首次结果单列在 JSONL。下表均为 P50/P95，RSS 单位 MiB，CPU 与墙钟单位 ms，吞吐单位成功任务/秒。
+
+| 场景 | 并发 | 空闲 RSS | 控制面峰值 | 整树峰值 | 控制面 CPU | 整树 CPU | 墙钟 | 吞吐 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| success | 1 | 141.7/142.1 | 145.8/146.4 | 246.0/246.6 | 373.0/451.0 | 434.0/497.0 | 140.7/163.3 | 7.1/7.6 |
+| success | 4 | 141.7/142.4 | 148.4/149.4 | 550.1/550.8 | 435.5/592.0 | 702.0/835.0 | 162.4/175.4 | 24.6/26.5 |
+| slow | 1 | 141.7/142.1 | 145.9/146.4 | 246.4/247.0 | 373.0/451.0 | 435.5/512.0 | 264.4/270.0 | 3.8/3.9 |
+| slow | 4 | 141.6/142.0 | 148.4/149.0 | 551.1/551.8 | 411.5/498.0 | 664.5/773.0 | 277.4/291.8 | 14.4/14.8 |
+| timeout | 1 | 141.7/142.2 | 146.3/146.9 | 247.5/248.0 | 404.0/482.0 | 464.5/558.0 | 423.2/431.5 | 0.0/0.0 |
+| timeout | 4 | 141.7/142.0 | 149.6/150.2 | 555.0/555.8 | 420.5/513.0 | 710.0/884.0 | 438.4/445.8 | 0.0/0.0 |
+| cancel | 1 | 141.8/142.1 | 145.9/146.7 | 246.2/246.7 | 372.5/483.0 | 419.0/529.0 | 129.5/145.4 | 0.0/0.0 |
+| cancel | 4 | 141.8/142.3 | 148.8/149.4 | 550.2/551.2 | 404.0/545.0 | 670.0/818.0 | 155.5/194.2 | 0.0/0.0 |
+| recovery | 1 | 141.8/142.2 | 145.3/145.9 | 246.2/246.7 | 575.0/716.0 | 621.5/777.0 | 300.4/329.5 | 0.0/0.0 |
+| recovery | 4 | 141.6/142.2 | 146.8/147.3 | 550.2/550.7 | 560.0/668.0 | 827.0/929.0 | 315.3/335.4 | 0.0/0.0 |
+
+含预热共 330 轮，记录并核对 825 个 Worker 和 825 个辅助进程退出。取消、超时在关闭 Host 前检查，崩溃在重启前检查。仅以信号 0 探活，强杀只使用当前 Host 的子进程句柄。66 轮恢复中，165 次原派发各保留一条同 ID 的 UNKNOWN 记录，独立 Node 对照进程仍存活。此检查只覆盖进程存活，尚未验证其他真实会话可继续工作。
+
+下一步单列 TUI 启动至首次可输入、首次输入至可见响应。真实 CLI、脱离父进程的后代和其他平台仍需单独验证。
 
 ### 7.4 每次改动都复跑 Q1，Rust 暂缓
 
@@ -200,5 +238,7 @@ pnpm test
 pnpm evals
 node scripts/bench-rpc.mjs
 node scripts/bench-resources.mjs
+node scripts/bench-resources.mjs --external --smoke
+node scripts/bench-resources.mjs --external > eval-reports/resources-external.jsonl
 node scripts/bench-usage.mjs
 ```
