@@ -16,6 +16,8 @@ import {
   splitNdjsonBuffer,
   type CancelTaskParams,
   type CancelTaskResult,
+  type CompleteTaskParams,
+  type CompleteTaskResult,
   type CreateTaskParams,
   type CreateTaskResult,
   type DecideApprovalParams,
@@ -48,6 +50,7 @@ import {
   type QueryTaskResult,
   type ReadResultParams,
   type ReadResultResult,
+  type RecoveryStatusResult,
   type RequestApprovalParams,
   type RequestApprovalResult,
   type RpcMethodName,
@@ -56,6 +59,8 @@ import {
   type TraceEvent,
   type UsageSummaryParams,
   type UsageSummaryResult,
+  type WorktreeManageParams,
+  type WorktreeManageResult,
 } from "@zimo/protocol";
 
 export type HostEventListener = (event: TraceEvent) => void;
@@ -129,6 +134,13 @@ export interface HostRpcClient {
   readResult(
     params: Omit<ReadResultParams, "schemaVersion">,
   ): Promise<ReadResultResult>;
+  completeTask(
+    params: Omit<CompleteTaskParams, "schemaVersion">,
+  ): Promise<CompleteTaskResult>;
+  recoveryStatus(): Promise<RecoveryStatusResult>;
+  worktreeManage(
+    params: Omit<WorktreeManageParams, "schemaVersion">,
+  ): Promise<WorktreeManageResult>;
   memorySearch(params?: Omit<MemorySearchParams, "schemaVersion">): Promise<MemorySearchResult>;
   memoryRead(params?: Omit<MemoryReadParams, "schemaVersion">): Promise<MemoryReadResult>;
   memoryGetBrief(params?: Omit<MemoryGetBriefParams, "schemaVersion">): Promise<MemoryGetBriefResult>;
@@ -503,6 +515,22 @@ export class HostClient implements HostRpcClient {
     return this.call("usage_summary", params);
   }
 
+  async completeTask(
+    params: Omit<CompleteTaskParams, "schemaVersion">,
+  ): Promise<CompleteTaskResult> {
+    return this.call("complete_task", params);
+  }
+
+  async recoveryStatus(): Promise<RecoveryStatusResult> {
+    return this.call("recovery_status", {});
+  }
+
+  async worktreeManage(
+    params: Omit<WorktreeManageParams, "schemaVersion">,
+  ): Promise<WorktreeManageResult> {
+    return this.call("worktree_manage", params);
+  }
+
   /**
    * Waits for an asynchronous Worker dispatch to reach a terminal status.
    * Primarily driven by Host `worker.finished` event notifications, with a
@@ -582,6 +610,27 @@ export class HostClient implements HostRpcClient {
 
       const unsubscribe = this.onEvent((event) => {
         if (event.dispatchId !== dispatchId) {
+          return;
+        }
+        if (event.eventType === "error" && event.status === "BLOCKED") {
+          const payload =
+            event.payload && typeof event.payload === "object"
+              ? (event.payload as Record<string, unknown>)
+              : {};
+          const msg =
+            typeof payload["message"] === "string"
+              ? payload["message"]
+              : typeof payload["reason"] === "string"
+                ? payload["reason"]
+                : "queued dispatch blocked";
+          finish(() =>
+            reject(
+              new ZimoRpcError(
+                "INVALID_STATE_TRANSITION",
+                `Dispatch "${dispatchId}" became BLOCKED: ${msg}`,
+              ),
+            ),
+          );
           return;
         }
         if (

@@ -9,6 +9,7 @@ import {
   MemorySearchHitSchema,
   ZimoRpcError,
   type MemoryEntryRecord,
+  type MemoryNoteRecord,
   type MemorySearchHit,
   type MemoryEntryKind,
   type MemoryScopeType,
@@ -274,11 +275,19 @@ export class MemoryStore {
           `SELECT ${fields},seq,title,substr(${body},1,320) snippet,run_id,task_id,created_at,
  ${like ? 3 : "source"} AS priority,count(*) OVER() AS total FROM ${table} ${join}
  ${clauses.length ? "WHERE " + clauses.join(" AND ") : ""}
- ORDER BY priority,${notes ? "updated_at DESC," : ""}seq DESC LIMIT ?`,
+ ORDER BY priority,${notes ? "version DESC,updated_at DESC," : ""}seq DESC LIMIT ?`,
         )
         .all(...bindings, ...args, limit);
+      const activeSourceCheck = notes && (p.status ?? "active") === "active";
       totalMatched += Number(rows[0]?.total ?? 0);
       for (const row of rows) {
+        if (
+          activeSourceCheck &&
+          !this.hasValidNoteSources(String(row.source_entry_ids_json ?? "[]"))
+        ) {
+          totalMatched = Math.max(0, totalMatched - 1);
+          continue;
+        }
         const hit = MemorySearchHitSchema.parse({
           ...decode(row),
           layer,
@@ -447,6 +456,60 @@ export class MemoryStore {
     return result;
   }
 
+  private hasValidNoteSources(sourceEntryIdsJson: string): boolean {
+    let ids: string[];
+    try {
+      const parsed = JSON.parse(sourceEntryIdsJson) as unknown;
+      ids = Array.isArray(parsed)
+        ? parsed.filter((x): x is string => typeof x === "string" && x.length > 0)
+        : [];
+    } catch {
+      return false;
+    }
+    if (ids.length === 0) return false;
+    const placeholders = ids.map(() => "?").join(", ");
+    const row = this.sql
+      .prepare(
+        `SELECT 1 FROM memory_entries WHERE entry_id IN (${placeholders}) LIMIT 1`,
+      )
+      .get(...ids);
+    return Boolean(row);
+  }
+
+  findActiveNotesBySlugPrefix(
+    scopeType: MemoryScopeType,
+    scopeId: string,
+    slugPrefix: string,
+  ): MemoryNoteRecord[] {
+    const normalizedScopeId = scopeType === "global" ? "" : scopeId.trim();
+    const escapedPrefix = slugPrefix.replace(/[\\%_]/g, "\\$&");
+    const rows = this.sql
+      .prepare(
+        `SELECT * FROM memory_notes WHERE status='active' AND scope_type=? AND scope_id=? AND slug LIKE ? ESCAPE '\\' ORDER BY version DESC, updated_at DESC, seq DESC`,
+      )
+      .all(scopeType, normalizedScopeId, `${escapedPrefix}%`);
+    return rows.map((r) => MemoryNoteRecordSchema.parse(decode(r)));
+  }
+
+  supersedeNote(noteId: string, supersededBy: string): boolean {
+    if (!noteId || !supersededBy || noteId === supersededBy) {
+      return false;
+    }
+    const targetExists = this.sql
+      .prepare("SELECT 1 FROM memory_notes WHERE note_id=?")
+      .get(supersededBy);
+    if (!targetExists) {
+      return false;
+    }
+    const now = new Date().toISOString();
+    const res = this.sql
+      .prepare(
+        `UPDATE memory_notes SET status='superseded', superseded_by=?, updated_at=? WHERE note_id=? AND status='active'`,
+      )
+      .run(supersededBy, now, noteId);
+    return res.changes > 0;
+  }
+
   private context(
     type: MemoryScopeType,
     id: string | undefined,
@@ -460,14 +523,17 @@ export class MemoryStore {
  AND (expires_at IS NULL OR expires_at>?) ORDER BY scope,key`,
       )
       .all(key, global ? "global" : key, new Date().toISOString());
-    const notes = this.sql
+    const rawNotes = this.sql
       .prepare(
-        `SELECT note_id,title,body,category,version FROM memory_notes WHERE status='active'
+        `SELECT note_id,title,body,category,version,scope_type,source_entry_ids_json FROM memory_notes WHERE status='active'
  AND ((scope_type=? AND scope_id=?) OR (? AND scope_type='global'))
- AND category IN ('rule','decision'${compact ? "" : ",'pitfall','open_question'"})
- ORDER BY category IN ('rule','decision') DESC,updated_at DESC,seq DESC`,
+ AND category IN ('rule','decision','pitfall'${compact ? "" : ",'open_question'"})
+ ORDER BY category IN ('rule','decision') DESC, (scope_type!='global') DESC, version DESC, updated_at DESC, seq DESC`,
       )
       .all(type, type === "global" ? "" : id!.trim(), Number(global));
+    const notes = rawNotes.filter((n) =>
+      this.hasValidNoteSources(String(n.source_entry_ids_json ?? "[]")),
+    );
     return { key, profiles, notes };
   }
 

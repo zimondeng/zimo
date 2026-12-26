@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   plan_version      INTEGER NOT NULL DEFAULT 0,
   status            TEXT NOT NULL,
   version           INTEGER NOT NULL DEFAULT 1,
+  budget_json       TEXT,
+  stop_reason       TEXT,
   created_at        TEXT NOT NULL,
   updated_at        TEXT NOT NULL
 );
@@ -115,7 +117,22 @@ CREATE TABLE IF NOT EXISTS events (
   created_at    TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS task_acceptance (
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id               TEXT NOT NULL REFERENCES tasks(task_id),
+  criterion             TEXT NOT NULL,
+  passed                INTEGER NOT NULL,
+  evidence_artifact_id  TEXT REFERENCES artifacts(artifact_id),
+  evidence_summary      TEXT,
+  verified_by           TEXT NOT NULL DEFAULT 'host',
+  dispatch_id           TEXT REFERENCES executions(dispatch_id),
+  plan_version          INTEGER NOT NULL DEFAULT 0,
+  write_dispatch_id     TEXT,
+  recorded_at           TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_run_id ON tasks(run_id);
+CREATE INDEX IF NOT EXISTS idx_task_acceptance_task_id ON task_acceptance(task_id, id);
 CREATE INDEX IF NOT EXISTS idx_executions_task_id ON executions(task_id);
 CREATE INDEX IF NOT EXISTS idx_executions_status ON executions(status);
 CREATE INDEX IF NOT EXISTS idx_approvals_task_id ON approvals(task_id);
@@ -278,5 +295,11 @@ export function initializeHostSchema(db: DatabaseSync): void {
   const hasOriginalPrompt = taskColumns.some((col) => col.name === "original_prompt");
   if (!hasOriginalPrompt) {
     db.exec("ALTER TABLE tasks ADD COLUMN original_prompt TEXT");
+  }
+  if (!taskColumns.some((col) => col.name === "budget_json")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN budget_json TEXT");
+  }
+  if (!taskColumns.some((col) => col.name === "stop_reason")) {
+    db.exec("ALTER TABLE tasks ADD COLUMN stop_reason TEXT");
   }
 }

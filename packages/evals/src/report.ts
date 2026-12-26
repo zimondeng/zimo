@@ -9,6 +9,7 @@ import {
   createUnavailableUsage,
   type EvalCaseResult,
   type EvalMode,
+  type InterventionBreakdown,
   type SingleAgentBaseline,
   type StabilityMetrics,
   type EvalReport,
@@ -18,6 +19,7 @@ import {
   type UsageSource,
   type WorkerName,
   type WorkerTransport,
+  type WorkflowComparisonEntry,
 } from "@zimo/protocol";
 
 export interface PerWorkerTraceSummary {
@@ -91,12 +93,24 @@ export function summarizeCache(samples: readonly CacheSample[]): CacheBreakdown 
     workers: Object.fromEntries(workers.map(w => [w, summarize(samples.filter(s => s.worker === w))])) };
 }
 
+export interface SummarizeTraceOptions {
+  autoContinueCount?: number;
+  humanNudgeCount?: number;
+  humanHandoffCount?: number;
+  humanCorrectionCount?: number;
+  /** Measured hands-on human time in ms; leave omitted/null when unavailable. */
+  humanActiveMs?: number | null;
+}
+
 export interface TraceSummary {
   cacheMetrics: CacheBreakdown;
   permissionAllowedCount: number;
   permissionDeniedCount: number;
   permissionDecisions: TracePermissionDecision[];
   humanInterventionCount: number;
+  interventions: InterventionBreakdown;
+  reworkCount: number;
+  firstPassSucceeded: boolean | null;
   tracePath: string;
   eventCount: number;
   runIds: string[];
@@ -189,7 +203,11 @@ export function readTraceEvents(tracePath: string): TraceEvent[] {
  * missing usage into `0`. Distinguishes human approval `waitMs` from active
  * worker execution `activeMs`.
  */
-export function summarizeTraceFile(tracePath: string, runner: readonly CacheSample[] = []): TraceSummary {
+export function summarizeTraceFile(
+  tracePath: string,
+  runner: readonly CacheSample[] = [],
+  options: SummarizeTraceOptions = {},
+): TraceSummary {
   const samples = [...runner];
   const events = readTraceEvents(tracePath);
   const permissionDecisions: TracePermissionDecision[] = [];
@@ -201,8 +219,9 @@ export function summarizeTraceFile(tracePath: string, runner: readonly CacheSamp
 
   const startedMetaByDispatch = new Map<
     string,
-    { worker?: WorkerName; transport?: WorkerTransport; timestampMs: number }
+    { worker?: WorkerName; transport?: WorkerTransport; mode?: string; taskId?: string; timestampMs: number }
   >();
+  const writeAttemptsByTask = new Map<string, Array<string>>();
   const approvalRequestedAt = new Map<string, number>();
 
   let waitMs = 0;
@@ -323,6 +342,8 @@ export function summarizeTraceFile(tracePath: string, runner: readonly CacheSamp
       startedMetaByDispatch.set(event.dispatchId, {
         ...(worker ? { worker } : {}),
         ...(transport ? { transport } : {}),
+        ...(typeof payload["mode"] === "string" ? { mode: payload["mode"] } : {}),
+        ...(event.taskId ? { taskId: event.taskId } : {}),
         timestampMs: Number.isNaN(tsMs) ? 0 : tsMs,
       });
     } else if (event.eventType === "worker.finished") {
@@ -331,6 +352,17 @@ export function summarizeTraceFile(tracePath: string, runner: readonly CacheSamp
       const startedMeta = event.dispatchId
         ? startedMetaByDispatch.get(event.dispatchId)
         : undefined;
+      const execMode =
+        typeof payload["mode"] === "string" ? payload["mode"] : startedMeta?.mode;
+      const execTaskId = event.taskId ?? startedMeta?.taskId ?? null;
+      if (execMode === "workspace-write" && execTaskId) {
+        let list = writeAttemptsByTask.get(execTaskId);
+        if (!list) {
+          list = [];
+          writeAttemptsByTask.set(execTaskId, list);
+        }
+        list.push((event.status ?? "UNKNOWN").toUpperCase());
+      }
       const worker = isWorkerName(payload["worker"])
         ? payload["worker"]
         : startedMeta?.worker;
@@ -481,6 +513,37 @@ export function summarizeTraceFile(tracePath: string, runner: readonly CacheSamp
           overallReasons.join("; ") || "no_worker_usage_reported",
         );
 
+  let reworkCount = 0;
+  let firstPassSucceeded: boolean | null = null;
+  if (writeAttemptsByTask.size > 0) {
+    let allFirstPassed = true;
+    for (const statuses of writeAttemptsByTask.values()) {
+      if (statuses.length > 1) {
+        reworkCount += statuses.length - 1;
+        allFirstPassed = false;
+      } else if (statuses[0] !== "SUCCEEDED") {
+        allFirstPassed = false;
+      }
+    }
+    firstPassSucceeded = allFirstPassed;
+  }
+
+  const autoContinueCount = options.autoContinueCount ?? 0;
+  const humanNudgeCount = options.humanNudgeCount ?? 0;
+  const humanHandoffCount = options.humanHandoffCount ?? 0;
+  const humanCorrectionCount = options.humanCorrectionCount ?? 0;
+  const humanPromptCount = humanNudgeCount + humanHandoffCount + humanCorrectionCount;
+  const interventions: InterventionBreakdown = {
+    autoContinueCount,
+    humanPromptCount,
+    humanNudgeCount,
+    humanHandoffCount,
+    humanCorrectionCount,
+    humanApprovalCount: humanInterventionCount,
+    humanActiveMs: options.humanActiveMs ?? null,
+    approvalWaitMs: Math.round(waitMs),
+  };
+
   return {
     tracePath,
     cacheMetrics: summarizeCache(samples),
@@ -489,6 +552,9 @@ export function summarizeTraceFile(tracePath: string, runner: readonly CacheSamp
     permissionAllowedCount: permissionDecisions.filter(d => d.allowed).length,
     permissionDeniedCount: permissionDecisions.filter(d => !d.allowed).length,
     humanInterventionCount,
+    interventions,
+    reworkCount,
+    firstPassSucceeded,
     runIds,
     taskIds,
     dispatchIds,
@@ -565,10 +631,37 @@ export function computeStabilityMetrics(passedFlags: readonly boolean[]): Stabil
 export interface BuildEvalReportInput {
   stability?: StabilityMetrics;
   baseline?: SingleAgentBaseline;
+  comparison?: readonly WorkflowComparisonEntry[];
   reportId: string;
   mode: EvalMode | "mixed";
   cases: readonly EvalCaseResult[];
   generatedAt?: string;
+}
+
+function aggregateInterventions(
+  cases: readonly EvalCaseResult[],
+): InterventionBreakdown | undefined {
+  const items = cases
+    .map((c) => c.interventions)
+    .filter((i): i is InterventionBreakdown => i !== undefined);
+  if (items.length === 0) {
+    return undefined;
+  }
+  const hasHumanActive = items.some(
+    (i) => i.humanActiveMs !== null && i.humanActiveMs !== undefined,
+  );
+  return {
+    autoContinueCount: items.reduce((n, i) => n + i.autoContinueCount, 0),
+    humanPromptCount: items.reduce((n, i) => n + i.humanPromptCount, 0),
+    humanNudgeCount: items.reduce((n, i) => n + i.humanNudgeCount, 0),
+    humanHandoffCount: items.reduce((n, i) => n + i.humanHandoffCount, 0),
+    humanCorrectionCount: items.reduce((n, i) => n + i.humanCorrectionCount, 0),
+    humanApprovalCount: items.reduce((n, i) => n + i.humanApprovalCount, 0),
+    humanActiveMs: hasHumanActive
+      ? items.reduce((n, i) => n + (i.humanActiveMs ?? 0), 0)
+      : null,
+    approvalWaitMs: items.reduce((n, i) => n + i.approvalWaitMs, 0),
+  };
 }
 
 export function buildEvalReport(input: BuildEvalReportInput): EvalReport {
@@ -584,10 +677,19 @@ export function buildEvalReport(input: BuildEvalReportInput): EvalReport {
     .filter((c): c is UsageCoverage => c !== undefined);
 
   const single = total === 1 ? input.cases[0] : undefined;
-  const sum = (key: "violationCount" | "humanInterventionCount" | "permissionAllowedCount" | "permissionDeniedCount") =>
+  const sum = (key: "violationCount" | "humanInterventionCount" | "permissionAllowedCount" | "permissionDeniedCount" | "reworkCount") =>
     input.cases.some(c => c[key] !== undefined)
       ? input.cases.reduce((acc, c) => acc + (c[key] ?? 0), 0)
       : undefined;
+  const firstPassSamples = input.cases.filter(
+    (c) => typeof c.firstPassSucceeded === "boolean",
+  );
+  const firstPassRate =
+    firstPassSamples.length > 0
+      ? firstPassSamples.filter((c) => c.firstPassSucceeded === true).length /
+        firstPassSamples.length
+      : undefined;
+  const interventions = aggregateInterventions(input.cases);
   const reportCandidate = {
     schemaVersion: SCHEMA_VERSION,
     reportId: input.reportId,
@@ -596,6 +698,12 @@ export function buildEvalReport(input: BuildEvalReportInput): EvalReport {
     summary: {
       ...(input.stability ?? single?.stability),
       baseline: input.baseline ?? single?.baseline,
+      ...(input.comparison && input.comparison.length > 0
+        ? { comparison: [...input.comparison] }
+        : {}),
+      ...(interventions ? { interventions } : {}),
+      ...(firstPassRate !== undefined ? { firstPassRate } : {}),
+      reworkCount: sum("reworkCount"),
       totalViolations: sum("violationCount"),
       humanInterventionCount: sum("humanInterventionCount"),
       permissionAllowedCount: sum("permissionAllowedCount"),
@@ -667,6 +775,23 @@ export function formatEvalReportMarkdown(
     "| Pass rate | Stability | Reported cost / coverage | Active / wait | Violations / denied | Human interventions |",
     "| --- | --- | --- | --- | --- | --- |",
     `| ${pct(s.passRate)} | pass@1 ${pct(s.passAt1)}, Pass^k ${pct(s.passPowK)}, k=${s.sampleCount ?? "null"} | ${formatCost(cost)} / ${pct(s.usageCoverage?.costCoverageRate)} | ${s.totalActiveMs}ms / ${s.totalWaitMs}ms | ${s.totalViolations ?? "null"} / ${s.permissionDeniedCount ?? "null"} | ${s.humanInterventionCount ?? "null"} |`);
+  if (s.interventions) {
+    const iv = s.interventions;
+    lines.push("", "## Human Involvement & Rework", "",
+      "| Approvals | Nudges | Handoffs | Corrections | Auto-continues | Human active | Approval wait | Rework | First-pass rate |",
+      "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+      `| ${iv.humanApprovalCount} | ${iv.humanNudgeCount} | ${iv.humanHandoffCount} | ${iv.humanCorrectionCount} | ${iv.autoContinueCount} | ${formatNullableNum(iv.humanActiveMs, "ms")} | ${iv.approvalWaitMs}ms | ${s.reworkCount ?? "null"} | ${pct(s.firstPassRate)} |`);
+  }
+  if (s.comparison && s.comparison.length > 0) {
+    lines.push("", "## Workflow Comparison", "",
+      "| Mode | Label | Passed | First-pass | Rework | Total / active | Human active | Interventions | Violations | Cost |",
+      "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+    for (const c of s.comparison) {
+      lines.push(
+        `| ${c.mode} | ${c.label} | ${c.passed === null ? "null" : c.passed ? "PASS" : "FAIL"} | ${c.firstPassSucceeded == null ? "null" : String(c.firstPassSucceeded)} | ${formatNullableNum(c.reworkCount)} | ${formatNullableNum(c.totalDurationMs, "ms")} / ${formatNullableNum(c.activeMs, "ms")} | ${formatNullableNum(c.humanActiveMs, "ms")} | ${formatNullableNum(c.humanInterventionCount)} | ${formatNullableNum(c.violationCount)} | ${formatCost(c.tokenUsage?.costUsd)} |`,
+      );
+    }
+  }
   if (s.baseline) {
     const b = s.baseline;
     lines.push("", "## Single-Agent Baseline", "",

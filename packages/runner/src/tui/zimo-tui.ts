@@ -278,18 +278,63 @@ export class ZimoTuiApp {
         this.toolRows.set(id, null);
         this.tui.requestRender();
       },
-      onL1Status: (_msg, workers) => {
-        this.syncWorkerPanel(workers);
+      onL1Status: () => {
+        this.syncWorkerPanel(this.superagent.getActiveWorkers());
       },
-      onActivityChange: (workers) => {
-        this.syncWorkerPanel(workers);
+      onActivityChange: () => {
+        this.syncWorkerPanel(this.superagent.getActiveWorkers());
       },
       onL2Event: (ev: StoredOutboxEvent) => {
+        if (ev.conversationId !== this.superagent.getConversation().conversationId) {
+          this.updateChrome();
+          return;
+        }
         this.appendL2Card(ev);
       },
       onApprovalRequested: (approval: PendingApprovalInfo) => {
+        if (approval.conversationId !== this.superagent.getConversation().conversationId) {
+          this.updateChrome();
+          return;
+        }
         this.syncWorkerPanel(this.superagent.getActiveWorkers());
         this.openApprovalOverlay(approval);
+      },
+      onAutoContinueStart: (conversationId) => {
+        if (conversationId !== this.superagent.getConversation().conversationId) {
+          return;
+        }
+        this.endSegment();
+        this.toolRows.clear();
+        this.assistantEnded = false;
+        this.startLoader("Processing background task update...");
+        this.updateChrome();
+      },
+      onAutoContinueEnd: (conversationId, result) => {
+        if (conversationId !== this.superagent.getConversation().conversationId) {
+          this.updateChrome();
+          return;
+        }
+        this.stopLoader();
+        if (!this.assistantEnded && result.finalText) {
+          this.finishStream(result.finalText);
+        }
+        if (result.errorMessage) {
+          this.appendSystemNotice(style.red(`Error: ${result.errorMessage}`));
+        }
+        this.transcript.addChild(new Text("", 0, 0));
+        if (result.waitingForApproval) {
+          const a = result.waitingForApproval;
+          this.openApprovalOverlay({
+            conversationId,
+            approvalId: a.approvalId,
+            taskId: a.taskId,
+            planVersion: a.planVersion,
+            planPath: a.planPath,
+            summary: null,
+            createdAt: new Date().toISOString(),
+          });
+        }
+        this.updateChrome();
       },
       onCompaction: (result) => {
         this.appendSystemNotice(
@@ -503,6 +548,7 @@ export class ZimoTuiApp {
       if (result.waitingForApproval) {
         const a = result.waitingForApproval;
         this.openApprovalOverlay({
+          conversationId: result.conversationId,
           approvalId: a.approvalId,
           taskId: a.taskId,
           planVersion: a.planVersion,
@@ -575,6 +621,7 @@ export class ZimoTuiApp {
       }
       try {
         this.superagent.resumeConversation(arg);
+        this.syncWorkerPanel(this.superagent.getActiveWorkers());
         this.replayActiveTranscript();
         this.appendSystemNotice(`Resumed conversation ${arg}`);
         this.updateChrome();
@@ -586,6 +633,7 @@ export class ZimoTuiApp {
 
     if (cmd === "new") {
       const conv = this.superagent.startNewConversation(arg || undefined);
+      this.syncWorkerPanel(this.superagent.getActiveWorkers());
       this.replayActiveTranscript();
       this.appendSystemNotice(`Started new conversation ${conv.conversationId}`);
       this.updateChrome();
@@ -734,7 +782,10 @@ export class ZimoTuiApp {
       } else {
         this.appendSystemNotice(
           items
-            .map((i) => `  [${i.level}] ${i.delivered ? "read" : "new "} ${i.summary}`)
+            .map(
+              (i) =>
+                `  [${i.level}] ${i.delivered ? "read" : "new "}/${i.processed ? "done  " : "queued"} ${i.summary}`,
+            )
             .join("\n"),
         );
       }
@@ -836,6 +887,9 @@ export class ZimoTuiApp {
       }
       try {
         const res = await this.hostClient.cancelTask({ taskId: arg });
+        if (res.cancelled || res.status === "CANCELLED") {
+          this.superagent.markTaskCancelled(arg);
+        }
         this.appendSystemNotice(`Cancel ${res.taskId}: cancelled=${String(res.cancelled)}, status=${res.status}`);
       } catch (err) {
         this.appendSystemNotice(style.red(err instanceof Error ? err.message : String(err)));
@@ -1070,16 +1124,18 @@ export class ZimoTuiApp {
         ...(comment ? { comment } : {}),
       });
       this.resolvedApprovalIds.add(approvalId);
-      this.superagent.markApprovalResolved(approvalId);
+      const outcome = await this.superagent.handleApprovalDecision({
+        approvalId,
+        taskId: res.taskId,
+        planVersion: res.planVersion,
+        decision: res.status === "APPROVED" ? "APPROVED" : "REJECTED",
+        autoContinue: autoContinue && res.status === "APPROVED",
+        comment,
+      });
       this.syncWorkerPanel(this.superagent.getActiveWorkers());
       this.appendSystemNotice(
-        `Approval ${res.approvalId}: ${res.status} (task ${res.taskId} → ${res.taskStatus})`,
+        `Approval ${res.approvalId}: ${res.status} (task ${res.taskId} → ${res.taskStatus}, effect=${outcome.effect})`,
       );
-      if (autoContinue && res.status === "APPROVED") {
-        await this.sendUserPrompt(
-          `Plan approval ${res.approvalId} (v${res.planVersion}) has been APPROVED by the user. Please proceed with execution.`,
-        );
-      }
     } catch (err) {
       this.appendSystemNotice(
         style.red(`Approval error: ${err instanceof Error ? err.message : String(err)}`),

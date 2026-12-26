@@ -3,6 +3,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   UsageSchema,
+  type AcceptanceCheck,
   type ApprovalRecord,
   type ApprovalStatus,
   type ArtifactKind,
@@ -12,6 +13,7 @@ import {
   type ExecutionSummary,
   type RunStatus,
   type SessionStatus,
+  type TaskBudget,
   type TaskRecord,
   type TaskStatus,
   type TraceEventSource,
@@ -204,6 +206,18 @@ function mapRunRow(row: RawRow): RunRecord {
   };
 }
 
+function parseTaskBudget(raw: string | null): TaskBudget | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as TaskBudget)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function mapTaskRow(row: RawRow): TaskRecord {
   const originalPrompt = asNullableString(row.original_prompt);
   return {
@@ -222,8 +236,24 @@ function mapTaskRow(row: RawRow): TaskRecord {
     planVersion: asNumber(row.plan_version, "plan_version"),
     status: asString(row.status, "status") as TaskStatus,
     version: asNumber(row.version, "version"),
+    budget: parseTaskBudget(asNullableString(row.budget_json)),
+    stopReason: asNullableString(row.stop_reason),
     createdAt: asString(row.created_at, "created_at"),
     updatedAt: asString(row.updated_at, "updated_at"),
+  };
+}
+
+function mapAcceptanceRow(row: RawRow): AcceptanceCheck {
+  return {
+    criterion: asString(row.criterion, "criterion"),
+    passed: asNumber(row.passed, "passed") !== 0,
+    evidenceArtifactId: asNullableString(row.evidence_artifact_id),
+    evidenceSummary: asNullableString(row.evidence_summary),
+    verifiedBy: asString(row.verified_by, "verified_by"),
+    dispatchId: asNullableString(row.dispatch_id),
+    planVersion: asNumber(row.plan_version, "plan_version"),
+    writeDispatchId: asNullableString(row.write_dispatch_id),
+    recordedAt: asString(row.recorded_at, "recorded_at"),
   };
 }
 
@@ -468,8 +498,8 @@ export class HostDatabase {
       .prepare(
         `INSERT INTO tasks (
            task_id, run_id, parent_task_id, goal, original_prompt, constraints_json, acceptance_json,
-           workspace, plan_version, status, version, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           workspace, plan_version, status, version, budget_json, stop_reason, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         task.taskId,
@@ -483,9 +513,57 @@ export class HostDatabase {
         task.planVersion,
         task.status,
         task.version,
+        task.budget ? JSON.stringify(task.budget) : null,
+        task.stopReason ?? null,
         task.createdAt,
         task.updatedAt,
       );
+  }
+
+  updateTaskStopReason(taskId: string, stopReason: string | null, updatedAt: string): void {
+    this.db
+      .prepare(`UPDATE tasks SET stop_reason = ?, updated_at = ? WHERE task_id = ?`)
+      .run(stopReason, updatedAt, taskId);
+  }
+
+  insertAcceptanceCheck(taskId: string, check: AcceptanceCheck): void {
+    this.db
+      .prepare(
+        `INSERT INTO task_acceptance (
+           task_id, criterion, passed, evidence_artifact_id, evidence_summary,
+           verified_by, dispatch_id, plan_version, write_dispatch_id, recorded_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        taskId,
+        check.criterion,
+        check.passed ? 1 : 0,
+        check.evidenceArtifactId ?? null,
+        check.evidenceSummary ?? null,
+        check.verifiedBy,
+        check.dispatchId ?? null,
+        check.planVersion,
+        check.writeDispatchId ?? null,
+        check.recordedAt,
+      );
+  }
+
+  listAcceptanceChecks(taskId: string): AcceptanceCheck[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM task_acceptance WHERE task_id = ? ORDER BY id ASC`)
+      .all(taskId) as RawRow[];
+    return rows.map(mapAcceptanceRow);
+  }
+
+  getTaskLatestWriteDispatchId(taskId: string): string | null {
+    const row = this.db
+      .prepare(
+        `SELECT dispatch_id FROM executions
+         WHERE task_id = ? AND mode = 'workspace-write'
+         ORDER BY attempt DESC LIMIT 1`,
+      )
+      .get(taskId) as RawRow | undefined;
+    return row ? asNullableString(row.dispatch_id) : null;
   }
 
   getTask(taskId: string): TaskRecord | null {

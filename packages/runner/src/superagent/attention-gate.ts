@@ -1,6 +1,10 @@
 import type { TraceEvent } from "@zimo/protocol";
 import type { HostRpcClient } from "../rpc/host-client.js";
-import type { StoredOutboxEvent, SuperagentSessionStore } from "./session-store.js";
+import type {
+  StoredOutboxEvent,
+  StoredUnattributedEvent,
+  SuperagentSessionStore,
+} from "./session-store.js";
 
 export type AttentionLevel = "L0" | "L1" | "L2";
 
@@ -14,7 +18,15 @@ const TERMINAL_STATUSES = new Set([
   "UNKNOWN",
 ]);
 
+export const AUTO_CONTINUE_STATUSES = new Set([
+  "SUCCEEDED",
+  "FAILED",
+  "TIMEOUT",
+  "UNKNOWN",
+]);
+
 export interface ActiveWorkerSnapshot {
+  conversationId: string | null;
   dispatchId: string;
   taskId: string | null;
   worker: string;
@@ -30,6 +42,7 @@ export interface ActiveWorkerSnapshot {
 }
 
 export interface PendingApprovalInfo {
+  conversationId: string | null;
   approvalId: string;
   taskId: string | null;
   planVersion: number | null;
@@ -197,7 +210,9 @@ export function classifyHostEvent(event: TraceEvent): ClassifiedAttentionEvent {
       kind: event.eventType,
       taskId,
       dispatchId,
-      dedupeKey: dispatchId ? `worker.finished:${dispatchId}:${status}` : null,
+      dedupeKey: dispatchId
+        ? `worker.finished:${dispatchId}:${status}`
+        : `worker.finished:${event.eventId}`,
       summary,
       payload,
     };
@@ -246,6 +261,7 @@ export interface AttentionGateOptions {
   getConversationId: () => string;
   onL1Status?: (message: string, activeWorkers: ActiveWorkerSnapshot[]) => void;
   onL2Event?: (event: StoredOutboxEvent) => void;
+  onUnattributedEvent?: (event: StoredUnattributedEvent) => void;
   onActivityChange?: (activeWorkers: ActiveWorkerSnapshot[]) => void;
   onApprovalRequested?: (approval: PendingApprovalInfo) => void;
   onRawEvent?: (event: TraceEvent) => void;
@@ -259,10 +275,12 @@ export class AttentionGate {
     activeWorkers: ActiveWorkerSnapshot[],
   ) => void;
   private readonly onL2Event?: (event: StoredOutboxEvent) => void;
+  private readonly onUnattributedEvent?: (event: StoredUnattributedEvent) => void;
   private readonly onActivityChange?: (activeWorkers: ActiveWorkerSnapshot[]) => void;
   private readonly onApprovalRequested?: (approval: PendingApprovalInfo) => void;
   private readonly onRawEvent?: (event: TraceEvent) => void;
   private readonly activeWorkers = new Map<string, ActiveWorkerSnapshot>();
+  private readonly dispatchConversations = new Map<string, string>();
   private readonly pendingApprovals = new Map<string, PendingApprovalInfo>();
   private unsubscribe: (() => void) | null = null;
 
@@ -271,9 +289,37 @@ export class AttentionGate {
     this.getConversationId = options.getConversationId;
     this.onL1Status = options.onL1Status;
     this.onL2Event = options.onL2Event;
+    this.onUnattributedEvent = options.onUnattributedEvent;
     this.onActivityChange = options.onActivityChange;
     this.onApprovalRequested = options.onApprovalRequested;
     this.onRawEvent = options.onRawEvent;
+  }
+
+  bindTask(taskId: string, conversationId: string, runId?: string | null): string {
+    return this.store.bindTaskConversation(taskId, conversationId, runId);
+  }
+
+  resolveConversationId(
+    taskId: string | null,
+    dispatchId?: string | null,
+  ): string | null {
+    if (taskId) {
+      const bound = this.store.getTaskConversationId(taskId);
+      if (bound) {
+        return bound;
+      }
+    }
+    if (dispatchId) {
+      const cached = this.dispatchConversations.get(dispatchId);
+      if (cached) {
+        return cached;
+      }
+      const active = this.activeWorkers.get(dispatchId);
+      if (active?.conversationId) {
+        return active.conversationId;
+      }
+    }
+    return null;
   }
 
   attach(hostClient: HostRpcClient): void {
@@ -290,12 +336,18 @@ export class AttentionGate {
     }
   }
 
-  getActiveWorkers(): ActiveWorkerSnapshot[] {
-    return Array.from(this.activeWorkers.values());
+  getActiveWorkers(conversationId?: string): ActiveWorkerSnapshot[] {
+    const all = Array.from(this.activeWorkers.values());
+    return conversationId === undefined
+      ? all
+      : all.filter((w) => w.conversationId === conversationId);
   }
 
-  getPendingApprovals(): PendingApprovalInfo[] {
-    return Array.from(this.pendingApprovals.values());
+  getPendingApprovals(conversationId?: string): PendingApprovalInfo[] {
+    const all = Array.from(this.pendingApprovals.values());
+    return conversationId === undefined
+      ? all
+      : all.filter((a) => a.conversationId === conversationId);
   }
 
   resolvePendingApproval(approvalId: string): void {
@@ -321,14 +373,23 @@ export class AttentionGate {
     return this.store.listRecentOutbox(cid, limit);
   }
 
+  listUnattributedEvents(limit = 50): StoredUnattributedEvent[] {
+    return this.store.listUnattributedEvents(limit);
+  }
+
   handleEvent(event: TraceEvent): ClassifiedAttentionEvent {
     const classified = classifyHostEvent(event);
     const dispatchId = classified.dispatchId;
     const payload = event.payload ?? {};
+    const ownerCid = this.resolveConversationId(classified.taskId, dispatchId);
+    if (ownerCid && dispatchId) {
+      this.dispatchConversations.set(dispatchId, ownerCid);
+    }
     let activityChanged = false;
 
     if (event.eventType === "worker.started" && dispatchId) {
       this.activeWorkers.set(dispatchId, {
+        conversationId: ownerCid,
         dispatchId,
         taskId: classified.taskId,
         worker: asString(payload["worker"]) ?? event.source,
@@ -350,6 +411,9 @@ export class AttentionGate {
       const activityTitle =
         asString(payload["title"]) ?? asString(payload["kind"]);
       if (existing) {
+        if (!existing.conversationId && ownerCid) {
+          existing.conversationId = ownerCid;
+        }
         existing.lastActivityAt = event.timestamp;
         if (activityTitle) {
           existing.lastActivity = activityTitle;
@@ -369,11 +433,13 @@ export class AttentionGate {
       }
     } else if (event.eventType === "worker.finished" && dispatchId) {
       this.activeWorkers.delete(dispatchId);
+      this.dispatchConversations.delete(dispatchId);
       activityChanged = true;
     } else if (event.eventType === "approval.requested") {
       const approvalId = asString(payload["approvalId"]);
-      if (approvalId) {
+      if (approvalId && ownerCid) {
         const info: PendingApprovalInfo = {
+          conversationId: ownerCid,
           approvalId,
           taskId: classified.taskId,
           planVersion: asNumber(payload["planVersion"]),
@@ -388,6 +454,48 @@ export class AttentionGate {
       const approvalId = asString(payload["approvalId"]);
       if (approvalId) {
         this.pendingApprovals.delete(approvalId);
+        const decision = asString(payload["decision"]) ?? event.status ?? "DECIDED";
+        if (decision === "REJECTED") {
+          this.store.markOutboxProcessedForApproval(approvalId, "approval_rejected");
+        }
+        if (ownerCid) {
+          this.store.enqueueOutbox({
+            conversationId: ownerCid,
+            level: "L2",
+            kind: "approval.decided",
+            taskId: classified.taskId,
+            dispatchId,
+            dedupeKey: `approval.decided:${approvalId}`,
+            summary: formatPyramidSummary(
+              `Approval ${decision}`,
+              [
+                `approvalId=${approvalId}`,
+                classified.taskId ? `task=${classified.taskId}` : "",
+                asNumber(payload["planVersion"]) !== null
+                  ? `v${asNumber(payload["planVersion"])}`
+                  : "",
+              ],
+            ),
+            payload,
+            origin: "host_event",
+            delivered: false,
+            processed: true,
+            processedReason:
+              decision === "REJECTED" ? "approval_rejected" : "approval_decided_host",
+            createdAt: event.timestamp,
+          });
+        }
+      }
+    }
+
+    if (event.eventType === "worker.finished") {
+      const status = (event.status ?? asString(payload["status"]) ?? "UNKNOWN").toUpperCase();
+      if (status === "CANCELLED" && classified.taskId) {
+        this.store.markTaskCancelled(classified.taskId, event.timestamp);
+        this.store.markOutboxProcessedForTask(classified.taskId, "task_cancelled", [
+          "worker.finished",
+          "approval.continue",
+        ]);
       }
     }
 
@@ -399,8 +507,46 @@ export class AttentionGate {
     if (classified.level === "L1") {
       this.onL1Status?.(classified.summary, this.getActiveWorkers());
     } else if (classified.level === "L2") {
+      if (!ownerCid) {
+        const unattributed = this.store.enqueueUnattributedEvent({
+          level: "L2",
+          kind: classified.kind,
+          taskId: classified.taskId,
+          dispatchId: classified.dispatchId,
+          dedupeKey: classified.dedupeKey ?? `event:${event.eventId}`,
+          summary: classified.summary,
+          payload: classified.payload,
+          createdAt: event.timestamp,
+        });
+        if (unattributed) {
+          this.onUnattributedEvent?.(unattributed);
+        }
+        return classified;
+      }
+
+      const terminalStatus =
+        classified.kind === "worker.finished"
+          ? (event.status ?? asString(payload["status"]) ?? "UNKNOWN").toUpperCase()
+          : null;
+      const isCancelledTask = this.store.hasCancelledEventForDispatchOrTask(
+        classified.taskId,
+        classified.dispatchId,
+      );
+      let processed = true;
+      let processedReason: string | null = "record_only";
+      if (classified.kind === "approval.requested") {
+        processedReason = "awaiting_human_approval";
+      } else if (classified.kind === "worker.finished" && terminalStatus) {
+        if (terminalStatus === "CANCELLED" || isCancelledTask) {
+          processedReason = "task_cancelled";
+        } else if (AUTO_CONTINUE_STATUSES.has(terminalStatus)) {
+          processed = false;
+          processedReason = null;
+        }
+      }
+
       const stored = this.store.enqueueOutbox({
-        conversationId: this.getConversationId(),
+        conversationId: ownerCid,
         level: "L2",
         kind: classified.kind,
         taskId: classified.taskId,
@@ -408,6 +554,10 @@ export class AttentionGate {
         dedupeKey: classified.dedupeKey,
         summary: classified.summary,
         payload: classified.payload,
+        origin: "host_event",
+        delivered: false,
+        processed,
+        processedReason,
         createdAt: event.timestamp,
       });
       if (stored) {

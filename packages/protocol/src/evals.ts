@@ -56,8 +56,40 @@ export const SingleAgentBaselineSchema = z.object({
 });
 export type SingleAgentBaseline = z.infer<typeof SingleAgentBaselineSchema>;
 
+export const InterventionBreakdownSchema = z.object({
+  autoContinueCount: z.number().int().nonnegative().default(0),
+  humanPromptCount: z.number().int().nonnegative().default(0),
+  humanNudgeCount: z.number().int().nonnegative().default(0),
+  humanHandoffCount: z.number().int().nonnegative().default(0),
+  humanCorrectionCount: z.number().int().nonnegative().default(0),
+  humanApprovalCount: z.number().int().nonnegative().default(0),
+  /** Measured hands-on human time in ms; null when unmeasured (never substitute approvalWaitMs). */
+  humanActiveMs: z.number().nonnegative().nullable().optional(),
+  approvalWaitMs: z.number().nonnegative().default(0),
+});
+export type InterventionBreakdown = z.infer<typeof InterventionBreakdownSchema>;
+
+export const WorkflowComparisonEntrySchema = z.object({
+  mode: z.enum(["single-agent", "manual-coordinated", "zimo"]),
+  label: z.string().min(1),
+  passed: z.boolean().nullable(),
+  firstPassSucceeded: z.boolean().nullable().optional(),
+  reworkCount: z.number().int().nonnegative().nullable().optional(),
+  totalDurationMs: z.number().nonnegative().nullable().optional(),
+  activeMs: z.number().nonnegative().nullable().optional(),
+  humanActiveMs: z.number().nonnegative().nullable().optional(),
+  humanInterventionCount: z.number().int().nonnegative().nullable().optional(),
+  interventions: InterventionBreakdownSchema.optional(),
+  tokenUsage: UsageSchema.nullable().optional(),
+  violationCount: z.number().int().nonnegative().nullable().optional(),
+});
+export type WorkflowComparisonEntry = z.infer<typeof WorkflowComparisonEntrySchema>;
+
 const evalCounters = {
   humanInterventionCount: z.number().int().nonnegative().optional(),
+  interventions: InterventionBreakdownSchema.optional(),
+  reworkCount: z.number().int().nonnegative().optional(),
+  firstPassSucceeded: z.boolean().nullable().optional(),
   permissionAllowedCount: z.number().int().nonnegative().optional(),
   permissionDeniedCount: z.number().int().nonnegative().optional(),
   baseline: SingleAgentBaselineSchema.optional(),
@@ -105,6 +137,8 @@ export type EvalCaseResult = z.infer<typeof EvalCaseResultSchema>;
 
 export const EvalReportSummarySchema = z.object({
   ...evalCounters,
+  firstPassRate: z.number().min(0).max(1).nullable().optional(),
+  comparison: z.array(WorkflowComparisonEntrySchema).optional(),
   totalViolations: z.number().int().nonnegative().optional(),
   ...StabilityMetricsSchema.partial().shape,
   total: z.number().int().nonnegative(),

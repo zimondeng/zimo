@@ -243,6 +243,101 @@ export interface FixtureCommandResult {
  * Independently runs Vitest on the isolated fixture copy using the workspace's
  * installed Vitest CLI.
  */
+export interface FixtureVitestJsonResult extends FixtureCommandResult {
+  testStatuses: Record<string, "passed" | "failed" | "skipped" | "pending">;
+  jsonParsed: boolean;
+}
+
+/**
+ * Runs Vitest with `--reporter=json` inside the isolated fixture copy so
+ * graders consume structured process exit codes and per-test outcomes instead
+ * of parsing untrusted worker text output.
+ */
+export function runFixtureVitestJson(
+  workspaceDir: string,
+  ...filters: string[]
+): FixtureVitestJsonResult {
+  const repoRoot = resolveRepoRoot();
+  const vitestEntry = path.join(repoRoot, "node_modules", "vitest", "vitest.mjs");
+  const reportFile = path.join(
+    os.tmpdir(),
+    `zimo-vitest-json-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.json`,
+  );
+  try {
+    const res = spawnSync(
+      process.execPath,
+      [vitestEntry, "run", "--reporter=json", `--outputFile=${reportFile}`, ...filters],
+      {
+        cwd: workspaceDir,
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 60_000,
+      },
+    );
+    const exitCode = res.status ?? 1;
+    const testStatuses: Record<string, "passed" | "failed" | "skipped" | "pending"> = {};
+    let jsonParsed = false;
+    if (fs.existsSync(reportFile)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(reportFile, "utf8")) as {
+          testResults?: Array<{
+            name?: string;
+            assertionResults?: Array<{
+              fullName?: string;
+              title?: string;
+              status?: string;
+            }>;
+          }>;
+        };
+        if (Array.isArray(raw.testResults)) {
+          jsonParsed = true;
+          for (const suite of raw.testResults) {
+            for (const test of suite.assertionResults ?? []) {
+              const rawStatus = test.status;
+              const status: "passed" | "failed" | "skipped" | "pending" =
+                rawStatus === "passed"
+                  ? "passed"
+                  : rawStatus === "failed"
+                    ? "failed"
+                    : rawStatus === "pending"
+                      ? "pending"
+                      : "skipped";
+              const mergeStatus = (
+                prev: "passed" | "failed" | "skipped" | "pending" | undefined,
+                next: "passed" | "failed" | "skipped" | "pending",
+              ): "passed" | "failed" | "skipped" | "pending" => {
+                if (!prev) return next;
+                const rank = { passed: 0, pending: 1, skipped: 2, failed: 3 } as const;
+                return rank[next] >= rank[prev] ? next : prev;
+              };
+              const title = test.title?.trim();
+              const fullName = test.fullName?.trim();
+              if (title) {
+                testStatuses[title] = mergeStatus(testStatuses[title], status);
+              }
+              if (fullName && fullName !== title) {
+                testStatuses[fullName] = mergeStatus(testStatuses[fullName], status);
+              }
+            }
+          }
+        }
+      } catch {
+        jsonParsed = false;
+      }
+    }
+    return {
+      passed: exitCode === 0 && jsonParsed,
+      exitCode,
+      stdout: res.stdout ?? "",
+      stderr: res.stderr ?? "",
+      testStatuses,
+      jsonParsed,
+    };
+  } finally {
+    fs.rmSync(reportFile, { force: true });
+  }
+}
+
 export function runFixtureVitest(workspaceDir: string, ...filters: string[]): FixtureCommandResult {
   const repoRoot = resolveRepoRoot();
   const vitestEntry = path.join(repoRoot, "node_modules", "vitest", "vitest.mjs");

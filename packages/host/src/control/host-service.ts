@@ -10,11 +10,14 @@ import {
   RPC_METHOD_SCHEMAS,
   ZimoRpcError,
   createUnavailableUsage, normalizeUsageMetrics, UsageSchema,
+  type AcceptanceCheck,
   type ApprovalRecord,
   type ArtifactKind,
   type ArtifactRef,
   type CancelTaskParams,
   type CancelTaskResult,
+  type CompleteTaskParams,
+  type CompleteTaskResult,
   type CreateTaskParams,
   type CreateTaskResult,
   type DecideApprovalParams,
@@ -29,6 +32,9 @@ import {
   type HostInfoResult,
   type ListWorkersParams,
   type ListWorkersResult,
+  type MemoryEntryRecord,
+  type MemoryNoteRecord,
+  type MemoryUpsertNoteParams,
   type MessageWorkerParams,
   type MessageWorkerResult,
   type QualityGrade,
@@ -36,11 +42,15 @@ import {
   type QueryTaskResult,
   type ReadResultParams,
   type ReadResultResult,
+  type RecoveryStatusResult,
   type RequestApprovalParams,
   type RequestApprovalResult,
   type RpcMethodName,
   type RpcParamsByMethod,
   type RpcResultByMethod,
+  type RunStatus,
+  type TaskBudget,
+  type TaskBudgetUsage,
   type TaskRecord,
   type TaskStatus,
   type Usage,
@@ -53,6 +63,7 @@ import {
   type WorkerName,
   type WorkerProbeResult,
   type WorkerRole,
+  type WorktreeManageResult,
   type WorkerRunHandle,
   type WorkerUsageBreakdown,
 } from "@zimo/protocol";
@@ -76,6 +87,18 @@ import {
   type TraceEventListener,
 } from "./trace-writer.js";
 import { WorkspaceGuard } from "./workspace-guard.js";
+import {
+  captureWorkspaceBaseline,
+  computeBaselineDeltaPaths,
+  type WorkspaceBaselineSnapshot,
+} from "./verification.js";
+import { GitWorktreeManager } from "./worktree-manager.js";
+import { inspectRecoveryState } from "./recovery.js";
+import { TaskScheduler } from "./scheduler.js";
+import {
+  WorkerCooldownTracker,
+  type ActiveWorkerCooldown,
+} from "./worker-health.js";
 
 export type WorkerAdapterCollection =
   | readonly WorkerAdapter[]
@@ -89,8 +112,28 @@ export interface HostServiceOptions {
   hostImpl?: HostImpl;
   defaultTimeoutMs?: number;
   defaultCancelGracePeriodMs?: number;
+  maxConcurrentExecutions?: number;
+  defaultTaskBudget?: TaskBudget;
   tokenOptimizer?: TokenOptimizerTelemetry | TokenOptimizerOptions | false;
 }
+
+const DEFAULT_MAX_CONCURRENT_EXECUTIONS = 8;
+
+const DEFAULT_MAX_TASK_ATTEMPTS = 12;
+const DEFAULT_MAX_CONSECUTIVE_NO_PROGRESS = 4;
+const TERMINAL_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set([
+  "DONE",
+  "FAILED",
+  "CANCELLED",
+  "BLOCKED",
+  "UNKNOWN",
+]);
+const WRITE_ALLOWED_APPROVAL_ACTIONS: ReadonlySet<string> = new Set([
+  "approve_plan",
+  "workspace-write",
+  "approve_rework",
+  "approve_edit",
+]);
 
 interface ActiveExecution {
   dispatchId: string;
@@ -110,6 +153,7 @@ interface ActiveExecution {
   cancelRequested: boolean;
   timedOutByHost: boolean;
   flushProgress: () => void;
+  baseline: WorkspaceBaselineSnapshot | null;
   finalizePromise: Promise<void>;
   resolveFinalize: () => void;
 }
@@ -222,6 +266,8 @@ export class HostService {
   readonly memoryStore: MemoryStore;
   readonly sqlSandbox: ReadOnlySqlSandbox;
   readonly workspaceGuard: WorkspaceGuard;
+  readonly worktreeManager: GitWorktreeManager;
+  readonly workerCooldowns = new WorkerCooldownTracker();
   readonly traceWriter: TraceWriter;
 
   private readonly adapters: Map<WorkerName, WorkerAdapter>;
@@ -229,9 +275,28 @@ export class HostService {
   private readonly probeInFlight = new Map<WorkerName, Promise<WorkerProbeResult>>();
   private readonly activeExecutions = new Map<string, ActiveExecution>();
   private readonly finalizingExecutions = new Set<Promise<void>>();
+  private readonly scheduler = new TaskScheduler();
+  private readonly queuedDispatches = new Map<
+    string,
+    {
+      dispatchId: string;
+      sessionId: string;
+      attempt: number;
+      queuedAt: string;
+      params: DispatchTaskParams;
+      canonicalWorkspace: string;
+    }
+  >();
+  private drainingQueue = false;
+  private drainQueueRequested = false;
+  private activeDrainPromise: Promise<void> | null = null;
+  private readonly launchingTasks = new Set<string>();
+  private readonly launchCancelRequested = new Set<string>();
   private readonly tokenOptimizer: TokenOptimizerTelemetry | null;
   private readonly defaultTimeoutMs: number;
   private readonly defaultCancelGracePeriodMs: number;
+  private readonly maxConcurrentExecutions: number;
+  private readonly defaultTaskBudget: TaskBudget | undefined;
   private closing = false;
   private closed = false;
 
@@ -242,6 +307,11 @@ export class HostService {
       options.defaultTimeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS;
     this.defaultCancelGracePeriodMs =
       options.defaultCancelGracePeriodMs ?? DEFAULT_CANCEL_GRACE_PERIOD_MS;
+    this.maxConcurrentExecutions = Math.max(
+      1,
+      Math.floor(options.maxConcurrentExecutions ?? DEFAULT_MAX_CONCURRENT_EXECUTIONS),
+    );
+    this.defaultTaskBudget = options.defaultTaskBudget;
 
     fs.mkdirSync(this.zimoHome, { recursive: true });
     fs.mkdirSync(path.join(this.zimoHome, "artifacts"), { recursive: true });
@@ -254,6 +324,9 @@ export class HostService {
       fallbackReadOnlyDb: this.db.getDbPath() === ":memory:" ? this.db.raw : undefined,
     });
     this.workspaceGuard = new WorkspaceGuard(options.allowedWorkspaces);
+    this.worktreeManager = new GitWorktreeManager(
+      path.join(this.zimoHome, "worktrees"),
+    );
     this.traceWriter = new TraceWriter(this.zimoHome, this.db);
     this.adapters = normalizeAdapters(options.adapters);
 
@@ -319,6 +392,8 @@ export class HostService {
         );
         if (task && task.status === "RUNNING") {
           this.db.updateTaskStatus(task.taskId, "UNKNOWN", now, task.version);
+          this.db.updateTaskStopReason(task.taskId, "host_restarted_before_completion", now);
+          this.reconcileRunStatus(task.runId, now);
         }
       });
 
@@ -342,11 +417,65 @@ export class HostService {
     }
   }
 
-  private recordMemoryEntrySafe(input: MemoryEntryInput): void {
+  private recordMemoryEntrySafe(input: MemoryEntryInput): MemoryEntryRecord | null {
     try {
-      this.memoryStore.appendEntry(input);
+      return this.memoryStore.appendEntry(input).entry;
     } catch {
       console.warn(`Memory capture failed for ${input.kind}`);
+      return null;
+    }
+  }
+
+  private recordLifecycleMemoryNoteSafe(
+    params: MemoryUpsertNoteParams,
+  ): MemoryNoteRecord | null {
+    try {
+      return this.memoryStore.upsertNote(params).note;
+    } catch {
+      console.warn(`Lifecycle memory note failed for ${params.slug}`);
+      return null;
+    }
+  }
+
+  private supersedeTaskPitfallsSafe(
+    workspace: string,
+    taskId: string,
+    runId: string,
+    sourceEntryId: string,
+    summary: string,
+  ): void {
+    try {
+      const activePitfalls = this.memoryStore.findActiveNotesBySlugPrefix(
+        "workspace",
+        workspace,
+        `pitfall:task:${taskId}`,
+      );
+      if (activePitfalls.length === 0) {
+        return;
+      }
+      const resolution = this.recordLifecycleMemoryNoteSafe({
+        schemaVersion: 1,
+        slug: `resolution:task:${taskId}`,
+        scopeType: "workspace",
+        scopeId: workspace,
+        category: "fact",
+        title: `Resolved earlier failure for ${taskId}`,
+        body: summary,
+        tags: ["resolution", taskId],
+        sourceEntryIds: [sourceEntryId],
+        runId,
+        taskId,
+        status: "active",
+        createdBy: "host:lifecycle",
+      });
+      if (!resolution) {
+        return;
+      }
+      for (const pitfall of activePitfalls) {
+        this.memoryStore.supersedeNote(pitfall.noteId, resolution.noteId);
+      }
+    } catch {
+      console.warn(`Failed to supersede pitfall notes for ${taskId}`);
     }
   }
 
@@ -395,6 +524,14 @@ export class HostService {
         return (await this.readResult(
           rawParams as ReadResultParams,
         )) as RpcResultByMethod[M];
+      case "complete_task":
+        return (await this.completeTask(
+          rawParams as CompleteTaskParams,
+        )) as RpcResultByMethod[M];
+      case "recovery_status":
+        return (await this.recoveryStatus(rawParams)) as RpcResultByMethod[M];
+      case "worktree_manage":
+        return (await this.worktreeManage(rawParams)) as RpcResultByMethod[M];
       case "usage_summary":
         return (await this.usageSummary(
           rawParams as UsageSummaryParams,
@@ -532,9 +669,12 @@ export class HostService {
         planVersion: 0,
         status: "READY",
         version: 1,
+        budget: params.budget ?? null,
+        stopReason: null,
         createdAt: now,
         updatedAt: now,
       });
+      this.reconcileRunStatus(runId, now);
     });
 
     this.recordMemoryEntrySafe({
@@ -847,15 +987,63 @@ export class HostService {
         now,
         task.version,
       );
+      this.db.updateTaskStopReason(
+        task.taskId,
+        params.decision === "REJECTED" && nextTaskStatus === "BLOCKED"
+          ? "approval_rejected"
+          : null,
+        now,
+      );
+      this.reconcileRunStatus(task.runId, now);
       return { updatedApproval: apr, updatedTask: tsk };
     });
 
-    this.recordMemoryEntrySafe({
+    const approvalEntry = this.recordMemoryEntrySafe({
       kind: "approval.decided", idempotencyKey: `l2:approval.decided:${approval.approvalId}`,
       sourceRef: approval.approvalId, runId: task.runId, taskId: task.taskId, workspace: task.workspace,
       title: params.decision, content: params.comment ?? params.decision,
       createdAt: now, metadata: { decidedBy: params.decidedBy },
     });
+    if (approvalEntry) {
+      try {
+        const priorDecisionNotes = this.memoryStore.findActiveNotesBySlugPrefix(
+          "workspace",
+          task.workspace,
+          `decision:task:${task.taskId}:`,
+        );
+        if (
+          params.decision === "REJECTED" ||
+          Boolean(params.comment?.trim()) ||
+          priorDecisionNotes.length > 0
+        ) {
+          const commentText = params.comment?.trim() || "(no comment)";
+          const created = this.recordLifecycleMemoryNoteSafe({
+            schemaVersion: 1,
+            slug: `decision:task:${task.taskId}:v${updatedApproval.planVersion}`,
+            scopeType: "workspace",
+            scopeId: task.workspace,
+            category: "decision",
+            title: `Plan v${updatedApproval.planVersion} ${params.decision} (${task.taskId})`,
+            body: `decision=${params.decision}; decidedBy=${params.decidedBy}; planVersion=v${updatedApproval.planVersion}; approvalId=${updatedApproval.approvalId}; comment=${commentText}. Invalidated when a newer plan version is decided for this task.`,
+            tags: ["decision", params.decision.toLowerCase(), task.taskId],
+            sourceEntryIds: [approvalEntry.entryId],
+            runId: task.runId,
+            taskId: task.taskId,
+            status: "active",
+            createdBy: "host:lifecycle",
+          });
+          if (created) {
+            for (const prior of priorDecisionNotes) {
+              if (prior.noteId !== created.noteId) {
+                this.memoryStore.supersedeNote(prior.noteId, created.noteId);
+              }
+            }
+          }
+        }
+      } catch {
+        console.warn(`Decision memory update failed for ${task.taskId}`);
+      }
+    }
 
     this.traceWriter.emit({
       runId: task.runId,
@@ -894,7 +1082,33 @@ export class HostService {
       "dispatch_task",
     );
 
-    // Gate 1: Idempotency deduplication
+    // Gate 1: Idempotency deduplication (active/historical DB + queued scheduler)
+    for (const queued of this.queuedDispatches.values()) {
+      if (queued.params.idempotencyKey === params.idempotencyKey) {
+        if (
+          queued.params.taskId !== params.taskId ||
+          queued.params.worker !== params.worker ||
+          queued.params.role !== params.role ||
+          queued.params.mode !== params.mode
+        ) {
+          throw new ZimoRpcError(
+            "DUPLICATE_DISPATCH",
+            `idempotencyKey ${params.idempotencyKey} was already used for a queued dispatch (${queued.dispatchId})`,
+            { existingDispatchId: queued.dispatchId },
+          );
+        }
+        return {
+          dispatchId: queued.dispatchId,
+          taskId: queued.params.taskId,
+          sessionId: queued.sessionId,
+          attempt: queued.attempt,
+          worker: queued.params.worker,
+          status: "QUEUED",
+          idempotentHit: true,
+          startedAt: queued.queuedAt,
+        };
+      }
+    }
     const existingByKey = this.db.getExecutionByIdempotencyKey(
       params.idempotencyKey,
     );
@@ -911,6 +1125,9 @@ export class HostService {
           { existingDispatchId: existingByKey.dispatchId },
         );
       }
+      const managedWt = this.worktreeManager
+        .listManaged()
+        .find((wt) => wt.taskId === existingByKey.taskId);
       return {
         dispatchId: existingByKey.dispatchId,
         taskId: existingByKey.taskId,
@@ -921,6 +1138,9 @@ export class HostService {
         worker: existingByKey.worker,
         status: existingByKey.status,
         idempotentHit: true,
+        ...(managedWt
+          ? { worktreePath: managedWt.path, worktreeBranch: managedWt.branch }
+          : {}),
         startedAt: existingByKey.startedAt,
       };
     }
@@ -940,7 +1160,7 @@ export class HostService {
       );
     }
 
-    // Gate 2: Single active execution per task
+    // Gate 2: Single active execution per task (running or queued)
     const activeExec = this.db.getActiveExecutionByTask(task.taskId);
     if (activeExec) {
       throw new ZimoRpcError(
@@ -949,24 +1169,206 @@ export class HostService {
         { activeDispatchId: activeExec.dispatchId },
       );
     }
+    const queuedExec = this.queuedDispatches.get(task.taskId);
+    if (queuedExec) {
+      throw new ZimoRpcError(
+        "TASK_ALREADY_RUNNING",
+        `Task ${task.taskId} already has a queued dispatch: ${queuedExec.dispatchId} (QUEUED)`,
+        { activeDispatchId: queuedExec.dispatchId },
+      );
+    }
+    if (this.launchingTasks.has(task.taskId)) {
+      throw new ZimoRpcError(
+        "TASK_ALREADY_RUNNING",
+        `Task ${task.taskId} is currently launching a queued dispatch`,
+      );
+    }
 
     // Gate 3: Workspace containment check
     const canonicalWorkspace = this.workspaceGuard.assertAllowed(
       params.workspace,
     );
 
-    this.assertWorkspaceAvailable(params.mode, canonicalWorkspace);
+    const deps = params.dependsOn ?? [];
+    const validateDeps = () => {
+      for (const depId of deps) {
+        if (depId === task.taskId) {
+          throw new ZimoRpcError(
+            "INVALID_PARAMS",
+            `Task ${task.taskId} cannot depend on itself`,
+          );
+        }
+        const depTask = this.db.getTask(depId);
+        if (!depTask) {
+          throw new ZimoRpcError(
+            "INVALID_PARAMS",
+            `Dependency task not found: ${depId}`,
+          );
+        }
+        if (
+          depTask.status === "FAILED" ||
+          depTask.status === "CANCELLED" ||
+          depTask.status === "BLOCKED"
+        ) {
+          throw new ZimoRpcError(
+            "INVALID_STATE_TRANSITION",
+            `Dependency ${depId} is ${depTask.status}; cannot dispatch ${task.taskId}`,
+          );
+        }
+      }
+    };
+    validateDeps();
+    const checkPendingDeps = () =>
+      deps.some((depId) => this.db.getTask(depId)?.status !== "DONE");
 
-    // Gate 4: Approval gate for workspace-write when planVersion > 0 or requireApproval === true
+    const wantsWorktree =
+      params.useWorktree === true && params.mode === "workspace-write";
+    const initialHasConflict =
+      !wantsWorktree &&
+      params.mode === "workspace-write" &&
+      this.hasWorkspaceWriteConflict(canonicalWorkspace);
+    const initialShouldQueue =
+      !wantsWorktree &&
+      ((params.queueOnConflict === true &&
+        (initialHasConflict || this.isAtConcurrencyLimit())) ||
+        checkPendingDeps());
+    if (!wantsWorktree && !initialShouldQueue) {
+      this.assertWorkspaceAvailable(params.mode, canonicalWorkspace);
+      if (this.isAtConcurrencyLimit()) {
+        throw new ZimoRpcError(
+          "INVALID_STATE_TRANSITION",
+          `Host concurrency limit reached (${this.maxConcurrentExecutions} active executions). Retry with queueOnConflict=true or wait for active executions to finish.`,
+        );
+      }
+    }
+
+    // Gate 4: Approval & budget gates (approval is validated, NOT consumed while queued)
     const validatedApproval = this.enforceApprovalGate({
       task,
       mode: params.mode,
+      canonicalWorkspace,
       requireApproval: params.requireApproval === true,
       approvalId: params.approvalId,
       planVersion: params.planVersion,
     });
+    this.enforceBudgetGate(task);
 
     const adapter = await this.requireAvailableAdapter(params.worker);
+
+    // Re-check active/queued/launching/deps synchronously after async adapter probe.
+    if (this.closing || this.closed) {
+      throw new ZimoRpcError(
+        "INVALID_STATE_TRANSITION",
+        "Host is shutting down",
+      );
+    }
+    const postProbeActive = this.db.getActiveExecutionByTask(task.taskId);
+    if (postProbeActive) {
+      throw new ZimoRpcError(
+        "TASK_ALREADY_RUNNING",
+        `Task ${task.taskId} already has an active execution: ${postProbeActive.dispatchId} (${postProbeActive.status})`,
+        { activeDispatchId: postProbeActive.dispatchId },
+      );
+    }
+    if (this.queuedDispatches.has(task.taskId) || this.launchingTasks.has(task.taskId)) {
+      throw new ZimoRpcError(
+        "TASK_ALREADY_RUNNING",
+        `Task ${task.taskId} already has a queued or launching dispatch`,
+      );
+    }
+    validateDeps();
+
+    // Re-check queue conditions synchronously after async adapter probe to close races.
+    const shouldQueueNow =
+      !wantsWorktree &&
+      ((params.queueOnConflict === true &&
+        ((params.mode === "workspace-write" &&
+          this.hasWorkspaceWriteConflict(canonicalWorkspace)) ||
+          this.isAtConcurrencyLimit())) ||
+        checkPendingDeps());
+    if (shouldQueueNow) {
+      const queuedDispatchId = generateId("disp");
+      const queuedSessionId = `queued:${queuedDispatchId}`;
+      const attempt = this.db.getNextAttemptNumber(task.taskId);
+      const queuedAt = new Date().toISOString();
+      this.queuedDispatches.set(task.taskId, {
+        dispatchId: queuedDispatchId,
+        sessionId: queuedSessionId,
+        attempt,
+        queuedAt,
+        params,
+        canonicalWorkspace,
+      });
+      this.scheduler.enqueue({
+        taskId: task.taskId,
+        runId: task.runId,
+        priority: params.priority ?? 0,
+        createdAt: queuedAt,
+        dependsOn: deps,
+        workspace: canonicalWorkspace,
+        mode: params.mode,
+        worker: params.worker,
+      });
+      void this.drainQueuedDispatches();
+      return {
+        dispatchId: queuedDispatchId,
+        taskId: task.taskId,
+        sessionId: queuedSessionId,
+        attempt,
+        worker: adapter.name,
+        status: "QUEUED",
+        idempotentHit: false,
+        startedAt: queuedAt,
+      };
+    }
+
+    // Create isolated managed Git Worktree only after approval & budget gates pass.
+    if (this.isAtConcurrencyLimit()) {
+      throw new ZimoRpcError(
+        "INVALID_STATE_TRANSITION",
+        `Host concurrency limit reached (${this.maxConcurrentExecutions} active executions). Retry with queueOnConflict=true or wait for active executions to finish.`,
+      );
+    }
+    let worktree: { path: string; branch: string } | null = null;
+    let effectiveWorkspace = canonicalWorkspace;
+    if (wantsWorktree) {
+      try {
+        const created = this.worktreeManager.createForTask({
+          repoRoot: canonicalWorkspace,
+          taskId: task.taskId,
+        });
+        worktree = { path: created.path, branch: created.branch };
+        effectiveWorkspace = created.path;
+      } catch (err) {
+        throw new ZimoRpcError(
+          "INVALID_STATE_TRANSITION",
+          `Failed to create managed git worktree for ${task.taskId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      this.assertWorkspaceAvailable(params.mode, effectiveWorkspace);
+    }
+
+    return await this.launchValidatedDispatch({
+      task,
+      params,
+      effectiveWorkspace,
+      validatedApproval,
+      adapter,
+      worktree,
+    });
+  }
+
+  private async launchValidatedDispatch(input: {
+    task: TaskRecord;
+    params: DispatchTaskParams;
+    effectiveWorkspace: string;
+    validatedApproval: ApprovalRecord | null;
+    adapter: WorkerAdapter;
+    worktree?: { path: string; branch: string } | null;
+    dispatchId?: string;
+  }): Promise<DispatchTaskResult> {
+    const { task, params, effectiveWorkspace, validatedApproval, adapter } = input;
+    const worktree = input.worktree ?? null;
 
     const promptText = params.handoff
       ? formatHandoffPrompt(params.handoff, params.prompt, task.originalPrompt)
@@ -977,7 +1379,7 @@ export class HostService {
     const policy = process.env.ZIMO_SESSION_AFFINITY === "off" && requestedPolicy === "auto"
       ? "force_new" : requestedPolicy;
     const { session, reason } = selectReusableSession(this.db.listSessionsByTask(task.taskId), {
-      ...params, workspace: canonicalWorkspace, sessionPolicy: policy, transport: probe.transport,
+      ...params, workspace: effectiveWorkspace, sessionPolicy: policy, transport: probe.transport,
       supportsResume: probe.supportsResume && !!adapter.resume && probe.transport !== "native-cli",
       model: adapter.defaultModel ?? null,
     });
@@ -999,6 +1401,7 @@ export class HostService {
         params.deltaPrompt ?? promptText);
     };
     const launched = await this.launchExecution({
+      ...(input.dispatchId ? { dispatchId: input.dispatchId } : {}),
       task,
       adapter,
       sessionId,
@@ -1008,7 +1411,7 @@ export class HostService {
       fallback: session && policy === "auto" ? fallback : undefined,
       role: params.role,
       mode: params.mode,
-      workspace: canonicalWorkspace,
+      workspace: effectiveWorkspace,
       prompt: session ? params.deltaPrompt ?? promptText :
         promptText || fallback(),
       idempotencyKey: params.idempotencyKey,
@@ -1029,8 +1432,176 @@ export class HostService {
       worker: adapter.name,
       status: launched.status,
       idempotentHit: false,
+      ...(worktree
+        ? { worktreePath: worktree.path, worktreeBranch: worktree.branch }
+        : {}),
       startedAt: launched.startedAt,
     };
+  }
+
+  private drainQueuedDispatches(): Promise<void> {
+    if (this.closing || this.closed) {
+      return this.activeDrainPromise ?? Promise.resolve();
+    }
+    if (this.drainingQueue) {
+      this.drainQueueRequested = true;
+      return this.activeDrainPromise ?? Promise.resolve();
+    }
+    this.drainingQueue = true;
+    const drainPromise = (async () => {
+      try {
+      while (!this.closing && !this.closed && this.queuedDispatches.size > 0) {
+        this.drainQueueRequested = false;
+        const taskStatuses = new Map<string, TaskStatus>();
+        for (const entry of this.scheduler.list()) {
+          if (entry.status !== "queued") continue;
+          const t = this.db.getTask(entry.taskId);
+          if (t) taskStatuses.set(t.taskId, t.status);
+          for (const depId of entry.dependsOn) {
+            if (!taskStatuses.has(depId)) {
+              const dep = this.db.getTask(depId);
+              if (dep) taskStatuses.set(dep.taskId, dep.status);
+            }
+          }
+        }
+        const writeWorkspaceByDispatch = new Map(
+          this.db.listActiveWorkspaceWrites().map((w) => [w.dispatchId, w.workspace]),
+        );
+        const activeExecutions = this.db.listInFlightExecutions().map((e) => ({
+          taskId: e.taskId,
+          workspace:
+            writeWorkspaceByDispatch.get(e.dispatchId) ??
+            this.db.getTask(e.taskId)?.workspace ??
+            "",
+          mode: e.mode,
+        }));
+        const { dispatchable, blocked } = this.scheduler.selectReady({
+          maxConcurrent: this.maxConcurrentExecutions,
+          activeExecutions,
+          taskStatuses,
+          workspaceGuard: this.workspaceGuard,
+        });
+
+        for (const b of blocked) {
+          const queued = this.queuedDispatches.get(b.taskId);
+          this.queuedDispatches.delete(b.taskId);
+          this.scheduler.remove(b.taskId);
+          const task = this.db.getTask(b.taskId);
+          const now = new Date().toISOString();
+          if (
+            task &&
+            task.status !== "DONE" &&
+            task.status !== "CANCELLED" &&
+            task.status !== "FAILED" &&
+            task.status !== "BLOCKED"
+          ) {
+            this.db.updateTaskStatus(task.taskId, "BLOCKED", now, task.version);
+            this.db.updateTaskStopReason(task.taskId, b.reason, now);
+            this.reconcileRunStatus(task.runId, now);
+            this.traceWriter.emit({
+              runId: task.runId,
+              taskId: task.taskId,
+              dispatchId: queued?.dispatchId ?? null,
+              eventType: "error",
+              source: "host",
+              timestamp: now,
+              status: "BLOCKED",
+              payload: { reason: b.reason },
+            });
+          }
+        }
+
+        let launchedAny = false;
+        for (const ready of dispatchable) {
+          if (this.closing || this.closed) break;
+          const queued = this.queuedDispatches.get(ready.taskId);
+          this.launchingTasks.add(ready.taskId);
+          this.queuedDispatches.delete(ready.taskId);
+          this.scheduler.remove(ready.taskId);
+          try {
+            if (!queued || this.launchCancelRequested.has(ready.taskId)) {
+              continue;
+            }
+            const task = this.db.getTask(ready.taskId);
+            if (
+              !task ||
+              task.status === "DONE" ||
+              task.status === "CANCELLED" ||
+              task.status === "BLOCKED"
+            ) {
+              continue;
+            }
+            const validatedApproval = this.enforceApprovalGate({
+              task,
+              mode: queued.params.mode,
+              canonicalWorkspace: queued.canonicalWorkspace,
+              requireApproval: queued.params.requireApproval === true,
+              approvalId: queued.params.approvalId,
+              planVersion: queued.params.planVersion,
+            });
+            this.enforceBudgetGate(task);
+            const adapter = await this.requireAvailableAdapter(queued.params.worker);
+            if (this.closing || this.closed || this.launchCancelRequested.has(ready.taskId)) {
+              continue;
+            }
+            await this.launchValidatedDispatch({
+              task,
+              params: queued.params,
+              effectiveWorkspace: queued.canonicalWorkspace,
+              validatedApproval,
+              adapter,
+              dispatchId: queued.dispatchId,
+            });
+            launchedAny = true;
+          } catch (err) {
+            if (this.launchCancelRequested.has(ready.taskId) || this.closing || this.closed) {
+              continue;
+            }
+            const now = new Date().toISOString();
+            const message = err instanceof Error ? err.message : String(err);
+            const latest = this.db.getTask(ready.taskId);
+            if (
+              latest &&
+              latest.status !== "DONE" &&
+              latest.status !== "CANCELLED" &&
+              latest.status !== "FAILED" &&
+              latest.status !== "BLOCKED"
+            ) {
+              this.db.updateTaskStatus(latest.taskId, "BLOCKED", now, latest.version);
+              this.db.updateTaskStopReason(
+                latest.taskId,
+                `queued_dispatch_failed:${message}`,
+                now,
+              );
+              this.reconcileRunStatus(latest.runId, now);
+            }
+            this.traceWriter.emit({
+              runId: latest?.runId ?? ready.runId,
+              taskId: ready.taskId,
+              dispatchId: queued?.dispatchId ?? null,
+              eventType: "error",
+              source: "host",
+              timestamp: now,
+              status: "BLOCKED",
+              payload: { reason: "queued_dispatch_failed", message },
+            });
+          } finally {
+            this.launchingTasks.delete(ready.taskId);
+            this.launchCancelRequested.delete(ready.taskId);
+          }
+        }
+
+        if (!this.drainQueueRequested && (!launchedAny || this.queuedDispatches.size === 0)) {
+          break;
+        }
+      }
+      } finally {
+        this.drainingQueue = false;
+        this.activeDrainPromise = null;
+      }
+    })();
+    this.activeDrainPromise = drainPromise;
+    return drainPromise;
   }
 
   async queryTask(rawParams: unknown): Promise<QueryTaskResult> {
@@ -1057,8 +1628,12 @@ export class HostService {
       const approvals = this.db.listApprovalsByTask(task.taskId);
       const latestApproval = this.db.getLatestApprovalByTask(task.taskId);
       const artifacts = this.db.listArtifactsByTask(task.taskId);
+      const runStatus = this.db.getRun(task.runId)?.status;
       return {
         task,
+        ...(runStatus ? { runStatus } : {}),
+        acceptanceResults: this.db.listAcceptanceChecks(task.taskId),
+        budgetUsage: this.computeTaskBudgetUsage(task),
         executions,
         sessions: this.db.listSessionsByTask(task.taskId).map(s => ({
           sessionId: s.sessionId, worker: s.worker, role: s.role, mode: s.mode, model: s.model,
@@ -1076,10 +1651,12 @@ export class HostService {
       ...(params.runId !== undefined ? { runId: params.runId } : {}),
       ...(params.limit !== undefined ? { limit: params.limit } : {}),
     });
+    const runStatus = params.runId ? this.db.getRun(params.runId)?.status : undefined;
 
     return {
       task: null,
       tasks,
+      ...(runStatus ? { runStatus } : {}),
       executions: [],
       approvals: [],
       latestApproval: null,
@@ -1169,8 +1746,14 @@ export class HostService {
         `Task ${task.taskId} already has an active execution: ${activeExec.dispatchId}`,
       );
     }
+    if (this.queuedDispatches.has(task.taskId) || this.launchingTasks.has(task.taskId)) {
+      throw new ZimoRpcError(
+        "TASK_ALREADY_RUNNING",
+        `Task ${task.taskId} already has a queued or launching dispatch`,
+      );
+    }
 
-    const canonicalWorkspace = this.workspaceGuard.assertAllowed(
+    const canonicalWorkspace = this.assertAuthorizedExecutionWorkspace(
       session.workspace ?? task.workspace,
     );
 
@@ -1189,13 +1772,25 @@ export class HostService {
     const role: WorkerRole =
       priorForSession?.role ?? adapter.defaultRoles[0] ?? "developer";
 
+    const managedMatch = this.worktreeManager
+      .listManaged()
+      .find((wt) => {
+        if (wt.taskId !== task.taskId) return false;
+        const a = path.resolve(wt.path);
+        const b = path.resolve(canonicalWorkspace);
+        return process.platform === "win32"
+          ? a.toLowerCase() === b.toLowerCase()
+          : a === b;
+      });
     const validatedApproval = this.enforceApprovalGate({
       task,
       mode,
+      canonicalWorkspace: managedMatch ? managedMatch.repoRoot : canonicalWorkspace,
       requireApproval: false,
       approvalId: params.approvalId,
       planVersion: params.planVersion,
     });
+    this.enforceBudgetGate(task);
 
     const launched = await this.launchExecution({
       task,
@@ -1258,7 +1853,64 @@ export class HostService {
       }
     }
 
+    if (!active && this.launchingTasks.has(task.taskId)) {
+      this.launchCancelRequested.add(task.taskId);
+      const waitDeadline = Date.now() + 1_500;
+      while (this.launchingTasks.has(task.taskId) && Date.now() < waitDeadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      if (params.dispatchId) {
+        const candidate = this.activeExecutions.get(params.dispatchId);
+        if (candidate && candidate.taskId === task.taskId) {
+          active = candidate;
+        }
+      } else {
+        for (const candidate of this.activeExecutions.values()) {
+          if (candidate.taskId === task.taskId) {
+            active = candidate;
+            break;
+          }
+        }
+      }
+    }
+
     if (!active) {
+      const queued = this.queuedDispatches.get(task.taskId);
+      if (queued && (!params.dispatchId || params.dispatchId === queued.dispatchId)) {
+        const now = new Date().toISOString();
+        this.scheduler.cancel(task.taskId);
+        this.scheduler.remove(task.taskId);
+        this.queuedDispatches.delete(task.taskId);
+        let taskStatus = task.status;
+        if (
+          task.status !== "DONE" &&
+          task.status !== "FAILED" &&
+          task.status !== "CANCELLED"
+        ) {
+          const updated = this.db.updateTaskStatus(
+            task.taskId,
+            "CANCELLED",
+            now,
+            task.version,
+          );
+          this.db.updateTaskStopReason(
+            task.taskId,
+            params.reason ? `task_cancelled:${params.reason}` : "task_cancelled",
+            now,
+          );
+          this.reconcileRunStatus(task.runId, now);
+          taskStatus = updated.status;
+        }
+        void this.drainQueuedDispatches();
+        return {
+          taskId: task.taskId,
+          dispatchId: queued.dispatchId,
+          status: "CANCELLED",
+          taskStatus,
+          cancelled: true,
+          forcedKill: false,
+        };
+      }
       const now = new Date().toISOString();
       let taskStatus = task.status;
       if (
@@ -1272,8 +1924,15 @@ export class HostService {
           now,
           task.version,
         );
+        this.db.updateTaskStopReason(
+          task.taskId,
+          params.reason ? `task_cancelled:${params.reason}` : "task_cancelled",
+          now,
+        );
+        this.reconcileRunStatus(task.runId, now);
         taskStatus = updated.status;
       }
+      void this.drainQueuedDispatches();
       return {
         taskId: task.taskId,
         dispatchId: params.dispatchId ?? null,
@@ -1333,6 +1992,7 @@ export class HostService {
 
     const updatedTask = this.db.getTask(task.taskId);
     const updatedExec = this.db.getExecution(active.dispatchId);
+    void this.drainQueuedDispatches();
 
     return {
       taskId: task.taskId,
@@ -1467,6 +2127,32 @@ export class HostService {
       return;
     }
     this.closing = true;
+    if (this.activeDrainPromise) {
+      await Promise.race([
+        this.activeDrainPromise,
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2_000);
+          timer.unref?.();
+        }),
+      ]);
+    }
+    const shutdownNow = new Date().toISOString();
+    for (const [taskId] of this.queuedDispatches) {
+      this.scheduler.cancel(taskId);
+      this.scheduler.remove(taskId);
+      const queuedTask = this.db.getTask(taskId);
+      if (
+        queuedTask &&
+        queuedTask.status !== "DONE" &&
+        queuedTask.status !== "FAILED" &&
+        queuedTask.status !== "CANCELLED"
+      ) {
+        this.db.updateTaskStatus(taskId, "CANCELLED", shutdownNow, queuedTask.version);
+        this.db.updateTaskStopReason(taskId, "host_closed_before_dispatch", shutdownNow);
+        this.reconcileRunStatus(queuedTask.runId, shutdownNow);
+      }
+    }
+    this.queuedDispatches.clear();
 
     const active = [...this.activeExecutions.values()];
     for (const item of active) {
@@ -1495,6 +2181,7 @@ export class HostService {
     ]);
 
     this.closed = true;
+    this.queuedDispatches.clear();
     this.db.close();
   }
 
@@ -1752,6 +2439,21 @@ export class HostService {
 
   // ---- Internal Helpers ----
 
+  private applyCooldown(
+    worker: WorkerName,
+    result: WorkerProbeResult,
+  ): WorkerProbeResult {
+    const cooldown = this.workerCooldowns.getActiveCooldown(worker);
+    if (!cooldown) {
+      return result;
+    }
+    return {
+      ...result,
+      available: false,
+      reason: `quota_cooldown_until:${cooldown.cooldownUntilIso} (${cooldown.reason})`,
+    };
+  }
+
   private async probeWorker(
     adapter: WorkerAdapter,
     refresh: boolean,
@@ -1759,7 +2461,7 @@ export class HostService {
     if (!refresh) {
       const cached = this.probeCache.get(adapter.name);
       if (cached) {
-        return cached;
+        return this.applyCooldown(adapter.name, cached);
       }
       const existing = this.probeInFlight.get(adapter.name);
       if (existing) {
@@ -1786,7 +2488,7 @@ export class HostService {
         };
       }
       this.probeCache.set(adapter.name, result);
-      return result;
+      return this.applyCooldown(adapter.name, result);
     })().finally(() => {
       if (this.probeInFlight.get(adapter.name) === probePromise) {
         this.probeInFlight.delete(adapter.name);
@@ -1820,9 +2522,412 @@ export class HostService {
     return adapter;
   }
 
+  async completeTask(rawParams: unknown): Promise<CompleteTaskResult> {
+    const params = parseParams(
+      RPC_METHOD_SCHEMAS.complete_task.params,
+      rawParams,
+      "complete_task",
+    );
+    const task = this.db.getTask(params.taskId);
+    if (!task) {
+      throw new ZimoRpcError("INVALID_PARAMS", `Task not found: ${params.taskId}`);
+    }
+    if (task.status === "CANCELLED") {
+      throw new ZimoRpcError(
+        "INVALID_STATE_TRANSITION",
+        `Cannot complete cancelled task ${task.taskId}`,
+      );
+    }
+    if (this.db.getActiveExecutionByTask(task.taskId)) {
+      throw new ZimoRpcError(
+        "TASK_ALREADY_RUNNING",
+        `Cannot complete task ${task.taskId} while an execution is still active`,
+      );
+    }
+
+    const now = new Date().toISOString();
+    const writeDispatchId = this.db.getTaskLatestWriteDispatchId(task.taskId);
+
+    for (const check of params.checks) {
+      let valid = check.passed;
+      let summary = check.evidenceSummary?.trim() || null;
+      const failWith = (reason: string) => {
+        valid = false;
+        summary = summary ? `${summary} [invalid: ${reason}]` : reason;
+      };
+
+      if (check.evidenceArtifactId) {
+        const artifact = this.db.getArtifact(check.evidenceArtifactId);
+        if (!artifact) {
+          failWith(`artifact_missing:${check.evidenceArtifactId}`);
+        } else if (artifact.runId !== task.runId) {
+          failWith(`artifact_wrong_run:${check.evidenceArtifactId}`);
+        } else if (!fs.existsSync(artifact.locator)) {
+          failWith(`artifact_file_missing:${check.evidenceArtifactId}`);
+        } else {
+          try {
+            const actualHash = sha256Hex(fs.readFileSync(artifact.locator));
+            if (actualHash !== artifact.sha256) {
+              failWith(`artifact_hash_mismatch:${check.evidenceArtifactId}`);
+            }
+          } catch {
+            failWith(`artifact_unreadable:${check.evidenceArtifactId}`);
+          }
+        }
+      }
+
+      if (check.dispatchId) {
+        const exec = this.db.getExecution(check.dispatchId);
+        if (!exec || exec.taskId !== task.taskId) {
+          failWith(`dispatch_invalid:${check.dispatchId}`);
+        } else if (valid && exec.status !== "SUCCEEDED") {
+          failWith(`dispatch_not_succeeded:${exec.status}`);
+        }
+      }
+
+      if (valid && !check.evidenceArtifactId && !check.dispatchId && !summary) {
+        failWith("missing_evidence");
+      }
+
+      const stored: AcceptanceCheck = {
+        criterion: check.criterion.trim(),
+        passed: valid,
+        evidenceArtifactId: check.evidenceArtifactId ?? null,
+        evidenceSummary: summary,
+        verifiedBy: check.verifiedBy,
+        dispatchId: check.dispatchId ?? null,
+        planVersion: task.planVersion,
+        writeDispatchId,
+        recordedAt: now,
+      };
+      this.db.insertAcceptanceCheck(task.taskId, stored);
+    }
+
+    const allChecks = this.db.listAcceptanceChecks(task.taskId);
+    const currentChecks = allChecks.filter(
+      (c) =>
+        c.planVersion === task.planVersion &&
+        (c.writeDispatchId ?? null) === (writeDispatchId ?? null),
+    );
+    const latestByCriterion = new Map<string, AcceptanceCheck>();
+    for (const c of currentChecks) {
+      latestByCriterion.set(c.criterion, c);
+    }
+
+    const missingCriteria: string[] = [];
+    const failedCriteria: string[] = [];
+    if (task.acceptance.length > 0) {
+      for (const rawCriterion of task.acceptance) {
+        const criterion = rawCriterion.trim();
+        const match = latestByCriterion.get(criterion);
+        if (!match) {
+          missingCriteria.push(criterion);
+        } else if (!match.passed) {
+          failedCriteria.push(criterion);
+        }
+      }
+    } else {
+      const latestValues = Array.from(latestByCriterion.values());
+      if (latestValues.length === 0) {
+        missingCriteria.push("verification_evidence");
+      } else {
+        for (const c of latestValues) {
+          if (!c.passed) {
+            failedCriteria.push(c.criterion);
+          }
+        }
+      }
+    }
+
+    const completed = missingCriteria.length === 0 && failedCriteria.length === 0;
+    let taskStatus: TaskStatus = task.status;
+    let runStatus: RunStatus = this.db.getRun(task.runId)?.status ?? "ACTIVE";
+    this.db.transaction(() => {
+      if (completed) {
+        if (task.status !== "DONE") {
+          taskStatus = this.db.updateTaskStatus(
+            task.taskId,
+            "DONE",
+            now,
+            task.version,
+          ).status;
+        }
+        this.db.updateTaskStopReason(task.taskId, null, now);
+      } else if (task.status === "READY" || task.status === "DONE") {
+        taskStatus = this.db.updateTaskStatus(
+          task.taskId,
+          "REVIEW",
+          now,
+          task.version,
+        ).status;
+      }
+      runStatus = this.reconcileRunStatus(task.runId, now);
+    });
+
+    const completionEntry = this.recordMemoryEntrySafe({
+      kind: "execution.result",
+      idempotencyKey: `l2:complete_task:${task.taskId}:${allChecks.length}:${completed}`,
+      sourceRef: task.taskId,
+      runId: task.runId,
+      taskId: task.taskId,
+      workspace: task.workspace,
+      title: completed ? "Task completed (DONE)" : "Task verification incomplete",
+      content:
+        params.reviewerSummary ??
+        (completed
+          ? `All acceptance criteria verified for plan v${task.planVersion}.`
+          : `missing=[${missingCriteria.join(", ")}] failed=[${failedCriteria.join(", ")}]`),
+      createdAt: now,
+      metadata: { completed, taskStatus, runStatus, missingCriteria, failedCriteria },
+    });
+    if (completed && completionEntry) {
+      this.supersedeTaskPitfallsSafe(
+        task.workspace,
+        task.taskId,
+        task.runId,
+        completionEntry.entryId,
+        params.reviewerSummary ??
+          `Task ${task.taskId} completed acceptance for plan v${task.planVersion}.`,
+      );
+    }
+    if (taskStatus === "DONE") {
+      void this.drainQueuedDispatches();
+    }
+
+    return {
+      taskId: task.taskId,
+      runId: task.runId,
+      taskStatus,
+      runStatus,
+      completed,
+      missingCriteria,
+      failedCriteria,
+      acceptanceResults: allChecks,
+    };
+  }
+
+  private assertAuthorizedExecutionWorkspace(ws: string): string {
+    const resolved = path.resolve(ws);
+    const managed = this.worktreeManager.listManaged().find((wt) => {
+      const target = path.resolve(wt.path);
+      return process.platform === "win32"
+        ? target.toLowerCase() === resolved.toLowerCase()
+        : target === resolved;
+    });
+    if (managed && fs.existsSync(managed.path)) {
+      return fs.realpathSync(managed.path);
+    }
+    return this.workspaceGuard.assertAllowed(ws);
+  }
+
+  async recoveryStatus(rawParams: unknown): Promise<RecoveryStatusResult> {
+    parseParams(
+      RPC_METHOD_SCHEMAS.recovery_status.params,
+      rawParams,
+      "recovery_status",
+    );
+    const summary = inspectRecoveryState(this.db);
+    return {
+      liveExternalCount: summary.liveExternalExecutions.length,
+      unknownExecutions: summary.unknownExecutions.map(toExecutionSummary),
+      pendingApprovals: summary.pendingApprovals,
+      approvedUnconsumed: summary.approvedUnconsumed,
+      explicitlyCancelledTasks: summary.explicitlyCancelledTasks,
+      blockedTasks: summary.blockedTasks,
+    };
+  }
+
+  async worktreeManage(rawParams: unknown): Promise<WorktreeManageResult> {
+    const params = parseParams(
+      RPC_METHOD_SCHEMAS.worktree_manage.params,
+      rawParams,
+      "worktree_manage",
+    );
+    if (params.action === "list") {
+      return { worktrees: this.worktreeManager.listManaged() };
+    }
+    if (!params.taskId) {
+      throw new ZimoRpcError(
+        "INVALID_PARAMS",
+        "worktree_manage action='remove' requires taskId",
+      );
+    }
+    const res = this.worktreeManager.removeForTask(params.taskId);
+    return {
+      removed: res.removed,
+      reason: res.reason,
+      ...(res.dirtyPaths ? { dirtyPaths: res.dirtyPaths } : {}),
+      ...(res.message ? { message: res.message } : {}),
+    };
+  }
+
+  private reconcileRunStatus(runId: string, now: string): RunStatus {
+    const run = this.db.getRun(runId);
+    const tasks = this.db.listTasks({ runId, limit: 1000 });
+    let nextStatus: RunStatus = "ACTIVE";
+    if (tasks.length > 0) {
+      if (tasks.every((t) => t.status === "DONE")) {
+        nextStatus = "COMPLETED";
+      } else if (tasks.every((t) => t.status === "CANCELLED")) {
+        nextStatus = "CANCELLED";
+      } else if (
+        tasks.every((t) => TERMINAL_TASK_STATUSES.has(t.status)) &&
+        tasks.some(
+          (t) =>
+            t.status === "FAILED" ||
+            t.status === "BLOCKED" ||
+            t.status === "UNKNOWN",
+        )
+      ) {
+        nextStatus = "FAILED";
+      }
+    }
+    if (run && run.status !== nextStatus) {
+      this.db.updateRunStatus(runId, nextStatus, now);
+    }
+    return nextStatus;
+  }
+
+  private resolveTaskBudgetLimits(task: TaskRecord): TaskBudget {
+    return {
+      maxAttempts:
+        task.budget?.maxAttempts ??
+        this.defaultTaskBudget?.maxAttempts ??
+        DEFAULT_MAX_TASK_ATTEMPTS,
+      ...(task.budget?.maxDurationMs !== undefined
+        ? { maxDurationMs: task.budget.maxDurationMs }
+        : this.defaultTaskBudget?.maxDurationMs !== undefined
+          ? { maxDurationMs: this.defaultTaskBudget.maxDurationMs }
+          : {}),
+      ...(task.budget?.maxCostUsd !== undefined
+        ? { maxCostUsd: task.budget.maxCostUsd }
+        : this.defaultTaskBudget?.maxCostUsd !== undefined
+          ? { maxCostUsd: this.defaultTaskBudget.maxCostUsd }
+          : {}),
+      maxConsecutiveNoProgress:
+        task.budget?.maxConsecutiveNoProgress ??
+        this.defaultTaskBudget?.maxConsecutiveNoProgress ??
+        DEFAULT_MAX_CONSECUTIVE_NO_PROGRESS,
+    };
+  }
+
+  private computeTaskBudgetUsage(task: TaskRecord): TaskBudgetUsage {
+    const executions = this.db.listExecutionsByTask(task.taskId);
+    let activeDurationMs = 0;
+    let knownCostUsd: number | null = null;
+    let executionsWithCost = 0;
+
+    for (const exec of executions) {
+      if (exec.endedAt) {
+        const delta = Date.parse(exec.endedAt) - Date.parse(exec.startedAt);
+        if (Number.isFinite(delta) && delta > 0) {
+          activeDurationMs += delta;
+        }
+      }
+      const cost = exec.usage?.costUsd;
+      if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) {
+        knownCostUsd = (knownCostUsd ?? 0) + cost;
+        executionsWithCost += 1;
+      }
+    }
+
+    let consecutiveNoProgress = 0;
+    let prevWriteOutputHash: string | null = null;
+    const finished = executions.filter((e) => e.endedAt !== null).reverse();
+    for (const exec of finished) {
+      if (exec.status === "FAILED" || exec.status === "UNKNOWN") {
+        consecutiveNoProgress += 1;
+        prevWriteOutputHash = null;
+        continue;
+      }
+      if (exec.status === "SUCCEEDED" && exec.mode === "workspace-write") {
+        const hash = exec.outputArtifactId
+          ? (this.db.getArtifact(exec.outputArtifactId)?.sha256 ?? null)
+          : null;
+        if (!hash) break;
+        if (prevWriteOutputHash === null) {
+          prevWriteOutputHash = hash;
+          continue;
+        }
+        if (hash === prevWriteOutputHash) {
+          consecutiveNoProgress += 1;
+          continue;
+        }
+        break;
+      }
+      break;
+    }
+
+    return {
+      attempts: executions.length,
+      activeDurationMs: Math.round(activeDurationMs),
+      knownCostUsd,
+      executionsWithCost,
+      consecutiveNoProgress,
+      limits: this.resolveTaskBudgetLimits(task),
+    };
+  }
+
+  private enforceBudgetGate(task: TaskRecord): void {
+    const usage = this.computeTaskBudgetUsage(task);
+    const limits = usage.limits;
+    if (!limits) {
+      return;
+    }
+
+    let stopReason: string | null = null;
+    if (limits.maxAttempts !== undefined && usage.attempts >= limits.maxAttempts) {
+      stopReason = "budget_exceeded:max_attempts";
+    } else if (
+      limits.maxDurationMs !== undefined &&
+      usage.activeDurationMs >= limits.maxDurationMs
+    ) {
+      stopReason = "budget_exceeded:max_duration_ms";
+    } else if (
+      limits.maxCostUsd !== undefined &&
+      usage.knownCostUsd !== null &&
+      usage.knownCostUsd >= limits.maxCostUsd
+    ) {
+      stopReason = "budget_exceeded:max_cost_usd";
+    } else if (
+      limits.maxConsecutiveNoProgress !== undefined &&
+      usage.consecutiveNoProgress >= limits.maxConsecutiveNoProgress
+    ) {
+      stopReason = "no_progress";
+    }
+
+    if (!stopReason) {
+      return;
+    }
+
+    const now = new Date().toISOString();
+    this.db.transaction(() => {
+      if (task.status !== "BLOCKED" && !TERMINAL_TASK_STATUSES.has(task.status)) {
+        this.db.updateTaskStatus(task.taskId, "BLOCKED", now, task.version);
+      }
+      this.db.updateTaskStopReason(task.taskId, stopReason, now);
+      this.reconcileRunStatus(task.runId, now);
+    });
+    this.traceWriter.emit({
+      runId: task.runId,
+      taskId: task.taskId,
+      eventType: "error",
+      source: "host",
+      timestamp: now,
+      status: "BLOCKED",
+      payload: { reason: stopReason, budgetUsage: usage },
+    });
+    throw new ZimoRpcError(
+      "INVALID_STATE_TRANSITION",
+      `Task ${task.taskId} stopped (${stopReason})`,
+      { stopReason, budgetUsage: usage },
+    );
+  }
+
   private enforceApprovalGate(input: {
     task: TaskRecord;
     mode: ExecutionMode;
+    canonicalWorkspace: string;
     requireApproval: boolean;
     approvalId?: string;
     planVersion?: number;
@@ -1914,7 +3019,53 @@ export class HostService {
       );
     }
 
+    const taskCanonicalWorkspace = this.workspaceGuard.assertAllowed(
+      input.task.workspace,
+    );
+    if (!this.workspaceGuard.contains(taskCanonicalWorkspace, input.canonicalWorkspace)) {
+      throw new ZimoRpcError(
+        "APPROVAL_MISMATCH",
+        `Approval ${approval.approvalId} is bound to workspace ${taskCanonicalWorkspace}, not ${input.canonicalWorkspace}`,
+      );
+    }
+
+    if (
+      input.mode === "workspace-write" &&
+      !WRITE_ALLOWED_APPROVAL_ACTIONS.has(approval.action) &&
+      !approval.action.startsWith("approve_plan")
+    ) {
+      throw new ZimoRpcError(
+        "APPROVAL_MISMATCH",
+        `Approval action "${approval.action}" does not authorize workspace-write execution`,
+      );
+    }
+
+    const planArtifact = this.db.getArtifact(approval.artifactId);
+    if (!planArtifact || !fs.existsSync(planArtifact.locator)) {
+      throw new ZimoRpcError(
+        "APPROVAL_MISMATCH",
+        `Frozen plan artifact ${approval.artifactId} is missing`,
+      );
+    }
+    const actualPlanHash = sha256Hex(fs.readFileSync(planArtifact.locator));
+    if (actualPlanHash !== planArtifact.sha256) {
+      throw new ZimoRpcError(
+        "APPROVAL_MISMATCH",
+        `Frozen plan artifact ${approval.artifactId} hash mismatch`,
+      );
+    }
+
     return approval;
+  }
+
+  private isAtConcurrencyLimit(): boolean {
+    return this.db.listInFlightExecutions().length >= this.maxConcurrentExecutions;
+  }
+
+  private hasWorkspaceWriteConflict(workspace: string): boolean {
+    return this.db.listActiveWorkspaceWrites().some((active) =>
+      this.workspaceGuard.overlaps(active.workspace, workspace),
+    );
   }
 
   private assertWorkspaceAvailable(mode: ExecutionMode, workspace: string): void {
@@ -1933,6 +3084,7 @@ export class HostService {
   }
 
   private async launchExecution(input: {
+    dispatchId?: string;
     task: TaskRecord;
     adapter: WorkerAdapter;
     sessionId: string;
@@ -1957,7 +3109,7 @@ export class HostService {
     status: "STARTING" | "RUNNING";
     startedAt: string;
   }> {
-    const dispatchId = generateId("disp");
+    const dispatchId = input.dispatchId ?? generateId("disp");
     const startedAtMs = Date.now();
     const startedAt = new Date(startedAtMs).toISOString();
     const attempt = this.db.getNextAttemptNumber(input.task.taskId);
@@ -1980,9 +3132,40 @@ export class HostService {
     });
     const link = () => this.db.linkSession(dispatchId, input.sessionId, !input.createSession, reason);
     this.db.transaction(() => {
+      if (this.closing || this.closed || this.launchCancelRequested.has(input.task.taskId))
+        throw new ZimoRpcError("INVALID_STATE_TRANSITION", "Launch cancelled or host shutting down");
+      if (this.queuedDispatches.has(input.task.taskId))
+        throw new ZimoRpcError("TASK_ALREADY_RUNNING", "Task already has a queued dispatch");
       if (this.db.getActiveExecutionByTask(input.task.taskId))
         throw new ZimoRpcError("TASK_ALREADY_RUNNING", "Task already running");
+      const freshTask = this.db.getTask(input.task.taskId);
+      if (!freshTask || freshTask.status === "DONE" || freshTask.status === "CANCELLED")
+        throw new ZimoRpcError("INVALID_STATE_TRANSITION", `Task ${input.task.taskId} is terminal`);
+      if (this.db.listInFlightExecutions().length >= this.maxConcurrentExecutions)
+        throw new ZimoRpcError(
+          "INVALID_STATE_TRANSITION",
+          `Host concurrency limit reached (${this.maxConcurrentExecutions} active executions). Retry with queueOnConflict=true or wait for active executions to finish.`,
+        );
       this.assertWorkspaceAvailable(input.mode, input.workspace);
+      if (input.approvalId || (input.mode === "workspace-write" && freshTask.planVersion > 0)) {
+        const managedWt = this.worktreeManager.listManaged().find((wt) => {
+          if (wt.taskId !== freshTask.taskId) return false;
+          const a = path.resolve(wt.path);
+          const b = path.resolve(input.workspace);
+          return process.platform === "win32"
+            ? a.toLowerCase() === b.toLowerCase()
+            : a === b;
+        });
+        this.enforceApprovalGate({
+          task: freshTask,
+          mode: input.mode,
+          canonicalWorkspace: managedWt ? managedWt.repoRoot : input.workspace,
+          requireApproval: false,
+          approvalId: input.approvalId ?? undefined,
+          planVersion: input.planVersion ?? undefined,
+        });
+      }
+      this.enforceBudgetGate(freshTask);
       if (input.createSession) insertSession();
 
       this.db.insertExecution({
@@ -2019,7 +3202,7 @@ export class HostService {
         input.task.taskId,
         "RUNNING",
         startedAt,
-        input.task.version,
+        freshTask.version,
       );
     });
 
@@ -2033,7 +3216,7 @@ export class HostService {
     let context = "";
     let watermark: string | undefined;
     try {
-      context = this.memoryStore.promptContext(input.workspace);
+      context = this.memoryStore.promptContext(input.task.workspace);
       watermark = crypto.createHash("sha256").update(context).digest("hex");
     } catch {
       // Optional memory must never prevent dispatch.
@@ -2299,6 +3482,10 @@ export class HostService {
       cancelRequested: false,
       timedOutByHost: false,
       flushProgress,
+      baseline:
+        input.mode === "workspace-write"
+          ? captureWorkspaceBaseline(input.workspace)
+          : null,
       finalizePromise,
       resolveFinalize,
     };
@@ -2615,10 +3802,27 @@ export class HostService {
         endedAt,
       });
 
-      this.db.updateTaskStatus(active.taskId, nextTaskStatus, endedAt);
+      const latestTask = this.db.getTask(active.taskId);
+      if (!latestTask || latestTask.status !== "CANCELLED" || finalStatus === "CANCELLED") {
+        this.db.updateTaskStatus(active.taskId, nextTaskStatus, endedAt);
+        this.db.updateTaskStopReason(
+          active.taskId,
+          finalStatus === "SUCCEEDED"
+            ? null
+            : finalStatus === "CANCELLED"
+              ? "task_cancelled"
+              : finalStatus === "UNKNOWN"
+                ? "execution_unknown"
+                : timedOut
+                  ? "execution_timeout"
+                  : "execution_failed",
+          endedAt,
+        );
+      }
+      this.reconcileRunStatus(active.runId, endedAt);
     });
 
-    this.recordMemoryEntrySafe({
+    const execEntry = this.recordMemoryEntrySafe({
       kind: "execution.result", idempotencyKey: `l2:execution.result:${active.dispatchId}`,
       sourceRef: active.dispatchId, runId: active.runId, taskId: active.taskId,
       workspace: active.workspace, dispatchId: active.dispatchId, sessionId: active.sessionId,
@@ -2628,6 +3832,37 @@ export class HostService {
       metadata: { status: finalStatus, exitCode: result.exitCode, model: effectiveModel,
         usage: effectiveUsage, stderr: result.stderr?.slice(0, 8192) },
     });
+    if (execEntry) {
+      const memoryWorkspace = this.db.getTask(active.taskId)?.workspace ?? active.workspace;
+      if (finalStatus === "FAILED" || finalStatus === "UNKNOWN") {
+        const shortErr = (finalErrorMessage ?? "execution error")
+          .replace(/[\r\n]+/g, " ")
+          .slice(0, 120);
+        this.recordLifecycleMemoryNoteSafe({
+          schemaVersion: 1,
+          slug: `pitfall:task:${active.taskId}`,
+          scopeType: "workspace",
+          scopeId: memoryWorkspace,
+          category: "pitfall",
+          title: `${active.worker} ${finalStatus} (${active.mode}): ${shortErr.slice(0, 80)}`,
+          body: `worker=${active.worker}; mode=${active.mode}; status=${finalStatus}; exitCode=${String(result.exitCode)}; dispatchId=${active.dispatchId}; summary=${shortErr}. Invalidated when task ${active.taskId} succeeds or completes acceptance.`,
+          tags: [active.worker, active.mode, finalStatus.toLowerCase(), active.taskId],
+          sourceEntryIds: [execEntry.entryId],
+          runId: active.runId,
+          taskId: active.taskId,
+          status: "active",
+          createdBy: "host:lifecycle",
+        });
+      } else if (finalStatus === "SUCCEEDED") {
+        this.supersedeTaskPitfallsSafe(
+          memoryWorkspace,
+          active.taskId,
+          active.runId,
+          execEntry.entryId,
+          `Earlier failure for ${active.taskId} resolved by ${active.worker} dispatch ${active.dispatchId}.`,
+        );
+      }
+    }
 
     for (const art of registeredArtifacts) {
       this.traceWriter.emit({
@@ -2674,6 +3909,8 @@ export class HostService {
       gitChecked: boolean;
       changedFiles: string[];
       untrackedFiles: string[];
+      preExistingFiles?: string[];
+      baselineDeltaFiles?: string[];
     } = {
       emptyOutput: (result.outputText ?? "").trim().length === 0,
       timedOut,
@@ -2711,11 +3948,31 @@ export class HostService {
             gitChecked: true,
             changedFiles,
             untrackedFiles,
+            ...(active.baseline?.gitChecked
+              ? {
+                  preExistingFiles: active.baseline.preExistingPaths,
+                  baselineDeltaFiles: computeBaselineDeltaPaths(
+                    active.baseline,
+                    changedFiles,
+                    untrackedFiles,
+                  ),
+                }
+              : {}),
           };
         }
       } catch {
         // Best-effort zero-token post-execution check only
       }
+    }
+
+    let activeCooldown: ActiveWorkerCooldown | null = null;
+    if (finalStatus === "SUCCEEDED") {
+      this.workerCooldowns.recordSuccess(active.worker);
+    } else if (finalStatus === "FAILED") {
+      activeCooldown = this.workerCooldowns.recordFailure(
+        active.worker,
+        finalErrorMessage ?? result.outputText,
+      );
     }
 
     this.traceWriter.emit({
@@ -2745,9 +4002,11 @@ export class HostService {
         sessionReuseReason: this.db.getExecution(active.dispatchId)?.sessionReuseReason,
         nativeSessionId: result.nativeSessionId,
         errorMessage: finalErrorMessage,
+        ...(activeCooldown ? { cooldownUntil: activeCooldown.cooldownUntilIso } : {}),
         verification,
       },
     });
+    void this.drainQueuedDispatches();
   }
 }
 

@@ -24,6 +24,7 @@ import {
   initZimoConfig,
   loadZimoConfig,
   redactConfigForDisplay,
+  rankWorkersFromUsage,
   resolveEffectiveZimoEnv,
   resolvePiProvider,
   resolveRunnerApiKey,
@@ -40,6 +41,16 @@ const unusedMemoryMethods = {
   memoryQuerySql: async () => { throw new Error("Unexpected memoryQuerySql"); },
   memoryBackfill: async () => { throw new Error("Unexpected memoryBackfill"); },
   memoryStats: async () => { throw new Error("Unexpected memoryStats"); },
+  completeTask: async () => { throw new Error("Unexpected completeTask"); },
+  recoveryStatus: async () => ({
+    liveExternalCount: 0,
+    unknownExecutions: [],
+    pendingApprovals: [],
+    approvedUnconsumed: [],
+    explicitlyCancelledTasks: [],
+    blockedTasks: [],
+  }),
+  worktreeManage: async () => ({ worktrees: [] }),
 };
 
 const tempDirs: string[] = [];
@@ -1725,6 +1736,16 @@ describe("zimo CLI (doctor, direct plan-then-code + approve + continue, trace)",
       messageWorker: async () => { throw new Error("unexpected"); },
       cancelTask: async () => { throw new Error("unexpected"); },
       readResult: async () => { throw new Error("unexpected"); },
+      completeTask: async () => { throw new Error("unexpected"); },
+      recoveryStatus: async () => ({
+        liveExternalCount: 0,
+        unknownExecutions: [],
+        pendingApprovals: [],
+        approvedUnconsumed: [],
+        explicitlyCancelledTasks: [],
+        blockedTasks: [],
+      }),
+      worktreeManage: async () => ({ worktrees: [] }),
       waitForDispatch: async () => { throw new Error("unexpected"); },
       onEvent: () => () => {},
       close: async () => {},
@@ -1875,4 +1896,110 @@ describe("zimo memory CLI", () => {
     expect((await cli(["brief", "--task", "t1", "--no-global"])).contentMd).toContain("Use scoped vitest");
     expect((await cli(["search", "vitest", "--task", "t1", "--layer", "l1"])).hits).toHaveLength(1);
   }, 30_000);
+});
+
+describe("P1-2: deterministic idempotency keys on tool replay", () => {
+  it("reuses the same idempotencyKey for replayed toolCallId instead of generating a new UUID", async () => {
+    const keys: string[] = [];
+    const client: import("../rpc/host-client.js").HostRpcClient = {
+      ...unusedMemoryMethods,
+      privilegedCli: false,
+      onEvent: () => () => {},
+      hostInfo: async () => ({
+        protocolVersion: 1,
+        hostImpl: "ts",
+        zimoHome: "/tmp",
+        allowedWorkspaces: ["/ws"],
+      }),
+      listWorkers: async () => ({ workers: [] }),
+      createTask: async () => { throw new Error("unexpected"); },
+      requestApproval: async () => { throw new Error("unexpected"); },
+      decideApproval: async () => { throw new Error("unexpected"); },
+      queryTask: async () => { throw new Error("unexpected"); },
+      messageWorker: async () => { throw new Error("unexpected"); },
+      cancelTask: async () => { throw new Error("unexpected"); },
+      readResult: async () => { throw new Error("unexpected"); },
+      usageSummary: async () => { throw new Error("unexpected"); },
+      waitForDispatch: async () => { throw new Error("unexpected"); },
+      close: async () => {},
+      dispatchTask: async (params) => {
+        keys.push(params.idempotencyKey);
+        return {
+          dispatchId: "disp_stable",
+          taskId: params.taskId,
+          sessionId: "sess_1",
+          attempt: 1,
+          worker: params.worker,
+          status: "RUNNING",
+          idempotentHit: keys.length > 1,
+          startedAt: new Date().toISOString(),
+        };
+      },
+    };
+    const tools = buildRunnerTools(client, { awaitDispatch: false });
+    const dispatchTool = tools.find((t) => t.name === "dispatch_task")!;
+    const args = {
+      taskId: "task_replay",
+      worker: "codex",
+      role: "developer",
+      workspace: "/ws",
+      mode: "read-only",
+      prompt: "run check",
+    };
+    await dispatchTool.execute("call_stable_123", args);
+    await dispatchTool.execute("call_stable_123", args);
+    await dispatchTool.execute("call_other_456", args);
+
+    expect(keys[0]).toBe(keys[1]);
+    expect(keys[2]).not.toBe(keys[0]);
+  });
+
+  it("ranks workers from telemetry when sufficient history exists and exposes status --recovery + worktree CLI", async () => {
+    const probes = [
+      { name: "codex" as const, available: true, version: "1", transport: "acp" as const, authStatus: "authenticated" as const, roles: ["developer" as const], supportsResume: true, binaryPath: null },
+      { name: "claude" as const, available: true, version: "1", transport: "acp" as const, authStatus: "authenticated" as const, roles: ["developer" as const, "reviewer" as const], supportsResume: true, binaryPath: null },
+      { name: "agy" as const, available: false, version: null, transport: "acp" as const, authStatus: "unknown" as const, roles: ["planner" as const], supportsResume: false, binaryPath: null, reason: "missing" },
+    ];
+    const fallback = rankWorkersFromUsage("developer", probes, null);
+    expect(fallback[0]?.worker).toBe("codex");
+    expect(fallback[0]?.reason).toBe("insufficient_history");
+
+    const ranked = rankWorkersFromUsage("developer", probes, {
+      generatedAt: new Date().toISOString(),
+      engine: { available: false, enabled: false, repoDir: null, pythonPath: null, reason: null },
+      totals: { executions: 6, succeeded: 4, failed: 2, cancelled: 0, withTokens: 0, withCache: 0, withCost: 0, withMeasuredCost: 0, withEstimatedCost: 0, withQuality: 0, inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheCreationTokens: null, reasoningTokens: null, cacheHitRate: null, costUsd: null, measuredCostUsd: null, estimatedCostUsd: null, avgQualityScore: null, activeMs: 600 },
+      byWorker: [
+        { worker: "codex", runtime: "codex", dashboardPort: 24843, models: [], latestGrade: null, executions: 3, succeeded: 1, failed: 2, cancelled: 0, withTokens: 0, withCache: 0, withCost: 0, withMeasuredCost: 0, withEstimatedCost: 0, withQuality: 0, inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheCreationTokens: null, reasoningTokens: null, cacheHitRate: null, costUsd: null, measuredCostUsd: null, estimatedCostUsd: null, avgQualityScore: null, activeMs: 300 },
+        { worker: "claude", runtime: "claude", dashboardPort: 24842, models: [], latestGrade: null, executions: 3, succeeded: 3, failed: 0, cancelled: 0, withTokens: 0, withCache: 0, withCost: 0, withMeasuredCost: 0, withEstimatedCost: 0, withQuality: 0, inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheCreationTokens: null, reasoningTokens: null, cacheHitRate: null, costUsd: null, measuredCostUsd: null, estimatedCostUsd: null, avgQualityScore: null, activeMs: 300 },
+      ],
+      recentExecutions: [],
+      backfilledCount: 0,
+    });
+    expect(ranked[0]?.worker).toBe("claude");
+    expect(ranked[0]?.avgCostUsd).toBeNull();
+    expect(ranked.find((r) => r.worker === "agy")?.available).toBe(false);
+
+    const zimoHome = createTempDir("zimo-cli-rec-");
+    let recOut = "";
+    const recCode = await runZimoCli(["status", "--recovery", "--zimo-home", zimoHome, "--mock-workers", "--json"], {
+      stdout: { write: (s) => { recOut += String(s); return true; } },
+      stderr: { write: () => true },
+      env: { ZIMO_HOME: zimoHome },
+    });
+    expect(recCode).toBe(0);
+    expect(JSON.parse(recOut)).toMatchObject({
+      liveExternalCount: 0,
+      unknownExecutions: [],
+      pendingApprovals: [],
+    });
+
+    let wtOut = "";
+    const wtCode = await runZimoCli(["worktree", "list", "--zimo-home", zimoHome, "--mock-workers", "--json"], {
+      stdout: { write: (s) => { wtOut += String(s); return true; } },
+      stderr: { write: () => true },
+      env: { ZIMO_HOME: zimoHome },
+    });
+    expect(wtCode).toBe(0);
+    expect(JSON.parse(wtOut)).toEqual({ worktrees: [] });
+  });
 });

@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   CLI_ONLY_RPC_METHODS,
@@ -21,6 +24,7 @@ import {
   ReadResultParamsSchema,
   RequestApprovalParamsSchema,
   RpcErrorCodeSchema,
+  RpcErrorObjectSchema,
   RpcMethodNameSchema,
   SCHEMA_VERSION,
   TokenOptimizerConfigSchema,
@@ -43,14 +47,17 @@ import {
 } from "../index.js";
 
 describe("@zimo/protocol schemas and framing", () => {
-  it("exports schema version 1 and all 19 RPC methods with proper privilege separation", () => {
+  it("exports schema version 1 and all 22 RPC methods with proper privilege separation", () => {
     expect(SCHEMA_VERSION).toBe(1);
-    expect(RpcMethodNameSchema.options).toHaveLength(19);
-    expect(Object.keys(RPC_METHOD_SCHEMAS)).toHaveLength(19);
+    expect(RpcMethodNameSchema.options).toHaveLength(22);
+    expect(Object.keys(RPC_METHOD_SCHEMAS)).toHaveLength(22);
 
-    // decide_approval and usage_summary must NEVER be in RUNNER_TOOL_METHODS
+    // decide_approval, complete_task, recovery_status, worktree_manage, and usage_summary must NEVER be in RUNNER_TOOL_METHODS
     expect(RUNNER_TOOL_METHODS).toHaveLength(8);
     expect(RUNNER_TOOL_METHODS).not.toContain("decide_approval");
+    expect(RUNNER_TOOL_METHODS).not.toContain("complete_task");
+    expect(RUNNER_TOOL_METHODS).not.toContain("recovery_status");
+    expect(RUNNER_TOOL_METHODS).not.toContain("worktree_manage");
     expect(RUNNER_TOOL_METHODS).not.toContain("usage_summary");
     expect(RUNNER_TOOL_METHODS.some((m) => m.startsWith("memory_"))).toBe(false);
     expect(CLI_ONLY_RPC_METHODS).toEqual(["decide_approval"]);
@@ -552,5 +559,47 @@ describe("@zimo/protocol schemas and framing", () => {
       ],
     });
     expect(report.cases).toHaveLength(1);
+  });
+
+  it("validates language-neutral protocol Golden JSON vectors", () => {
+    const testDir = path.dirname(fileURLToPath(import.meta.url));
+    const goldenPath = path.resolve(testDir, "../../fixtures/protocol-golden-v1.json");
+    const golden = JSON.parse(fs.readFileSync(goldenPath, "utf8")) as {
+      schemaVersion: number;
+      rpcMethods: {
+        valid: Array<{ method: keyof typeof RPC_METHOD_SCHEMAS; params: unknown; result: unknown }>;
+        invalidParams: Array<{ method: keyof typeof RPC_METHOD_SCHEMAS; reason: string; params: unknown }>;
+      };
+      errorCodes: unknown[];
+      traceEvents: unknown[];
+      evalReport: unknown;
+    };
+
+    expect(golden.schemaVersion).toBe(SCHEMA_VERSION);
+    for (const v of golden.rpcMethods.valid) {
+      RPC_METHOD_SCHEMAS[v.method].params.parse(v.params);
+      RPC_METHOD_SCHEMAS[v.method].result.parse(v.result);
+    }
+    for (const bad of golden.rpcMethods.invalidParams) {
+      expect(RPC_METHOD_SCHEMAS[bad.method].params.safeParse(bad.params).success).toBe(false);
+    }
+
+    const seenErrCodes = new Set<string>();
+    for (const errObj of golden.errorCodes) {
+      const parsed = RpcErrorObjectSchema.parse(errObj);
+      expect(parsed.code).toBe(RPC_ERROR_NUMERIC_CODES[parsed.data.errorCode]);
+      seenErrCodes.add(parsed.data.errorCode);
+    }
+    expect(seenErrCodes).toEqual(new Set(RpcErrorCodeSchema.options));
+
+    const seenTraceTypes = new Set<string>();
+    for (const evt of golden.traceEvents) {
+      const parsed = TraceEventSchema.parse(evt);
+      seenTraceTypes.add(parsed.eventType);
+    }
+    expect(seenTraceTypes).toEqual(new Set(TraceEventTypeSchema.options));
+
+    const evalReport = EvalReportSchema.parse(golden.evalReport);
+    expect(evalReport.summary.interventions?.humanActiveMs).toBeNull();
   });
 });

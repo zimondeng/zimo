@@ -20,6 +20,7 @@ import {
   type UsageSummaryResult,
   type WorkerName,
   type WorkerRole,
+  type RecoveryStatusResult,
 } from "@zimo/protocol";
 import { PiRunner } from "../agent/pi-runner.js";
 import { checkProxyEnvironment } from "../agent/provider.js";
@@ -185,10 +186,11 @@ function printHelp(write: (s: string) => void): void {
       "  zimo chat|superagent|tui [--workspace <dir>] [--new | --continue | --session <conversationId>] [--plain] [--zimo-home <dir>]",
       '  zimo run "<prompt>" --workspace <dir> [--no-plan] [--worker <agy|codex|claude|grok>] [--role <role>] [--workflow <plan-then-code|single|parallel>] [--prompt-file <path>] [--plan-file <spec.json>] [--direct] [--json]',
       "  zimo run --direct --continue-task <taskId> --approval <approvalId> --workspace <dir>",
-      "  zimo status [taskId] [--run <runId>] [--limit <n>] [--json]",
+      "  zimo status [taskId] [--run <runId>] [--recovery] [--limit <n>] [--json]",
       '  zimo approve <approvalId> [--task <taskId>] [--plan-version <n>] [--comment "..."] [--json]',
       '  zimo reject <approvalId> [--task <taskId>] [--plan-version <n>] [--reason "..."] [--json]',
       "  zimo cancel <taskId> [--dispatch <dispatchId>] [--reason \"...\"] [--json]",
+      "  zimo worktree list | remove <taskId> [--json]",
       "  zimo trace <runId> [--zimo-home <dir>] [--raw] [--json]",
       "  zimo memory stats | backfill [--dry-run] [--limit <n>]",
       "  zimo memory search <query> [--layer all|l1|l2] [--kind <k>] [--category <c>] [--status <s>] [--limit <n>]",
@@ -557,6 +559,15 @@ export async function runZimoCli(
           makeHostClient,
           restArgs,
           parsed,
+          jsonOutput,
+          writeOut,
+          writeErr,
+        );
+
+      case "worktree":
+        return await handleWorktree(
+          makeHostClient,
+          restArgs,
           jsonOutput,
           writeOut,
           writeErr,
@@ -1033,6 +1044,7 @@ async function handleDoctor(
   let hostInfo = null;
   let workers = null;
   let tokenOptimizer: TokenOptimizerEngineStatus | null = null;
+  let recovery: RecoveryStatusResult | null = null;
   let hostError: string | null = null;
 
   const client = makeHostClient(false);
@@ -1045,6 +1057,11 @@ async function handleDoctor(
       tokenOptimizer = usageRes.engine;
     } catch {
       // Non-fatal: fall back to local detection below.
+    }
+    try {
+      recovery = await client.recoveryStatus();
+    } catch {
+      // Non-fatal in older Hosts/mocks.
     }
   } catch (err) {
     hostError = err instanceof Error ? err.message : String(err);
@@ -1065,6 +1082,7 @@ async function handleDoctor(
     proxy: proxyCheck,
     config: redacted,
     tokenOptimizer,
+    ...(recovery ? { recovery } : {}),
     host: hostInfo
       ? { ok: true, ...hostInfo }
       : { ok: false, error: hostError },
@@ -1115,6 +1133,12 @@ async function handleDoctor(
     }`,
   );
 
+  if (recovery) {
+    lines.push(
+      `  Recovery Audit:    unknown=${recovery.unknownExecutions.length} pendingApprovals=${recovery.pendingApprovals.length} approvedUnconsumed=${recovery.approvedUnconsumed.length} blocked=${recovery.blockedTasks.length} cancelled=${recovery.explicitlyCancelledTasks.length} liveExternal=${recovery.liveExternalCount}`,
+    );
+  }
+
   if (workers && workers.length > 0) {
     lines.push("", "Workers:");
     for (const w of workers) {
@@ -1142,6 +1166,26 @@ async function handleStatus(
 
   const client = makeHostClient(false);
   try {
+    if (parsed.booleans.has("recovery")) {
+      const recovery = await client.recoveryStatus();
+      if (jsonOutput) {
+        writeOut(`${JSON.stringify(recovery, null, 2)}\n`);
+        return 0;
+      }
+      writeOut(
+        [
+          "Zimo Recovery Audit",
+          `  Live external PIDs: ${recovery.liveExternalCount}`,
+          `  UNKNOWN executions: ${recovery.unknownExecutions.length}`,
+          `  Pending approvals:  ${recovery.pendingApprovals.length}`,
+          `  Approved unconsumed:${recovery.approvedUnconsumed.length}`,
+          `  Blocked tasks:      ${recovery.blockedTasks.length}`,
+          `  Cancelled tasks:    ${recovery.explicitlyCancelledTasks.length}`,
+        ].join("\n") + "\n",
+      );
+      return 0;
+    }
+
     const result = await client.queryTask({
       ...(taskId ? { taskId } : {}),
       ...(runId ? { runId } : {}),
@@ -1156,11 +1200,17 @@ async function handleStatus(
     if (result.task) {
       const t = result.task;
       const lines = [
-        `Task:      ${t.taskId} (run=${t.runId})`,
-        `Status:    ${t.status} (version=${t.version}, planVersion=${t.planVersion})`,
+        `Task:      ${t.taskId} (run=${t.runId}${result.runStatus ? ` [${result.runStatus}]` : ""})`,
+        `Status:    ${t.status} (version=${t.version}, planVersion=${t.planVersion})${t.stopReason ? ` stopReason=${t.stopReason}` : ""}`,
         `Workspace: ${t.workspace}`,
         `Goal:      ${t.goal}`,
       ];
+      if (result.budgetUsage) {
+        const b = result.budgetUsage;
+        lines.push(
+          `Budget:    attempts=${b.attempts}/${b.limits?.maxAttempts ?? "∞"} activeMs=${b.activeDurationMs} cost=${b.knownCostUsd !== null ? `$${b.knownCostUsd.toFixed(6)}` : "unknown"} noProgress=${b.consecutiveNoProgress}/${b.limits?.maxConsecutiveNoProgress ?? "∞"}`,
+        );
+      }
       if (result.latestApproval) {
         const a = result.latestApproval;
         lines.push(
@@ -1265,6 +1315,53 @@ async function handleDecision(
       );
     }
     return 0;
+  } finally {
+    await client.close();
+  }
+}
+
+async function handleWorktree(
+  makeHostClient: (privilegedCli: boolean) => HostRpcClient,
+  restArgs: readonly string[],
+  jsonOutput: boolean,
+  writeOut: (s: string) => void,
+  writeErr: (s: string) => void,
+): Promise<number> {
+  const action = restArgs[0] ?? "list";
+  const taskId = restArgs[1];
+  if (action !== "list" && action !== "remove") {
+    writeErr("Usage: zimo worktree list | remove <taskId> [--json]\n");
+    return 2;
+  }
+  if (action === "remove" && !taskId) {
+    writeErr("Usage: zimo worktree remove <taskId> [--json]\n");
+    return 2;
+  }
+  const client = makeHostClient(false);
+  try {
+    const res = await client.worktreeManage({
+      action,
+      ...(taskId ? { taskId } : {}),
+    });
+    if (jsonOutput) {
+      writeOut(`${JSON.stringify(res, null, 2)}\n`);
+      return action === "remove" && res.removed === false ? 1 : 0;
+    }
+    if (action === "list") {
+      const list = res.worktrees ?? [];
+      if (list.length === 0) {
+        writeOut("No managed worktrees.\n");
+      } else {
+        for (const wt of list) {
+          writeOut(`  ${wt.taskId}  ${wt.branch}  ${wt.path}\n`);
+        }
+      }
+      return 0;
+    }
+    writeOut(
+      `Worktree ${taskId}: removed=${String(res.removed)} reason=${res.reason ?? "unknown"}${res.dirtyPaths?.length ? ` dirty=[${res.dirtyPaths.join(", ")}]` : ""}\n`,
+    );
+    return res.removed ? 0 : 1;
   } finally {
     await client.close();
   }
@@ -1939,7 +2036,7 @@ async function handleChat(
         } else {
           for (const item of items) {
             writeOut(
-              `  [${item.level}] ${item.delivered ? "read" : "new "} ${item.createdAt} ${item.summary}\n`,
+              `  [${item.level}] ${item.delivered ? "read" : "new "}/${item.processed ? "done  " : "queued"} ${item.createdAt} ${item.summary}\n`,
             );
           }
         }
@@ -2233,8 +2330,18 @@ async function handleChat(
             decidedBy: "cli-user",
             ...(comment ? { comment } : {}),
           });
+          const outcome = superagent
+            ? await superagent.handleApprovalDecision({
+                approvalId,
+                taskId: res.taskId,
+                planVersion: res.planVersion,
+                decision: res.status === "APPROVED" ? "APPROVED" : "REJECTED",
+                autoContinue: false,
+                comment,
+              })
+            : null;
           writeOut(
-            `Approval ${res.approvalId}: ${res.status} (task ${res.taskId} -> ${res.taskStatus})\nReply "continue" (or give further instructions) to let the Superagent proceed.\n`,
+            `Approval ${res.approvalId}: ${res.status} (task ${res.taskId} -> ${res.taskStatus}${outcome ? `, effect=${outcome.effect}` : ""})\n`,
           );
         } catch (err) {
           writeErr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
@@ -2252,6 +2359,9 @@ async function handleChat(
         }
         try {
           const res = await client.cancelTask({ taskId });
+          if (res.cancelled || res.status === "CANCELLED") {
+            superagent?.markTaskCancelled(taskId);
+          }
           writeOut(
             `Cancel ${res.taskId}: cancelled=${String(res.cancelled)}, status=${res.status}\n`,
           );

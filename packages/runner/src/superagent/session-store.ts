@@ -26,6 +26,7 @@ export interface StoredTurn {
   id: number;
   conversationId: string;
   role: string;
+  origin: string;
   content: string;
   messageJson: string;
   estTokens: number;
@@ -41,13 +42,37 @@ export interface StoredOutboxEvent {
   dispatchId: string | null;
   summary: string;
   payloadJson: string | null;
+  origin: string | null;
   delivered: boolean;
+  processed: boolean;
+  processedAt: string | null;
+  processedReason: string | null;
+  createdAt: string;
+}
+
+export interface StoredUnattributedEvent {
+  id: number;
+  level: "L0" | "L1" | "L2";
+  kind: string;
+  taskId: string | null;
+  dispatchId: string | null;
+  summary: string;
+  payloadJson: string | null;
+  createdAt: string;
+}
+
+export interface StoredTaskBinding {
+  taskId: string;
+  conversationId: string;
+  runId: string | null;
+  cancelledAt: string | null;
   createdAt: string;
 }
 
 export interface AppendTurnInput {
   conversationId: string;
   role: string;
+  origin?: string;
   content: string;
   messageJson: string;
   estTokens: number;
@@ -56,6 +81,22 @@ export interface AppendTurnInput {
 
 export interface EnqueueOutboxInput {
   conversationId: string;
+  level: "L0" | "L1" | "L2";
+  kind: string;
+  taskId?: string | null;
+  dispatchId?: string | null;
+  dedupeKey?: string | null;
+  summary: string;
+  payload?: unknown;
+  origin?: string | null;
+  delivered?: boolean;
+  processed?: boolean;
+  processedAt?: string | null;
+  processedReason?: string | null;
+  createdAt?: string;
+}
+
+export interface EnqueueUnattributedInput {
   level: "L0" | "L1" | "L2";
   kind: string;
   taskId?: string | null;
@@ -107,10 +148,32 @@ CREATE TABLE IF NOT EXISTS outbox_events (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS task_bindings (
+  task_id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id),
+  run_id TEXT,
+  cancelled_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS unattributed_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  level TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  task_id TEXT,
+  dispatch_id TEXT,
+  dedupe_key TEXT,
+  summary TEXT NOT NULL,
+  payload_json TEXT,
+  created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_conversations_workspace ON conversations(workspace, updated_at);
 CREATE INDEX IF NOT EXISTS idx_turns_conversation_id ON conversation_turns(conversation_id, id);
 CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox_events(conversation_id, delivered, id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_dedupe ON outbox_events(conversation_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_task_bindings_conversation ON task_bindings(conversation_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_unattributed_dedupe ON unattributed_events(dedupe_key) WHERE dedupe_key IS NOT NULL;
 `;
 
 function normalizeWorkspaceKey(workspace: string): string {
@@ -160,6 +223,7 @@ function mapTurn(row: RawRow): StoredTurn {
     id: asNumber(row.id),
     conversationId: asString(row.conversation_id),
     role: asString(row.role),
+    origin: asString(row.origin, "user"),
     content: asString(row.content),
     messageJson: asString(row.message_json),
     estTokens: asNumber(row.est_tokens),
@@ -180,7 +244,37 @@ function mapOutbox(row: RawRow): StoredOutboxEvent {
     dispatchId: asNullableString(row.dispatch_id),
     summary: asString(row.summary),
     payloadJson: asNullableString(row.payload_json),
+    origin: asNullableString(row.origin),
     delivered: asNumber(row.delivered) !== 0,
+    processed: asNumber(row.processed) !== 0,
+    processedAt: asNullableString(row.processed_at),
+    processedReason: asNullableString(row.processed_reason),
+    createdAt: asString(row.created_at),
+  };
+}
+
+function mapUnattributed(row: RawRow): StoredUnattributedEvent {
+  const rawLevel = asString(row.level, "L2");
+  const level: "L0" | "L1" | "L2" =
+    rawLevel === "L0" || rawLevel === "L1" ? rawLevel : "L2";
+  return {
+    id: asNumber(row.id),
+    level,
+    kind: asString(row.kind),
+    taskId: asNullableString(row.task_id),
+    dispatchId: asNullableString(row.dispatch_id),
+    summary: asString(row.summary),
+    payloadJson: asNullableString(row.payload_json),
+    createdAt: asString(row.created_at),
+  };
+}
+
+function mapTaskBinding(row: RawRow): StoredTaskBinding {
+  return {
+    taskId: asString(row.task_id),
+    conversationId: asString(row.conversation_id),
+    runId: asNullableString(row.run_id),
+    cancelledAt: asNullableString(row.cancelled_at),
     createdAt: asString(row.created_at),
   };
 }
@@ -249,6 +343,44 @@ export class SuperagentSessionStore {
        ON conversations(external_source, external_session_id)
        WHERE external_source IS NOT NULL AND external_session_id IS NOT NULL;`,
     );
+
+    const outboxColumns = this.db
+      .prepare("PRAGMA table_info(outbox_events)")
+      .all() as Array<{ name?: unknown }>;
+    const existingOutbox = new Set(outboxColumns.map((c) => String(c.name ?? "")));
+    const outboxAdditions: Array<[string, string]> = [
+      ["processed", "INTEGER NOT NULL DEFAULT 0"],
+      ["processed_at", "TEXT"],
+      ["processed_reason", "TEXT"],
+      ["origin", "TEXT"],
+    ];
+    for (const [col, type] of outboxAdditions) {
+      if (!existingOutbox.has(col)) {
+        this.db.exec(`ALTER TABLE outbox_events ADD COLUMN ${col} ${type};`);
+      }
+    }
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_outbox_unprocessed
+       ON outbox_events(conversation_id, processed, id);`,
+    );
+
+    const turnColumns = this.db
+      .prepare("PRAGMA table_info(conversation_turns)")
+      .all() as Array<{ name?: unknown }>;
+    const existingTurns = new Set(turnColumns.map((c) => String(c.name ?? "")));
+    if (!existingTurns.has("origin")) {
+      this.db.exec(
+        `ALTER TABLE conversation_turns ADD COLUMN origin TEXT NOT NULL DEFAULT 'user';`,
+      );
+    }
+
+    const bindingColumns = this.db
+      .prepare("PRAGMA table_info(task_bindings)")
+      .all() as Array<{ name?: unknown }>;
+    const existingBindings = new Set(bindingColumns.map((c) => String(c.name ?? "")));
+    if (!existingBindings.has("cancelled_at")) {
+      this.db.exec(`ALTER TABLE task_bindings ADD COLUMN cancelled_at TEXT;`);
+    }
   }
 
   getLatestConversation(workspace: string): StoredConversation | null {
@@ -270,8 +402,11 @@ export class SuperagentSessionStore {
       const hasTurns = this.db.prepare(
         "SELECT 1 FROM conversation_turns WHERE conversation_id = ? LIMIT 1",
       ).get(conversationId);
+      const hasBindings = this.db.prepare(
+        "SELECT 1 FROM task_bindings WHERE conversation_id = ? LIMIT 1",
+      ).get(conversationId);
       let deleted = false;
-      if (!hasTurns) {
+      if (!hasTurns && !hasBindings) {
         this.db.prepare("DELETE FROM outbox_events WHERE conversation_id = ?").run(conversationId);
         deleted = this.db.prepare("DELETE FROM conversations WHERE conversation_id = ?")
           .run(conversationId).changes === 1;
@@ -529,8 +664,8 @@ export class SuperagentSessionStore {
 
       const insertTurnStmt = this.db.prepare(
         `INSERT INTO conversation_turns (
-           conversation_id, role, content, message_json, est_tokens, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?)`,
+           conversation_id, role, origin, content, message_json, est_tokens, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       );
 
       let remappedCheckpointBeforeId = 0;
@@ -545,6 +680,7 @@ export class SuperagentSessionStore {
         const info = insertTurnStmt.run(
           forkId,
           turn.role,
+          turn.origin,
           turn.content,
           turn.messageJson,
           turn.estTokens,
@@ -606,7 +742,7 @@ export class SuperagentSessionStore {
       .prepare(
         `SELECT * FROM (
            SELECT * FROM conversation_turns
-           WHERE conversation_id = ? AND role = 'user'
+           WHERE conversation_id = ? AND role = 'user' AND origin = 'user'
            ORDER BY id DESC
            LIMIT ?
          ) sub ORDER BY id ASC`,
@@ -648,15 +784,17 @@ export class SuperagentSessionStore {
 
   appendTurn(input: AppendTurnInput): StoredTurn {
     const now = input.createdAt ?? new Date().toISOString();
+    const origin = input.origin ?? "user";
     const info = this.db
       .prepare(
         `INSERT INTO conversation_turns (
-           conversation_id, role, content, message_json, est_tokens, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?)`,
+           conversation_id, role, origin, content, message_json, est_tokens, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.conversationId,
         input.role,
+        origin,
         input.content,
         input.messageJson,
         Math.max(0, Math.round(input.estTokens)),
@@ -670,6 +808,7 @@ export class SuperagentSessionStore {
       id,
       conversationId: input.conversationId,
       role: input.role,
+      origin,
       content: input.content,
       messageJson: input.messageJson,
       estTokens: Math.max(0, Math.round(input.estTokens)),
@@ -751,19 +890,110 @@ export class SuperagentSessionStore {
       );
   }
 
-  enqueueOutbox(input: EnqueueOutboxInput): StoredOutboxEvent | null {
+  bindTaskConversation(
+    taskId: string,
+    conversationId: string,
+    runId?: string | null,
+  ): string {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO task_bindings (task_id, conversation_id, run_id, cancelled_at, created_at)
+         VALUES (?, ?, ?, NULL, ?)`,
+      )
+      .run(taskId, conversationId, runId ?? null, now);
+    if (runId) {
+      this.db
+        .prepare(
+          `UPDATE task_bindings SET run_id = ? WHERE task_id = ? AND run_id IS NULL`,
+        )
+        .run(runId, taskId);
+    }
+    const existing = this.getTaskConversationId(taskId);
+    return existing ?? conversationId;
+  }
+
+  getTaskConversationId(taskId: string): string | null {
+    const row = this.db
+      .prepare("SELECT conversation_id FROM task_bindings WHERE task_id = ?")
+      .get(taskId) as RawRow | undefined;
+    return row ? asNullableString(row.conversation_id) : null;
+  }
+
+  listTaskBindings(conversationId: string): StoredTaskBinding[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM task_bindings WHERE conversation_id = ? ORDER BY created_at ASC`,
+      )
+      .all(conversationId) as RawRow[];
+    return rows.map(mapTaskBinding);
+  }
+
+  markTaskCancelled(taskId: string, cancelledAt?: string): void {
+    const now = cancelledAt ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE task_bindings SET cancelled_at = COALESCE(cancelled_at, ?) WHERE task_id = ?`,
+      )
+      .run(now, taskId);
+  }
+
+  isTaskCancelled(taskId: string): boolean {
+    const row = this.db
+      .prepare("SELECT cancelled_at FROM task_bindings WHERE task_id = ?")
+      .get(taskId) as RawRow | undefined;
+    return Boolean(row && typeof row.cancelled_at === "string" && row.cancelled_at.length > 0);
+  }
+
+  hasCancelledEventForDispatchOrTask(
+    taskId: string | null,
+    dispatchId: string | null,
+  ): boolean {
+    if (taskId && this.isTaskCancelled(taskId)) {
+      return true;
+    }
+    if (dispatchId) {
+      const row = this.db
+        .prepare(
+          `SELECT 1 FROM outbox_events
+           WHERE dispatch_id = ? AND kind = 'worker.finished'
+             AND dedupe_key LIKE '%:CANCELLED'
+           LIMIT 1`,
+        )
+        .get(dispatchId);
+      if (row) {
+        return true;
+      }
+    }
+    if (taskId) {
+      const row = this.db
+        .prepare(
+          `SELECT 1 FROM outbox_events
+           WHERE task_id = ? AND kind = 'worker.finished'
+             AND dedupe_key LIKE '%:CANCELLED'
+           LIMIT 1`,
+        )
+        .get(taskId);
+      if (row) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  enqueueUnattributedEvent(
+    input: EnqueueUnattributedInput,
+  ): StoredUnattributedEvent | null {
     const now = input.createdAt ?? new Date().toISOString();
     const payloadJson =
       input.payload !== undefined ? JSON.stringify(input.payload) : null;
     const result = this.db
       .prepare(
-        `INSERT OR IGNORE INTO outbox_events (
-           conversation_id, level, kind, task_id, dispatch_id,
-           dedupe_key, summary, payload_json, delivered, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+        `INSERT OR IGNORE INTO unattributed_events (
+           level, kind, task_id, dispatch_id, dedupe_key, summary, payload_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
-        input.conversationId,
         input.level,
         input.kind,
         input.taskId ?? null,
@@ -778,6 +1008,70 @@ export class SuperagentSessionStore {
     }
     return {
       id: Number(result.lastInsertRowid),
+      level: input.level,
+      kind: input.kind,
+      taskId: input.taskId ?? null,
+      dispatchId: input.dispatchId ?? null,
+      summary: input.summary,
+      payloadJson,
+      createdAt: now,
+    };
+  }
+
+  listUnattributedEvents(limit = 50): StoredUnattributedEvent[] {
+    const safeLimit = Math.max(1, Math.min(200, Math.round(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (
+           SELECT * FROM unattributed_events
+           ORDER BY id DESC
+           LIMIT ?
+         ) sub ORDER BY id ASC`,
+      )
+      .all(safeLimit) as RawRow[];
+    return rows.map(mapUnattributed);
+  }
+
+  enqueueOutbox(input: EnqueueOutboxInput): StoredOutboxEvent | null {
+    const now = input.createdAt ?? new Date().toISOString();
+    const payloadJson =
+      input.payload !== undefined ? JSON.stringify(input.payload) : null;
+    const delivered = input.delivered === true ? 1 : 0;
+    const processed = input.processed === true ? 1 : 0;
+    const processedAt =
+      processed === 1 ? (input.processedAt ?? now) : null;
+    const processedReason =
+      processed === 1 ? (input.processedReason ?? "handled") : null;
+    const origin = input.origin ?? null;
+    const result = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO outbox_events (
+           conversation_id, level, kind, task_id, dispatch_id,
+           dedupe_key, summary, payload_json, origin,
+           delivered, processed, processed_at, processed_reason, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.conversationId,
+        input.level,
+        input.kind,
+        input.taskId ?? null,
+        input.dispatchId ?? null,
+        input.dedupeKey ?? null,
+        input.summary,
+        payloadJson,
+        origin,
+        delivered,
+        processed,
+        processedAt,
+        processedReason,
+        now,
+      );
+    if (Number(result.changes) === 0) {
+      return null;
+    }
+    return {
+      id: Number(result.lastInsertRowid),
       conversationId: input.conversationId,
       level: input.level,
       kind: input.kind,
@@ -785,7 +1079,11 @@ export class SuperagentSessionStore {
       dispatchId: input.dispatchId ?? null,
       summary: input.summary,
       payloadJson,
-      delivered: false,
+      origin,
+      delivered: delivered !== 0,
+      processed: processed !== 0,
+      processedAt,
+      processedReason,
       createdAt: now,
     };
   }
@@ -801,6 +1099,30 @@ export class SuperagentSessionStore {
       )
       .all(conversationId, safeLimit) as RawRow[];
     return rows.map(mapOutbox);
+  }
+
+  listUnprocessedOutbox(conversationId: string, limit = 50): StoredOutboxEvent[] {
+    const safeLimit = Math.max(1, Math.min(200, Math.round(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM outbox_events
+         WHERE conversation_id = ? AND processed = 0
+         ORDER BY id ASC
+         LIMIT ?`,
+      )
+      .all(conversationId, safeLimit) as RawRow[];
+    return rows.map(mapOutbox);
+  }
+
+  listConversationsWithUnprocessedOutbox(): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT conversation_id FROM outbox_events
+         WHERE processed = 0
+         ORDER BY conversation_id ASC`,
+      )
+      .all() as RawRow[];
+    return rows.map((r) => asString(r.conversation_id)).filter(Boolean);
   }
 
   listRecentOutbox(conversationId: string, limit = 20): StoredOutboxEvent[] {
@@ -826,6 +1148,68 @@ export class SuperagentSessionStore {
     this.db
       .prepare(`UPDATE outbox_events SET delivered = 1 WHERE id IN (${placeholders})`)
       .run(...ids);
+  }
+
+  markOutboxProcessed(ids: readonly number[], reason = "handled"): void {
+    if (ids.length === 0) {
+      return;
+    }
+    const now = new Date().toISOString();
+    const placeholders = ids.map(() => "?").join(", ");
+    this.db
+      .prepare(
+        `UPDATE outbox_events
+         SET processed = 1, processed_at = ?, processed_reason = ?
+         WHERE id IN (${placeholders})`,
+      )
+      .run(now, reason, ...ids);
+  }
+
+  markOutboxProcessedForTask(
+    taskId: string,
+    reason: string,
+    kinds?: readonly string[],
+  ): number {
+    const now = new Date().toISOString();
+    if (kinds && kinds.length > 0) {
+      const placeholders = kinds.map(() => "?").join(", ");
+      const res = this.db
+        .prepare(
+          `UPDATE outbox_events
+           SET processed = 1, processed_at = ?, processed_reason = ?
+           WHERE task_id = ? AND processed = 0 AND kind IN (${placeholders})`,
+        )
+        .run(now, reason, taskId, ...kinds);
+      return Number(res.changes);
+    }
+    const res = this.db
+      .prepare(
+        `UPDATE outbox_events
+         SET processed = 1, processed_at = ?, processed_reason = ?
+         WHERE task_id = ? AND processed = 0`,
+      )
+      .run(now, reason, taskId);
+    return Number(res.changes);
+  }
+
+  markOutboxProcessedForApproval(
+    approvalId: string,
+    reason: string,
+  ): number {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE outbox_events
+         SET processed = 1, processed_at = ?, processed_reason = ?
+         WHERE processed = 0 AND (dedupe_key = ? OR dedupe_key = ?)`,
+      )
+      .run(
+        now,
+        reason,
+        `approval.continue:${approvalId}`,
+        `approval.requested:${approvalId}`,
+      );
+    return Number(res.changes);
   }
 
   close(): void {

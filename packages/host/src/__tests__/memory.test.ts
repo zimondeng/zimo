@@ -310,3 +310,79 @@ it("isolates WAL reads from an uncommitted write", () => {
   });
   expect(read()).toBe(1);
 });
+
+it("P1-3: ranks workspace decisions above stale global rules and excludes notes with missing sources", async () => {
+  const src = host.memoryStore.appendEntry(input);
+  // Global older rule
+  await host.invoke("memory_upsert_note", {
+    ...base,
+    slug: "global-rule",
+    scopeType: "global",
+    category: "rule",
+    title: "Global rule",
+    body: "Default legacy convention",
+    sourceEntryIds: [src.entry.entryId],
+  });
+  // Workspace newer decision
+  const wsNote = await host.invoke("memory_upsert_note", {
+    ...base,
+    slug: "ws-decision",
+    scopeType: "workspace",
+    scopeId: workspace,
+    category: "decision",
+    title: "Workspace decision",
+    body: "Use strict workspace policy",
+    sourceEntryIds: [src.entry.entryId],
+  });
+  // Update workspace decision to bump version to 2
+  await host.invoke("memory_upsert_note", {
+    ...base,
+    slug: "ws-decision",
+    scopeType: "workspace",
+    scopeId: workspace,
+    category: "decision",
+    title: "Workspace decision v2",
+    body: "Use strict workspace policy v2",
+    sourceEntryIds: [src.entry.entryId],
+  });
+  // Seed a poisoned active note referencing a non-existent entry ID (bypassing RPC guard).
+  host.db.raw
+    .prepare(
+      `INSERT INTO memory_notes (
+         note_id, slug, scope_type, scope_id, category, title, body,
+         tags_json, source_entry_ids_json, status, version, created_at, updated_at
+       ) VALUES (?, ?, 'workspace', ?, 'decision', ?, ?, '[]', ?, 'active', 99, ?, ?)`,
+    )
+    .run(
+      "note_poisoned",
+      "poisoned",
+      workspace,
+      "Poisoned legacy note",
+      "Stale high-version poison policy",
+      JSON.stringify(["ent_missing_source"]),
+      new Date().toISOString(),
+      new Date().toISOString(),
+    );
+
+  const brief = await host.invoke("memory_get_brief", {
+    ...base,
+    scopeType: "workspace",
+    scopeId: workspace,
+    includeGlobalRules: true,
+  });
+  expect(brief.contentMd).toContain("Workspace decision v2");
+  expect(brief.contentMd.indexOf(wsNote.note.noteId)).toBeLessThan(
+    brief.contentMd.indexOf("Global rule"),
+  );
+  expect(brief.contentMd).not.toContain("Poisoned legacy note");
+
+  const activeSearch = await host.invoke("memory_search", {
+    ...base,
+    query: "policy",
+    layer: "l1",
+    workspace,
+    status: "active",
+  });
+  expect(activeSearch.hits.some((h) => h.id === "note_poisoned")).toBe(false);
+  expect(activeSearch.hits[0]?.id).toBe(wsNote.note.noteId);
+});

@@ -10,7 +10,7 @@ import {
   ArtifactKindSchema,
   ExecutionModeSchema,
   ExecutionStatusSchema,
-  HostImplSchema, SessionStatusSchema,
+  HostImplSchema, RunStatusSchema, SessionStatusSchema,
   TaskStatusSchema,
   WorkerNameSchema,
   WorkerRoleSchema,
@@ -73,6 +73,37 @@ export const ExecutionSummarySchema = z.object({
 });
 export type ExecutionSummary = z.infer<typeof ExecutionSummarySchema>;
 
+export const TaskBudgetSchema = z.object({
+  maxAttempts: z.number().int().positive().optional(),
+  maxDurationMs: z.number().int().positive().optional(),
+  maxCostUsd: z.number().nonnegative().optional(),
+  maxConsecutiveNoProgress: z.number().int().positive().optional(),
+});
+export type TaskBudget = z.infer<typeof TaskBudgetSchema>;
+
+export const TaskBudgetUsageSchema = z.object({
+  attempts: z.number().int().nonnegative(),
+  activeDurationMs: z.number().int().nonnegative(),
+  knownCostUsd: z.number().nonnegative().nullable(),
+  executionsWithCost: z.number().int().nonnegative(),
+  consecutiveNoProgress: z.number().int().nonnegative(),
+  limits: TaskBudgetSchema.nullable(),
+});
+export type TaskBudgetUsage = z.infer<typeof TaskBudgetUsageSchema>;
+
+export const AcceptanceCheckSchema = z.object({
+  criterion: z.string().min(1),
+  passed: z.boolean(),
+  evidenceArtifactId: z.string().min(1).nullable().optional(),
+  evidenceSummary: z.string().min(1).nullable().optional(),
+  verifiedBy: z.string().min(1).default("host"),
+  dispatchId: z.string().min(1).nullable().optional(),
+  planVersion: z.number().int().nonnegative(),
+  writeDispatchId: z.string().min(1).nullable().optional(),
+  recordedAt: z.iso.datetime({ offset: true }),
+});
+export type AcceptanceCheck = z.infer<typeof AcceptanceCheckSchema>;
+
 export const TaskRecordSchema = z.object({
   taskId: z.string().min(1),
   runId: z.string().min(1),
@@ -85,6 +116,8 @@ export const TaskRecordSchema = z.object({
   planVersion: z.number().int().nonnegative(),
   status: TaskStatusSchema,
   version: z.number().int().positive(),
+  budget: TaskBudgetSchema.nullable().optional(),
+  stopReason: z.string().min(1).nullable().optional(),
   createdAt: z.iso.datetime({ offset: true }),
   updatedAt: z.iso.datetime({ offset: true }),
 });
@@ -137,6 +170,7 @@ export const CreateTaskParamsSchema = z.object({
   workspace: z.string().min(1),
   constraints: z.array(z.string()).default([]),
   acceptance: z.array(z.string()).default([]),
+  budget: TaskBudgetSchema.optional(),
 });
 export type CreateTaskParams = z.infer<typeof CreateTaskParamsSchema>;
 
@@ -214,6 +248,10 @@ export const DispatchTaskParamsSchema = z
     preferredSessionId: z.string().min(1).optional(),
     deltaPrompt: z.string().min(1).optional(),
     mode: ExecutionModeSchema,
+    useWorktree: z.boolean().optional(),
+    queueOnConflict: z.boolean().optional(),
+    priority: z.number().int().optional(),
+    dependsOn: z.array(z.string().min(1)).optional(),
     approvalId: z.string().min(1).optional(),
     planVersion: z.number().int().positive().optional(),
     requireApproval: z.boolean().optional(),
@@ -238,6 +276,8 @@ export const DispatchTaskResultSchema = z.object({
   worker: WorkerNameSchema,
   status: ExecutionStatusSchema,
   idempotentHit: z.boolean(),
+  worktreePath: z.string().min(1).nullable().optional(),
+  worktreeBranch: z.string().min(1).nullable().optional(),
   startedAt: z.iso.datetime({ offset: true }),
 });
 export type DispatchTaskResult = z.infer<typeof DispatchTaskResultSchema>;
@@ -262,6 +302,9 @@ export const QueryTaskResultSchema = z.object({
   sessions: z.array(SessionSummarySchema).optional(),
   task: TaskRecordSchema.nullable(),
   tasks: z.array(TaskRecordSchema).optional(),
+  runStatus: RunStatusSchema.optional(),
+  acceptanceResults: z.array(AcceptanceCheckSchema).optional(),
+  budgetUsage: TaskBudgetUsageSchema.optional(),
   executions: z.array(ExecutionSummarySchema),
   approvals: z.array(ApprovalRecordSchema),
   latestApproval: ApprovalRecordSchema.nullable(),
@@ -456,6 +499,80 @@ export const UsageSummaryResultSchema = z.object({
 });
 export type UsageSummaryResult = z.infer<typeof UsageSummaryResultSchema>;
 
+// 12. complete_task (verify per-criterion evidence before transitioning to DONE; not in RUNNER_TOOL_METHODS)
+export const AcceptanceCheckInputSchema = z.object({
+  criterion: z.string().min(1),
+  passed: z.boolean(),
+  evidenceArtifactId: z.string().min(1).optional(),
+  evidenceSummary: z.string().min(1).optional(),
+  verifiedBy: z.string().min(1).default("host"),
+  dispatchId: z.string().min(1).optional(),
+});
+export type AcceptanceCheckInput = z.infer<typeof AcceptanceCheckInputSchema>;
+
+export const CompleteTaskParamsSchema = z.object({
+  schemaVersion: SchemaVersionSchema,
+  taskId: z.string().min(1),
+  checks: z.array(AcceptanceCheckInputSchema).default([]),
+  reviewerSummary: z.string().optional(),
+});
+export type CompleteTaskParams = z.infer<typeof CompleteTaskParamsSchema>;
+
+export const CompleteTaskResultSchema = z.object({
+  taskId: z.string().min(1),
+  runId: z.string().min(1),
+  taskStatus: TaskStatusSchema,
+  runStatus: RunStatusSchema,
+  completed: z.boolean(),
+  missingCriteria: z.array(z.string()),
+  failedCriteria: z.array(z.string()),
+  acceptanceResults: z.array(AcceptanceCheckSchema),
+});
+export type CompleteTaskResult = z.infer<typeof CompleteTaskResultSchema>;
+
+// 13. recovery_status (read-only restart reconciliation audit; not in RUNNER_TOOL_METHODS)
+export const RecoveryStatusParamsSchema = z.object({
+  schemaVersion: SchemaVersionSchema,
+});
+export type RecoveryStatusParams = z.infer<typeof RecoveryStatusParamsSchema>;
+
+export const RecoveryStatusResultSchema = z.object({
+  liveExternalCount: z.number().int().nonnegative(),
+  unknownExecutions: z.array(ExecutionSummarySchema),
+  pendingApprovals: z.array(ApprovalRecordSchema),
+  approvedUnconsumed: z.array(ApprovalRecordSchema),
+  explicitlyCancelledTasks: z.array(TaskRecordSchema),
+  blockedTasks: z.array(TaskRecordSchema),
+});
+export type RecoveryStatusResult = z.infer<typeof RecoveryStatusResultSchema>;
+
+// 14. worktree_manage (list/remove Zimo-managed worktrees safely; not in RUNNER_TOOL_METHODS)
+export const WorktreeRecordSchema = z.object({
+  taskId: z.string().min(1),
+  repoRoot: z.string().min(1),
+  path: z.string().min(1),
+  branch: z.string().min(1),
+  baseCommit: z.string().min(1),
+  createdAt: z.iso.datetime({ offset: true }),
+});
+export type WorktreeRecord = z.infer<typeof WorktreeRecordSchema>;
+
+export const WorktreeManageParamsSchema = z.object({
+  schemaVersion: SchemaVersionSchema,
+  action: z.enum(["list", "remove"]),
+  taskId: z.string().min(1).optional(),
+});
+export type WorktreeManageParams = z.infer<typeof WorktreeManageParamsSchema>;
+
+export const WorktreeManageResultSchema = z.object({
+  worktrees: z.array(WorktreeRecordSchema).optional(),
+  removed: z.boolean().optional(),
+  reason: z.string().optional(),
+  dirtyPaths: z.array(z.string()).optional(),
+  message: z.string().optional(),
+});
+export type WorktreeManageResult = z.infer<typeof WorktreeManageResultSchema>;
+
 export const RpcMethodNameSchema = z.enum([
   "host.info",
   "list_workers",
@@ -467,6 +584,9 @@ export const RpcMethodNameSchema = z.enum([
   "message_worker",
   "cancel_task",
   "read_result",
+  "complete_task",
+  "recovery_status",
+  "worktree_manage",
   "usage_summary",
   "memory_search",
   "memory_read",
@@ -519,6 +639,18 @@ export const RPC_METHOD_SCHEMAS = {
   read_result: {
     params: ReadResultParamsSchema,
     result: ReadResultResultSchema,
+  },
+  complete_task: {
+    params: CompleteTaskParamsSchema,
+    result: CompleteTaskResultSchema,
+  },
+  recovery_status: {
+    params: RecoveryStatusParamsSchema,
+    result: RecoveryStatusResultSchema,
+  },
+  worktree_manage: {
+    params: WorktreeManageParamsSchema,
+    result: WorktreeManageResultSchema,
   },
   usage_summary: {
     params: UsageSummaryParamsSchema,

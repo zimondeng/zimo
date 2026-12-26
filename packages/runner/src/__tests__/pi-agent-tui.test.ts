@@ -219,6 +219,22 @@ function createMockHost(options: {
     async usageSummary() {
       throw new Error("not used");
     },
+    async completeTask() {
+      throw new Error("not used");
+    },
+    async recoveryStatus() {
+      return {
+        liveExternalCount: 0,
+        unknownExecutions: [],
+        pendingApprovals: [],
+        approvedUnconsumed: [],
+        explicitlyCancelledTasks: [],
+        blockedTasks: [],
+      };
+    },
+    async worktreeManage() {
+      return { worktrees: [] };
+    },
     async waitForDispatch() {
       throw new Error("not used");
     },
@@ -709,7 +725,7 @@ describe("v4 native transcript", () => {
     const { app } = await fixture();
     try {
       const workers = ["12345678", "87654321"].map(id => ({
-        dispatchId: id, taskId: `task_${id}abcdef`, worker: "codex", role: null, mode: null,
+        conversationId: null, dispatchId: id, taskId: `task_${id}abcdef`, worker: "codex", role: null, mode: null,
         startedAt: "", lastActivityAt: "", status: "running", progressBytes: 0, progressChunks: 0,
       }));
       app["workerPanel"].setState(workers, []);
@@ -726,7 +742,7 @@ describe("v4 native transcript", () => {
     try {
       history();
       const workers = Array.from({ length: 4 }, (_, i) => ({
-        dispatchId: String(i), taskId: null, worker: "worker" + i, role: null, mode: null,
+        conversationId: null, dispatchId: String(i), taskId: null, worker: "worker" + i, role: null, mode: null,
         startedAt: "", lastActivityAt: "", status: "running", progressBytes: 0, progressChunks: 0,
       }));
       const panel = (open: boolean) => app["workerPanel"].setState(open ? workers : [], []);
@@ -817,8 +833,8 @@ describe("v4 native transcript", () => {
     const { app, events, transcript } = await fixture();
     try {
       const card = (id: number) => events.onL2Event!({
-        id, conversationId: "test", level: "L2", kind: "test", taskId: null, dispatchId: null,
-        summary: "card" + id, payloadJson: null, delivered: true, createdAt: "",
+        id, conversationId: app.superagent.getConversation().conversationId, level: "L2", kind: "test", taskId: null, dispatchId: null,
+        summary: "card" + id, payloadJson: null, origin: null, delivered: true, processed: true, processedAt: null, processedReason: null, createdAt: "",
       });
       vi.spyOn(app.superagent, "sendMessage").mockImplementationOnce(async () => {
         events.onTextDelta!(mode === "trimmed" ? "\nAAA" : "AAA");
@@ -1185,12 +1201,12 @@ describe("Streaming Pi-TUI & bare `zimo` CLI entrypoint", () => {
       app["editor"].setText("草稿");
       const panel = app["workerPanel"];
       const worker = {
-        dispatchId: "d", taskId: null, worker: "中文助手", role: null, mode: null,
+        conversationId: null, dispatchId: "d", taskId: null, worker: "中文助手", role: null, mode: null,
         startedAt: "", lastActivityAt: "", status: "running", progressBytes: 0,
         progressChunks: 0, lastActivity: "读取文件".repeat(10),
       };
       const approval = {
-        approvalId: "审批", planVersion: null, taskId: null, planPath: null, summary: null, createdAt: "",
+        conversationId: null, approvalId: "审批", planVersion: null, taskId: null, planPath: null, summary: null, createdAt: "",
       };
       panel.setState([worker], [approval]);
       for (let width = 1; width <= 120; width++) {
@@ -1279,6 +1295,7 @@ describe("Streaming Pi-TUI & bare `zimo` CLI entrypoint", () => {
     expect(term.output).toContain("Pi-TUI");
 
     // Simulate active ACP worker progress
+    app.superagent.bindTask("task_42");
     onEventRef.fn?.({
       schemaVersion: 1,
       eventId: "evt_ws",
@@ -1304,6 +1321,7 @@ describe("Streaming Pi-TUI & bare `zimo` CLI entrypoint", () => {
     expect(term.output).toContain("Reading src/math.ts");
 
     // Simulate approval.requested -> overlay renders -> execute privileged approval
+    app.superagent.bindTask("task_abc");
     onEventRef.fn?.({
       schemaVersion: 1,
       eventId: "evt_apr",
@@ -1337,6 +1355,49 @@ describe("Streaming Pi-TUI & bare `zimo` CLI entrypoint", () => {
 
     await app.executePrivilegedDecision("appr_99", "APPROVED", "looks good", false);
     expect(decided).toEqual([{ id: "appr_99", decision: "APPROVED" }]);
+
+    // Cross-session events must NOT pop approval overlays or leak into active transcript/panel.
+    const otherConv = app.superagent.store.createConversation(dir, "Other Session");
+    app.superagent.bindTask("task_other", "run_other", otherConv.conversationId);
+    onEventRef.fn?.({
+      schemaVersion: 1,
+      eventId: "evt_other_ws",
+      eventType: "worker.started",
+      source: "host",
+      timestamp: new Date().toISOString(),
+      dispatchId: "disp_other",
+      taskId: "task_other",
+      payload: { worker: "grok", role: "researcher", mode: "read-only" },
+    });
+    onEventRef.fn?.({
+      schemaVersion: 1,
+      eventId: "evt_other_apr",
+      eventType: "approval.requested",
+      source: "host",
+      timestamp: new Date().toISOString(),
+      taskId: "task_other",
+      payload: { approvalId: "appr_other", planVersion: 1, planPath: planFile },
+    });
+    onEventRef.fn?.({
+      schemaVersion: 1,
+      eventId: "evt_other_fin",
+      eventType: "worker.finished",
+      source: "host",
+      timestamp: new Date().toISOString(),
+      dispatchId: "disp_other",
+      taskId: "task_other",
+      status: "SUCCEEDED",
+      payload: { worker: "grok", status: "SUCCEEDED" },
+    });
+    app.tui.renderNow(true);
+    expect(app.tui.hasOverlay()).toBe(false);
+    expect(term.output).not.toContain("appr_other");
+    expect(term.output).not.toContain("task_other");
+    expect(
+      app.superagent.store
+        .listRecentOutbox(otherConv.conversationId, 10)
+        .filter((e) => e.taskId === "task_other"),
+    ).toHaveLength(2);
 
     await app.stop();
   });

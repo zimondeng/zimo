@@ -374,6 +374,37 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     expect(result.usage.costUsd).toBeNull();
     expect(result.usage.source).toBe("unavailable");
 
+    // 4. complete_task enforces verified evidence over stdio before DONE / Run COMPLETED
+    const incomplete = RPC_METHOD_SCHEMAS.complete_task.result.parse(
+      await runnerHost.call("complete_task", {
+        schemaVersion: SCHEMA_VERSION,
+        taskId: created.taskId,
+        checks: [],
+      }),
+    );
+    expect(incomplete.completed).toBe(false);
+    expect(incomplete.taskStatus).toBe("REVIEW");
+    expect(incomplete.runStatus).toBe("ACTIVE");
+
+    const completed = RPC_METHOD_SCHEMAS.complete_task.result.parse(
+      await runnerHost.call("complete_task", {
+        schemaVersion: SCHEMA_VERSION,
+        taskId: created.taskId,
+        checks: [
+          {
+            criterion: "unit tests pass",
+            passed: true,
+            evidenceArtifactId: result.outputRef!.artifactId,
+            dispatchId: dispatched.dispatchId,
+            verifiedBy: "host",
+          },
+        ],
+      }),
+    );
+    expect(completed.completed).toBe(true);
+    expect(completed.taskStatus).toBe("DONE");
+    expect(completed.runStatus).toBe("COMPLETED");
+
     // Verify stdout contained strictly valid JSON-RPC NDJSON frames (zero warning leakage)
     expect(runnerHost.rawStdoutLines.length).toBeGreaterThan(5);
     for (const line of runnerHost.rawStdoutLines) {

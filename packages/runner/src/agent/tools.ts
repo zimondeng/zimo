@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type {
   AgentTool,
   AgentToolResult,
@@ -61,6 +61,10 @@ export interface BuildRunnerToolsOptions {
   allowWaitOverride?: boolean;
   /** Default workspace applied if the model omits it on create_task / dispatch_task. */
   defaultWorkspace?: string;
+  /** Called right after create_task and before request_approval/dispatch_task/message_worker/cancel_task RPCs. */
+  onTaskBound?: (taskId: string, runId?: string | null) => void;
+  /** Called when cancel_task reports the task cancelled. */
+  onTaskCancelled?: (taskId: string) => void;
 }
 
 export interface DispatchToolDetails {
@@ -75,6 +79,28 @@ export interface MessageWorkerToolDetails {
 
 function toJsonValue(value: unknown): JsonValue {
   return JSON.parse(JSON.stringify(value)) as JsonValue;
+}
+
+/**
+ * Derives a deterministic idempotencyKey from Pi's toolCallId so replaying or
+ * recovering the exact same tool call reconciles with Host Gate 1 instead of
+ * bypassing deduplication with a fresh random UUID.
+ */
+export function deriveStableIdempotencyKey(
+  prefix: "disp" | "msg",
+  taskId: string,
+  toolCallId: string | undefined,
+  scope: string,
+): string {
+  const cleanToolCallId = toolCallId?.trim();
+  if (!cleanToolCallId) {
+    return `${prefix}_${taskId}_${randomUUID()}`;
+  }
+  const digest = createHash("sha256")
+    .update(`${prefix}:${taskId}:${cleanToolCallId}:${scope}`)
+    .digest("hex")
+    .slice(0, 16);
+  return `${prefix}_${taskId}_${digest}`;
 }
 
 function boundedOutput(result: ReadResultResult) {
@@ -238,6 +264,32 @@ const dispatchTaskParams = obj({
     description:
       "Execution mode: read-only for planning/research/review, workspace-write for implementation.",
   }),
+  useWorktree: opt(
+    bool({
+      description:
+        "Opt-in: allocate an isolated managed Git Worktree for parallel workspace-write tasks on the same repository (default false).",
+    }),
+  ),
+  queueOnConflict: opt(
+    bool({
+      description:
+        "Opt-in: enqueue this dispatch in Host's priority scheduler instead of failing with WORKSPACE_WRITE_CONFLICT when another write holds the workspace.",
+    }),
+  ),
+  priority: opt(
+    int({
+      minimum: -1000,
+      maximum: 1000,
+      description:
+        "Optional scheduling priority (-1000 to 1000; higher values dispatch earlier when queued; default 0).",
+    }),
+  ),
+  dependsOn: opt(
+    arr(str({ minLength: 1 }), {
+      description:
+        "Optional taskIds that must reach DONE before this dispatch launches.",
+    }),
+  ),
   approvalId: opt(
     str({
       minLength: 1,
@@ -434,6 +486,7 @@ export function buildRunnerTools(
           constraints: params.constraints ?? [],
           acceptance: params.acceptance ?? [],
         });
+        options.onTaskBound?.(result.taskId, result.runId);
         return okResult(result);
       } catch (err) {
         return errorResult(err);
@@ -452,6 +505,7 @@ export function buildRunnerTools(
     parameters: requestApprovalParams,
     execute: async (_toolCallId, params) => {
       try {
+        options.onTaskBound?.(params.taskId);
         const result = await client.requestApproval({
           taskId: params.taskId,
           planContent: params.planContent,
@@ -480,10 +534,17 @@ export function buildRunnerTools(
     description:
       "Dispatch a bounded task to a specific Worker CLI (agy, codex, claude, or grok). Host enforces idempotency, single-active-execution per task, workspace containment, and approval gates for workspace-write dispatches.",
     parameters: dispatchTaskParams,
-    execute: async (_toolCallId, params, signal) => {
+    execute: async (toolCallId, params, signal) => {
       try {
+        options.onTaskBound?.(params.taskId);
         const idempotencyKey =
-          params.idempotencyKey ?? `disp_${params.taskId}_${randomUUID()}`;
+          params.idempotencyKey ??
+          deriveStableIdempotencyKey(
+            "disp",
+            params.taskId,
+            toolCallId,
+            `${params.worker}:${params.role}:${params.mode}`,
+          );
         const workspace = params.workspace || options.defaultWorkspace || "";
         const dispatch = await client.dispatchTask({
           idempotencyKey,
@@ -497,6 +558,18 @@ export function buildRunnerTools(
           deltaPrompt: params.deltaPrompt,
           ...(params.handoff !== undefined ? { handoff: params.handoff } : {}),
           mode: params.mode,
+          ...(params.useWorktree !== undefined
+            ? { useWorktree: params.useWorktree }
+            : {}),
+          ...(params.queueOnConflict !== undefined
+            ? { queueOnConflict: params.queueOnConflict }
+            : {}),
+          ...(params.priority !== undefined
+            ? { priority: params.priority }
+            : {}),
+          ...(params.dependsOn !== undefined
+            ? { dependsOn: params.dependsOn }
+            : {}),
           ...(params.approvalId ? { approvalId: params.approvalId } : {}),
           ...(params.planVersion !== undefined
             ? { planVersion: params.planVersion }
@@ -558,10 +631,17 @@ export function buildRunnerTools(
     description:
       "Send a controlled follow-up message to an existing resumable worker session. Fails with UNSUPPORTED_CAPABILITY if the worker adapter does not support resume.",
     parameters: messageWorkerParams,
-    execute: async (_toolCallId, params, signal) => {
+    execute: async (toolCallId, params, signal) => {
       try {
+        options.onTaskBound?.(params.taskId);
         const idempotencyKey =
-          params.idempotencyKey ?? `msg_${params.taskId}_${randomUUID()}`;
+          params.idempotencyKey ??
+          deriveStableIdempotencyKey(
+            "msg",
+            params.taskId,
+            toolCallId,
+            params.sessionId,
+          );
         const dispatch = await client.messageWorker({
           idempotencyKey,
           taskId: params.taskId,
@@ -605,6 +685,7 @@ export function buildRunnerTools(
     parameters: cancelTaskParams,
     execute: async (_toolCallId, params) => {
       try {
+        options.onTaskBound?.(params.taskId);
         const result = await client.cancelTask({
           taskId: params.taskId,
           ...(params.dispatchId ? { dispatchId: params.dispatchId } : {}),
@@ -613,6 +694,9 @@ export function buildRunnerTools(
             : {}),
           ...(params.reason ? { reason: params.reason } : {}),
         });
+        if (result.cancelled || result.status === "CANCELLED") {
+          options.onTaskCancelled?.(params.taskId);
+        }
         return okResult(result);
       } catch (err) {
         return errorResult(err);

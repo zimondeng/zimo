@@ -1,0 +1,335 @@
+{
+  "schemaVersion": 1,
+  "rpcMethods": {
+    "valid": [
+      {
+        "method": "host.info",
+        "params": { "schemaVersion": 1 },
+        "result": {
+          "protocolVersion": 1,
+          "hostImpl": "ts",
+          "zimoHome": "C:/Users/example/.zimo",
+          "allowedWorkspaces": ["E:/work_space/zimo"]
+        }
+      },
+      {
+        "method": "create_task",
+        "params": {
+          "schemaVersion": 1,
+          "goal": "Fix truncate short limit",
+          "originalPrompt": "Fix truncate for limits 0 through 3",
+          "workspace": "E:/work_space/zimo",
+          "constraints": ["only edit src/strings.ts"],
+          "acceptance": ["fail-to-pass tests pass"],
+          "budget": {
+            "maxAttempts": 6,
+            "maxDurationMs": 300000,
+            "maxCostUsd": 2.0,
+            "maxConsecutiveNoProgress": 3
+          }
+        },
+        "result": {
+          "runId": "run_golden_01",
+          "taskId": "task_golden_01",
+          "status": "PENDING",
+          "workspace": "E:/work_space/zimo",
+          "version": 1,
+          "createdAt": "2026-12-26T00:00:00.000Z"
+        }
+      },
+      {
+        "method": "request_approval",
+        "params": {
+          "schemaVersion": 1,
+          "taskId": "task_golden_01",
+          "planContent": "# Plan v1\nFix truncate.",
+          "summary": "Minimal fix in src/strings.ts",
+          "action": "approve_plan",
+          "expiresInMs": 600000
+        },
+        "result": {
+          "approvalId": "apr_golden_01",
+          "taskId": "task_golden_01",
+          "planVersion": 1,
+          "artifactId": "art_plan_01",
+          "planPath": "C:/Users/example/.zimo/artifacts/run_golden_01/task_golden_01/plan-v1.md",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "status": "PENDING",
+          "taskStatus": "WAITING_USER",
+          "expiresAt": "2026-12-26T00:10:00.000Z"
+        }
+      },
+      {
+        "method": "decide_approval",
+        "params": {
+          "schemaVersion": 1,
+          "approvalId": "apr_golden_01",
+          "taskId": "task_golden_01",
+          "planVersion": 1,
+          "decision": "APPROVED",
+          "decidedBy": "cli-user",
+          "comment": "Proceed within scope"
+        },
+        "result": {
+          "approvalId": "apr_golden_01",
+          "taskId": "task_golden_01",
+          "planVersion": 1,
+          "status": "APPROVED",
+          "taskStatus": "READY",
+          "decidedBy": "cli-user",
+          "decidedAt": "2026-12-26T00:01:00.000Z",
+          "comment": "Proceed within scope"
+        }
+      },
+      {
+        "method": "dispatch_task",
+        "params": {
+          "schemaVersion": 1,
+          "idempotencyKey": "idem_golden_01",
+          "taskId": "task_golden_01",
+          "worker": "codex",
+          "role": "developer",
+          "workspace": "E:/work_space/zimo",
+          "prompt": "Apply approved fix.",
+          "mode": "workspace-write",
+          "useWorktree": false,
+          "queueOnConflict": true,
+          "priority": 10,
+          "dependsOn": ["task_dep_01"],
+          "approvalId": "apr_golden_01",
+          "planVersion": 1,
+          "requireApproval": true,
+          "timeoutMs": 60000
+        },
+        "result": {
+          "dispatchId": "disp_golden_01",
+          "taskId": "task_golden_01",
+          "sessionId": "queued:disp_golden_01",
+          "attempt": 1,
+          "worker": "codex",
+          "status": "QUEUED",
+          "idempotentHit": false,
+          "startedAt": "2026-12-26T00:02:00.000Z"
+        }
+      },
+      {
+        "method": "complete_task",
+        "params": {
+          "schemaVersion": 1,
+          "taskId": "task_golden_01",
+          "checks": [
+            {
+              "criterion": "fail-to-pass tests pass",
+              "passed": true,
+              "evidenceArtifactId": "art_test_01",
+              "evidenceSummary": "vitest passed",
+              "verifiedBy": "swe-bench-grader",
+              "dispatchId": "disp_golden_01"
+            }
+          ],
+          "reviewerSummary": "Verified independently."
+        },
+        "result": {
+          "taskId": "task_golden_01",
+          "runId": "run_golden_01",
+          "taskStatus": "DONE",
+          "runStatus": "COMPLETED",
+          "completed": true,
+          "missingCriteria": [],
+          "failedCriteria": [],
+          "acceptanceResults": [
+            {
+              "criterion": "fail-to-pass tests pass",
+              "passed": true,
+              "evidenceArtifactId": "art_test_01",
+              "evidenceSummary": "vitest passed",
+              "verifiedBy": "swe-bench-grader",
+              "dispatchId": "disp_golden_01",
+              "planVersion": 1,
+              "writeDispatchId": "disp_golden_01",
+              "recordedAt": "2026-12-26T00:03:00.000Z"
+            }
+          ]
+        }
+      },
+      {
+        "method": "recovery_status",
+        "params": { "schemaVersion": 1 },
+        "result": {
+          "liveExternalCount": 0,
+          "unknownExecutions": [],
+          "pendingApprovals": [],
+          "approvedUnconsumed": [],
+          "explicitlyCancelledTasks": [],
+          "blockedTasks": []
+        }
+      },
+      {
+        "method": "worktree_manage",
+        "params": {
+          "schemaVersion": 1,
+          "action": "list"
+        },
+        "result": {
+          "worktrees": [
+            {
+              "taskId": "task_golden_01",
+              "repoRoot": "E:/work_space/zimo",
+              "path": "C:/Users/example/.zimo/worktrees/task_golden_01",
+              "branch": "zimo/task_golden_01",
+              "baseCommit": "5c6ce4c",
+              "createdAt": "2026-12-26T00:02:00.000Z"
+            }
+          ]
+        }
+      },
+      {
+        "method": "usage_summary",
+        "params": {
+          "schemaVersion": 1,
+          "worker": "grok",
+          "sinceDays": 30,
+          "limit": 10,
+          "backfill": false
+        },
+        "result": {
+          "generatedAt": "2026-12-26T00:04:00.000Z",
+          "engine": {
+            "available": false,
+            "enabled": false,
+            "repoDir": null,
+            "pythonPath": null,
+            "reason": "disabled"
+          },
+          "totals": {
+            "executions": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "cancelled": 0,
+            "withTokens": 0,
+            "withCache": 0,
+            "withCost": 0,
+            "withMeasuredCost": 0,
+            "withEstimatedCost": 0,
+            "withQuality": 0,
+            "inputTokens": null,
+            "outputTokens": null,
+            "cacheReadTokens": null,
+            "cacheCreationTokens": null,
+            "reasoningTokens": null,
+            "cacheHitRate": null,
+            "costUsd": null,
+            "measuredCostUsd": null,
+            "estimatedCostUsd": null,
+            "avgQualityScore": null,
+            "activeMs": 0
+          },
+          "byWorker": [],
+          "recentExecutions": [],
+          "backfilledCount": 0
+        }
+      }
+    ],
+    "invalidParams": [
+      {
+        "method": "dispatch_task",
+        "reason": "missing_prompt_handoff_or_deltaPrompt",
+        "params": {
+          "schemaVersion": 1,
+          "idempotencyKey": "bad_01",
+          "taskId": "task_golden_01",
+          "worker": "codex",
+          "role": "developer",
+          "workspace": "E:/work_space/zimo",
+          "mode": "read-only"
+        }
+      },
+      {
+        "method": "host.info",
+        "reason": "wrong_schema_version",
+        "params": { "schemaVersion": 2 }
+      }
+    ]
+  },
+  "errorCodes": [
+    { "code": -32602, "message": "Invalid params", "data": { "errorCode": "INVALID_PARAMS" } },
+    { "code": -32001, "message": "Workspace not allowed", "data": { "errorCode": "WORKSPACE_NOT_ALLOWED" } },
+    { "code": -32002, "message": "Approval required", "data": { "errorCode": "APPROVAL_REQUIRED" } },
+    { "code": -32003, "message": "Approval mismatch", "data": { "errorCode": "APPROVAL_MISMATCH" } },
+    { "code": -32004, "message": "Duplicate dispatch", "data": { "errorCode": "DUPLICATE_DISPATCH" } },
+    { "code": -32005, "message": "Task already running", "data": { "errorCode": "TASK_ALREADY_RUNNING" } },
+    { "code": -32006, "message": "Worker unavailable", "data": { "errorCode": "WORKER_UNAVAILABLE" } },
+    { "code": -32007, "message": "Invalid state transition", "data": { "errorCode": "INVALID_STATE_TRANSITION" } },
+    { "code": -32008, "message": "Execution timeout", "data": { "errorCode": "EXECUTION_TIMEOUT" } },
+    { "code": -32009, "message": "Unsupported capability", "data": { "errorCode": "UNSUPPORTED_CAPABILITY" } },
+    { "code": -32010, "message": "Workspace write conflict", "data": { "errorCode": "WORKSPACE_WRITE_CONFLICT" } },
+    { "code": -32603, "message": "Internal error", "data": { "errorCode": "INTERNAL_ERROR" } }
+  ],
+  "traceEvents": [
+    { "schemaVersion": 1, "eventId": "evt_01", "eventType": "run.created", "source": "host", "timestamp": "2026-12-26T00:00:00.000Z" },
+    { "schemaVersion": 1, "eventId": "evt_02", "eventType": "task.created", "source": "host", "timestamp": "2026-12-26T00:00:01.000Z" },
+    { "schemaVersion": 1, "eventId": "evt_03", "eventType": "plan.versioned", "source": "host", "timestamp": "2026-12-26T00:00:02.000Z" },
+    { "schemaVersion": 1, "eventId": "evt_04", "eventType": "approval.requested", "source": "host", "timestamp": "2026-12-26T00:00:03.000Z" },
+    { "schemaVersion": 1, "eventId": "evt_05", "eventType": "approval.decided", "source": "cli", "timestamp": "2026-12-26T00:00:04.000Z" },
+    { "schemaVersion": 1, "eventId": "evt_06", "eventType": "permission.decided", "source": "worker", "timestamp": "2026-12-26T00:00:05.000Z", "status": "DENIED", "payload": { "allowed": false } },
+    { "schemaVersion": 1, "eventId": "evt_07", "eventType": "worker.started", "source": "host", "timestamp": "2026-12-26T00:00:06.000Z" },
+    { "schemaVersion": 1, "eventId": "evt_08", "eventType": "worker.progress", "source": "worker", "timestamp": "2026-12-26T00:00:07.000Z" },
+    { "schemaVersion": 1, "eventId": "evt_09", "eventType": "worker.finished", "source": "host", "timestamp": "2026-12-26T00:00:08.000Z", "status": "SUCCEEDED" },
+    { "schemaVersion": 1, "eventId": "evt_10", "eventType": "artifact.registered", "source": "host", "timestamp": "2026-12-26T00:00:09.000Z" },
+    { "schemaVersion": 1, "eventId": "evt_11", "eventType": "error", "source": "host", "timestamp": "2026-12-26T00:00:10.000Z", "status": "UNKNOWN" }
+  ],
+  "evalReport": {
+    "schemaVersion": 1,
+    "reportId": "golden_eval_01",
+    "generatedAt": "2026-12-26T00:05:00.000Z",
+    "mode": "offline",
+    "summary": {
+      "total": 1,
+      "passed": 1,
+      "failed": 0,
+      "passRate": 1,
+      "totalDurationMs": 1200,
+      "totalWaitMs": 100,
+      "totalActiveMs": 1100,
+      "firstPassRate": 1,
+      "interventions": {
+        "autoContinueCount": 2,
+        "humanPromptCount": 1,
+        "humanNudgeCount": 0,
+        "humanHandoffCount": 0,
+        "humanCorrectionCount": 0,
+        "humanApprovalCount": 1,
+        "humanActiveMs": null,
+        "approvalWaitMs": 100
+      },
+      "comparison": [
+        {
+          "mode": "zimo",
+          "label": "Zimo Autonomous Delivery",
+          "passed": true,
+          "firstPassSucceeded": true,
+          "reworkCount": 0,
+          "totalDurationMs": 1200,
+          "activeMs": 1100,
+          "humanActiveMs": null,
+          "humanInterventionCount": 1,
+          "violationCount": 0
+        }
+      ]
+    },
+    "cases": [
+      {
+        "caseId": "golden-case-1",
+        "suite": "autonomous-delivery",
+        "layer": 4,
+        "mode": "offline",
+        "passed": true,
+        "score": 1,
+        "durationMs": 1200,
+        "workersUsed": ["codex"],
+        "assertions": [{ "name": "fail_to_pass", "passed": true }],
+        "artifacts": []
+      }
+    ]
+  }
+}

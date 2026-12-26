@@ -106,6 +106,22 @@ function createMockHostClient(): HostRpcClient {
     async usageSummary() {
       throw new Error("not used");
     },
+    async completeTask() {
+      throw new Error("not used");
+    },
+    async recoveryStatus() {
+      return {
+        liveExternalCount: 0,
+        unknownExecutions: [],
+        pendingApprovals: [],
+        approvedUnconsumed: [],
+        explicitlyCancelledTasks: [],
+        blockedTasks: [],
+      };
+    },
+    async worktreeManage() {
+      return { worktrees: [] };
+    },
     async waitForDispatch() {
       throw new Error("not used");
     },

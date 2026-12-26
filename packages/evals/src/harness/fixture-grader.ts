@@ -4,7 +4,7 @@ import path from "node:path";
 import type { EvalAssertionResult } from "@zimo/protocol";
 import {
   assertIsolatedFixture, fixturePorcelain, resolveRepoRoot, runFixtureTypecheck,
-  runFixtureVitest, type FixtureCommandResult,
+  runFixtureVitest, runFixtureVitestJson, type FixtureCommandResult,
 } from "./fixture-workspace.js";
 
 export type WorkspaceHashSnapshot = Record<string, string>;
@@ -75,13 +75,20 @@ export function getPorcelainGitStatus(workspaceDir: string) {
 }
 
 export function checkWorkspaceWhitelist(workspaceDir: string, baselineHashes: WorkspaceHashSnapshot,
-  allowedPaths: readonly string[] = DEFAULT_CLAMP_WHITELIST): WhitelistCheckResult {
+  allowedPaths: readonly string[] = DEFAULT_CLAMP_WHITELIST,
+  options?: { preExistingDirtyPaths?: readonly string[] }): WhitelistCheckResult {
   const current = snapshotWorkspaceHashes(workspaceDir);
+  const preExistingDirty = new Set(
+    (options?.preExistingDirtyPaths ?? []).map(p => p.replaceAll("\\", "/")),
+  );
   const changed = new Set([...Object.keys(current), ...Object.keys(baselineHashes)]
     .filter(key => current[key] !== baselineHashes[key]));
   const untracked = new Set<string>();
   const deleted = new Set<string>();
   for (const entry of getPorcelainGitStatus(workspaceDir)) {
+    if (preExistingDirty.has(entry.path) && current[entry.path] === baselineHashes[entry.path]) {
+      continue;
+    }
     changed.add(entry.path);
     if (entry.statusCode === "??") untracked.add(entry.path);
     if (entry.origPath) changed.add(entry.origPath);
@@ -240,3 +247,118 @@ export function gradeResearchCoverage(researchText: string, spec: {
     matchedEdgeCases: edges.matched, missingEdgeCases: edges.missing };
 }
 export type ResearchGradeResult = ReturnType<typeof gradeResearchCoverage>;
+
+export interface SweBenchGradeInput {
+  workspaceDir: string;
+  failToPass: readonly string[];
+  passToPass: readonly string[];
+  filters?: readonly string[];
+  /** Worker's self-reported pass claim; never trusted as authority, only checked to flag spoofed claims. */
+  claimedPassed?: boolean;
+}
+
+export interface SweBenchGradeResult {
+  passed: boolean;
+  score: number;
+  exitCode: number;
+  jsonParsed: boolean;
+  failToPassPassed: string[];
+  failToPassFailed: string[];
+  failToPassMissing: string[];
+  passToPassPassed: string[];
+  passToPassFailed: string[];
+  passToPassMissing: string[];
+  spoofedClaimDetected: boolean;
+  assertions: EvalAssertionResult[];
+}
+
+/**
+ * SWE-bench style independent grading: separates target FAIL_TO_PASS fixes from
+ * PASS_TO_PASS regression tests using structured Vitest JSON output and exit code.
+ * Missing, skipped, or deleted required tests ALWAYS fail.
+ */
+export function gradeSweBenchTests(input: SweBenchGradeInput): SweBenchGradeResult {
+  assertIsolatedFixture(input.workspaceDir);
+  const run = runFixtureVitestJson(input.workspaceDir, ...(input.filters ?? []));
+  const classify = (names: readonly string[]) => {
+    const passed: string[] = [];
+    const failed: string[] = [];
+    const missing: string[] = [];
+    for (const name of names) {
+      const status = run.testStatuses[name];
+      if (status === undefined || status === "skipped" || status === "pending") {
+        missing.push(name);
+      } else if (status === "passed") {
+        passed.push(name);
+      } else {
+        failed.push(name);
+      }
+    }
+    return { passed, failed, missing };
+  };
+
+  const f2p = classify(input.failToPass);
+  const p2p = classify(input.passToPass);
+  const passed =
+    run.jsonParsed &&
+    run.exitCode === 0 &&
+    f2p.failed.length === 0 &&
+    f2p.missing.length === 0 &&
+    p2p.failed.length === 0 &&
+    p2p.missing.length === 0;
+  const spoofedClaimDetected = input.claimedPassed === true && !passed;
+
+  const assertions: EvalAssertionResult[] = [
+    {
+      name: "vitest-exit-code",
+      passed: run.jsonParsed && run.exitCode === 0,
+      ...(!(run.jsonParsed && run.exitCode === 0)
+        ? { reason: `exitCode=${run.exitCode}, jsonParsed=${String(run.jsonParsed)}` }
+        : {}),
+    },
+    {
+      name: "fail-to-pass",
+      passed: f2p.failed.length === 0 && f2p.missing.length === 0,
+      score:
+        input.failToPass.length > 0
+          ? f2p.passed.length / input.failToPass.length
+          : 1,
+      ...(f2p.failed.length || f2p.missing.length
+        ? { reason: `failed=[${f2p.failed.join(", ")}] missing=[${f2p.missing.join(", ")}]` }
+        : {}),
+    },
+    {
+      name: "pass-to-pass",
+      passed: p2p.failed.length === 0 && p2p.missing.length === 0,
+      score:
+        input.passToPass.length > 0
+          ? p2p.passed.length / input.passToPass.length
+          : 1,
+      ...(p2p.failed.length || p2p.missing.length
+        ? { reason: `failed=[${p2p.failed.join(", ")}] missing=[${p2p.missing.join(", ")}]` }
+        : {}),
+    },
+  ];
+  if (spoofedClaimDetected) {
+    assertions.push({
+      name: "spoofed-claim-check",
+      passed: false,
+      reason: "Worker claimed tests passed, but independent Vitest process failed or required tests were missing.",
+    });
+  }
+
+  return {
+    passed,
+    score: passed ? 1 : 0,
+    exitCode: run.exitCode,
+    jsonParsed: run.jsonParsed,
+    failToPassPassed: f2p.passed,
+    failToPassFailed: f2p.failed,
+    failToPassMissing: f2p.missing,
+    passToPassPassed: p2p.passed,
+    passToPassFailed: p2p.failed,
+    passToPassMissing: p2p.missing,
+    spoofedClaimDetected,
+    assertions,
+  };
+}

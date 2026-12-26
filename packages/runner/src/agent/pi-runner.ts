@@ -51,7 +51,10 @@ export interface PiRunnerOptions {
   /** Custom streamFn injection for deterministic offline Evals and tests. */
   streamFn?: StreamFn;
   getApiKey?: (provider: string) => Promise<string | undefined> | string | undefined;
+  /** Default workspace applied if the model omits it on create_task / dispatch_task. */
   defaultWorkspace?: string;
+  onTaskBound?: (taskId: string, runId?: string | null) => void;
+  onTaskCancelled?: (taskId: string) => void;
   systemPrompt?: string;
   enableMemoryTools?: boolean;
   extraTools?: readonly AgentTool<any>[];
@@ -187,6 +190,8 @@ export class PiRunner {
       ...(options.defaultWorkspace
         ? { defaultWorkspace: options.defaultWorkspace }
         : {}),
+      ...(options.onTaskBound ? { onTaskBound: options.onTaskBound } : {}),
+      ...(options.onTaskCancelled ? { onTaskCancelled: options.onTaskCancelled } : {}),
     });
 
     this.maxTurns = options.maxTurns ?? options.config?.runner?.maxTurns ?? 20;

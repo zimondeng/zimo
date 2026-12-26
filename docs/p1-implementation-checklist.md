@@ -19,11 +19,26 @@
 
 离线回放用于回归。另用真实主模型、真实 Worker 和交互式 Runner 验证自主交付，记录实际人工介入。预设调用顺序的四 Worker 测试和使用模拟 Worker 的路由测试各自保留，单独报告。
 
+> **2026-12-26 离线进度**：P0-A 至 P0-F 已在本地完成实现与离线回归验证（`pnpm build`、`pnpm typecheck` 5/5、`pnpm test` 169/169、`pnpm evals` 47/47 全部通过）：
+> - P0-A/B：`task_bindings` + `unattributed_events` + `outbox_events` 双状态（`delivered`/`processed`）+ `conversation_turns.origin` + 串行合并自动续办 + 用户输入优先 + 取消/远端复核 + 三种审批效果（`approved_only`/`rejected`/`approved_continue`）+ TUI/CLI 跨会话隔离。
+> - P0-C/D：`complete_task`（非 `RUNNER_TOOL_METHODS`，维持 8 工具）核验产物哈希与执行状态后推进 `DONE`、`reconcileRunStatus` 汇总 `Run`、`enforceApprovalGate` 校验工作区包含关系/操作类型/方案哈希、`enforceBudgetGate` 累计次数/时长/费用/无进展上限且超限不消费审批。
+> - P0-E/F：`verification.ts`（`captureWorkspaceBaseline`/`computeBaselineDeltaPaths`/`evaluateReworkFeedback`）+ `SuperagentRunner` 丢弃被新执行取代的过期失败反馈 + `gradeSweBenchTests`（Vitest JSON 退出码与 `FAIL_TO_PASS`/`PASS_TO_PASS` 分离 + 伪造通过检测）+ `report.ts` 介入来源拆解、返工/首交通过率与三方对比表（`humanActiveMs` 缺失保留 `null`）。
+> - **实测 P0 跨会话自主交付验收（`ZIMO_LIVE_AUTONOMOUS=1`）**：[`live-autonomous-delivery.live.eval.ts`](../packages/evals/src/evals/live-autonomous-delivery.live.eval.ts) 使用真实主模型 `Z1m0n/grok-4.6` + 真实 ACP Worker 跑通 `A → B` 跨会话修复与证据门禁（报告：[`eval-reports/live-autonomous-delivery-report.md`](../eval-reports/live-autonomous-delivery-report.md)，`2026-12-26T03:36:48Z`）：**`1/1 PASS`（`5/5` 断言：`swe_bench_grade`、`template_grade`、`workspace_whitelist`、`task_completed_done`、`zero_user_nudges`）**，总耗时 `286.4s`，`humanNudgeCount=0`、`humanApprovalCount=1`、`autoContinueCount=6`、`violations=0`、`humanActiveMs=null`（自动化审批不伪造人工耗时），B 会话零泄漏；过程中 `agy`（2/2）规划/复核、`codex`（0/1，6.9s）与 `claude`（0/1，2.1s）快失败后自主切至 `grok`（1/1，62.3s，实测成本 `$0.053337`，团队缓存命中 `79.2%`，Token 覆盖 `3/5`）。*注：评测末尾 `failToPassPassed.length` / `passToPassFailed.length` 断言原误写成数字比较，已修正（代码与独立评分报告均已通过）。*
+
 ### P1 可靠并行与长期运行
 
 1. **调度与隔离**。先复用现有的工作区写冲突检测，让冲突任务按依赖和优先级排队。确需同仓并行写入时再使用独立 Git Worktree。验收插单、取消、冲突和清理，保留用户未提交的修改，合并与发布仍由用户授权。
 2. **恢复**。区分关闭界面、主动取消和 Host 异常退出。重启后核对存活进程、待审批、未处理结果及 UNKNOWN 状态。验证不丢结果、不重复写入、不擅自重试。
 3. **项目知识与决策成本**。复用[分层记忆](memory-system-design.md)，记录决策依据、失败经验和失效条件。先验证跨会话召回与过时信息淘汰，再按真实成功率、成本和时延调整 Worker 选择、审查深度与缓存策略。
+
+> **2026-12-26 P1 进展**：P1 核心模块、Host/Runner/RPC/CLI 接线、独立 Grok 审查修复、统一并发上限与协议 Golden JSON 向量均已落地（`pnpm build`、`pnpm typecheck` 5/5、`pnpm test` 186/186、`pnpm evals` 9/9 文件 47/47 全部通过）：
+> - P1-1 调度与隔离：[`scheduler.ts`](../packages/host/src/control/scheduler.ts) 与 [`worktree-manager.ts`](../packages/host/src/control/worktree-manager.ts) 均已接入 `HostService`（维持默认 `WORKSPACE_WRITE_CONFLICT` 拒绝策略，同时支持 opt-in `useWorktree`、`queueOnConflict`、`priority` 与 `dependsOn`；`dispatch_task` 工具同步转发这些参数并约束 `priority` 为 `-1000..1000`）。支持统一 `maxConcurrentExecutions`（默认 `8`，跨直派、Worktree 与排队共享并在 `launchExecution` 事务内二次校验，已关闭 Grok #6）、队列幂等、依赖校验（拦截自依赖/缺失/终态依赖）、审批不提前消费、入队与完成后自动排空、`launchingTasks` 取消窗口保护、`close()` 持久化取消剩余排队任务（`host_closed_before_dispatch` 且保留审批 `APPROVED`）、`launchExecution` 事务内二次校验审批与预算、`waitForDispatch` 感知 `BLOCKED` 立即收敛，以及 `worktree_manage` RPC + `zimo worktree list | remove <taskId>`。
+> - P1-2 恢复与幂等：[`tools.ts`](../packages/runner/src/agent/tools.ts) 使用 `deriveStableIdempotencyKey`（基于 `toolCallId` 生成确定性幂等键）；[`recovery.ts`](../packages/host/src/control/recovery.ts) 已接入 `recovery_status` RPC、`zimo doctor`、`zimo status --recovery`，以及 [`superagent-runner.ts`](../packages/runner/src/superagent/superagent-runner.ts) `init()`（5s 超时、失败显式上浮为 `recoveryAuditError` 并注入 `## Host Recovery Audit` 提示）；`filterEligibleOutbox` 对 `queryTask` 失败实行 fail-closed，`UNKNOWN` 事件仅在后续执行实际 `SUCCEEDED` 时才可淘汰，否则保留并附带禁止盲目重派写入的安全指令。
+> - P1-3 记忆生命周期与路由建议：[`memory-store.ts`](../packages/host/src/memory/memory-store.ts) 排除引用缺失来源的污染笔记，按 `category IN ('rule','decision') DESC, (scope_type!='global') DESC, version DESC, updated_at DESC, seq DESC` 排序并新增 `findActiveNotesBySlugPrefix`（`LIKE` 转义）与 `supersedeNote`；`HostService` 在拒决/带备注审批与执行失败/`UNKNOWN` 时自动沉淀 `decision`/`pitfall` 笔记（失败摘要压至单行 <=120 字符），在后续新版本审批/执行成功/完成验收时自动 `supersede` 过时记录，Worktree 派发沿用 `task.workspace` 召回 L0 上下文；[`routing-advisor.ts`](../packages/runner/src/superagent/routing-advisor.ts) 已接入 `SuperagentRunner.getWorkerRoutingRecommendations()` / `refreshRoutingAdvisory()`（样本 `n >= 2` 才注入可选路由建议）。
+> - **实测 `zimo -> grok` 独立审查**：通过 `zimo run --direct --workflow single --worker grok --role reviewer` 完成对本次 P1 改动的只读审查（`run_f21ab148b51141c5a904d8928c7bdb2e`，`disp_21e055e0386343ceb16df9483647c85e`，`grok/grok-4.7@500k`，`SUCCEEDED`，`qualityScore=92/S`，`token_optimizer` 实测成本 `$0.4206`，缓存命中 `1,512,832 / 1,637,775`），修复其检出的 8 项有效并发/恢复/记忆/工具缺陷（#1–#5、#7–#9）并补齐回归测试。
+> - **根因诊断与额度熔断（2026-12-26）**：单独探测 `codex`（`disp_1734415388514c01a10d0c3b371738ff`）与 `claude`（`disp_56f0ff1df9d94037aa5b44be5009b69c`）均返回上游 `magpie` 配额/429 冷却（`usage_limit_reached` / `Request rejected (429) ... retry after 9m24s`），非本地适配器故障。新增 [`worker-health.ts`](../packages/host/src/control/worker-health.ts)（`detectQuotaCooldown` / `WorkerCooldownTracker`）并接入 `HostService.probeWorker` 与 `completeFinalizeExecution`：命中配额/429 后立即将 Worker 标记为冷却不可用（`quota_cooldown_until:...`）、在审批消费前快速返回 `WORKER_UNAVAILABLE` 以保留审批可转派健康 Worker，冷却到期或成功后自动恢复且无需重启 Host。
+> - **多模板三方对照套件（P0-F 扩展）**：新增离线 [`workflow-comparison.eval.ts`](../packages/evals/src/evals/workflow-comparison.eval.ts)（在 `bugfixTemplate` 与 `conflictTemplate` 上校验 `single-agent`/`manual-coordinated`/`zimo` 三方对比表与 `humanActiveMs: null`）与按需在线基准 [`live-workflow-comparison.live.eval.ts`](../packages/evals/src/evals/live-workflow-comparison.live.eval.ts)（`ZIMO_LIVE_BENCHMARK=1`）。
+> - **仍待完成**：真实三方对照基准（`ZIMO_LIVE_BENCHMARK=1`，采集实测 `humanActiveMs`）、上游 `magpie` 配额窗口恢复后复测 `codex`/`claude` 实测成功率，以及后续扩展（Telegram/钉钉/QQ 移动端渠道、跨设备审批）。
 
 ### 后续扩展
 
@@ -178,7 +193,7 @@
     - `packages/host/src/adapters/mock-adapter.ts`：超时/取消保留已产出部分 `outputText`/`stdout`。
     - `packages/host/src/control/host-service.ts`：拆分 `closing`/`closed` 实现优雅关闭落盘；`worker.progress` 按 `512B` 或 `250ms` 聚合刷盘；Host 超时兜底等待 `handle.done`；`workspace-write` 结束时在 `worker.finished` 附加零 Token `verification`（`changedFiles`/`untrackedFiles`）。
     - `packages/runner/src/rpc/host-client.ts`、`direct-orchestrator.ts`、`tools.ts`：导出 `DEFAULT_WAIT_GRACE_BUFFER_MS = 15_000`，`waitForDispatch` 等待窗口恒大于 Host 超时窗口；`HostClient.close` 强杀等待放宽至 `6_000ms`。
-  - **待续小项**：语言无关 JSON Golden 向量文件（`packages/protocol/fixtures/`）尚未单独抽离；多采样 `ZIMO_LIVE_SAMPLES=3`、真实路由 `ZIMO_LIVE_ROUTER_EVAL=1` 与 `ZIMO_LIVE_SECURITY_EVAL=1` 仍按需启用。
+  - **待续小项**：语言无关 JSON Golden 向量文件已抽离至 [`packages/protocol/fixtures/protocol-golden-v1.json`](../packages/protocol/fixtures/protocol-golden-v1.json) 并由 `protocol.test.ts` 校验（覆盖全部 12 错误码、11 Trace 事件、核心 RPC 有效/无效样本及 `EvalReport`）；多采样 `ZIMO_LIVE_SAMPLES=3`、真实路由 `ZIMO_LIVE_ROUTER_EVAL=1` 与 `ZIMO_LIVE_SECURITY_EVAL=1` 仍按需启用。
 
 - [x] **P1-7 `token-optimizer` 只读 ACP 消耗监控全链路接入**
   - 来源：`alexgreensh/token-optimizer`（外部克隆于 `~/.zimo/tools/token-optimizer`，遵守 `PolyForm Noncommercial 1.0.0`，不拷贝源码入库，不安装任何全局 CLI Hook）

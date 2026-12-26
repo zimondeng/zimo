@@ -105,6 +105,7 @@ describe("HostService core control plane", () => {
       "memory_profiles",
       "runs",
       "sessions",
+      "task_acceptance",
       "tasks",
     ]);
 
@@ -1313,5 +1314,497 @@ describe("HostService core control plane", () => {
     expect(seenPrompts[0]).toContain("Original User Request (verbatim):");
     expect(seenPrompts[0]).toContain(verbatim);
     expect(seenPrompts[0]).toContain("Condensed goal summary");
+  });
+
+  it("P0-C: requires verified per-criterion evidence for DONE, invalidates old evidence on new plan/write, and rolls up Run status", async () => {
+    const zimoHome = makeTempDir("zimo-p0c-home-");
+    const workspace = makeTempDir("zimo-p0c-ws-");
+    const host = createHostService({
+      zimoHome,
+      allowedWorkspaces: [workspace],
+      adapters: createMockWorkerAdapters(),
+    });
+    activeServices.push(host);
+
+    const t1 = await host.createTask({
+      schemaVersion: 1,
+      goal: "Implement feature",
+      workspace,
+      acceptance: ["unit tests pass", "typecheck passes"],
+    });
+    const t2 = await host.createTask({
+      schemaVersion: 1,
+      runId: t1.runId,
+      goal: "Verify docs",
+      workspace,
+      acceptance: ["docs updated"],
+    });
+
+    const apr1 = await host.requestApproval({
+      schemaVersion: 1,
+      taskId: t1.taskId,
+      planContent: "# Plan v1",
+    });
+    await host.decideApproval({
+      schemaVersion: 1,
+      approvalId: apr1.approvalId,
+      decision: "APPROVED",
+      decidedBy: "cli-user",
+    });
+    const d1 = await host.dispatchTask({
+      schemaVersion: 1,
+      idempotencyKey: "p0c-write-1",
+      taskId: t1.taskId,
+      worker: "codex",
+      role: "developer",
+      workspace,
+      prompt: "do work",
+      mode: "workspace-write",
+      approvalId: apr1.approvalId,
+      planVersion: 1,
+    });
+    await host.waitForAllActive();
+    const res1 = await host.readResult({ schemaVersion: 1, dispatchId: d1.dispatchId });
+    expect((await host.queryTask({ schemaVersion: 1, taskId: t1.taskId })).task?.status).toBe("REVIEW");
+    expect((await host.queryTask({ schemaVersion: 1, taskId: t1.taskId })).runStatus).toBe("ACTIVE");
+
+    // Partial evidence -> stays REVIEW
+    const partial = await host.completeTask({
+      schemaVersion: 1,
+      taskId: t1.taskId,
+      checks: [
+        {
+          criterion: "unit tests pass",
+          passed: true,
+          evidenceArtifactId: res1.outputRef!.artifactId,
+          dispatchId: d1.dispatchId,
+          verifiedBy: "host",
+        },
+      ],
+    });
+    expect(partial.completed).toBe(false);
+    expect(partial.taskStatus).toBe("REVIEW");
+    expect(partial.missingCriteria).toEqual(["typecheck passes"]);
+
+    // Tampered artifact hash -> rejected and recorded as failed
+    const tamperedPath = res1.outputRef!.locator;
+    const origContent = fs.readFileSync(tamperedPath, "utf8");
+    fs.writeFileSync(tamperedPath, `${origContent}\nTAMPERED`, "utf8");
+    const tampered = await host.completeTask({
+      schemaVersion: 1,
+      taskId: t1.taskId,
+      checks: [
+        {
+          criterion: "typecheck passes",
+          passed: true,
+          evidenceArtifactId: res1.outputRef!.artifactId,
+          verifiedBy: "host",
+        },
+      ],
+    });
+    expect(tampered.completed).toBe(false);
+    expect(tampered.failedCriteria).toEqual(["typecheck passes"]);
+    fs.writeFileSync(tamperedPath, origContent, "utf8");
+
+    // Publishing plan v2 while in REVIEW invalidates v1 acceptance evidence.
+    const apr2 = await host.requestApproval({
+      schemaVersion: 1,
+      taskId: t1.taskId,
+      planContent: "# Plan v2",
+    });
+    await host.decideApproval({
+      schemaVersion: 1,
+      approvalId: apr2.approvalId,
+      decision: "APPROVED",
+      decidedBy: "cli-user",
+    });
+    const staleComplete = await host.completeTask({
+      schemaVersion: 1,
+      taskId: t1.taskId,
+      checks: [],
+    });
+    expect(staleComplete.completed).toBe(false);
+    expect(staleComplete.missingCriteria).toEqual(["unit tests pass", "typecheck passes"]);
+
+    // Passing both criteria under v2 completes t1, but Run stays ACTIVE while t2 is incomplete.
+    const done1 = await host.completeTask({
+      schemaVersion: 1,
+      taskId: t1.taskId,
+      checks: [
+        {
+          criterion: "unit tests pass",
+          passed: true,
+          evidenceArtifactId: res1.outputRef!.artifactId,
+          dispatchId: d1.dispatchId,
+          verifiedBy: "host",
+        },
+        {
+          criterion: "typecheck passes",
+          passed: true,
+          evidenceSummary: "tsc --noEmit exit 0",
+          verifiedBy: "host",
+        },
+      ],
+    });
+    expect(done1.completed).toBe(true);
+    expect(done1.taskStatus).toBe("DONE");
+    expect(done1.runStatus).toBe("ACTIVE");
+
+    // Verify t2 -> Run becomes COMPLETED.
+    const done2 = await host.completeTask({
+      schemaVersion: 1,
+      taskId: t2.taskId,
+      checks: [
+        { criterion: "docs updated", passed: true, evidenceSummary: "README updated", verifiedBy: "host" },
+      ],
+    });
+    expect(done2.completed).toBe(true);
+    expect(done2.runStatus).toBe("COMPLETED");
+
+    // Adding a failed task flips Run back to ACTIVE, then FAILED once cancelled/rejected.
+    const t3 = await host.createTask({
+      schemaVersion: 1,
+      runId: t1.runId,
+      goal: "Blocked task",
+      workspace,
+    });
+    expect(host.db.getRun(t1.runId)?.status).toBe("ACTIVE");
+    const apr3 = await host.requestApproval({
+      schemaVersion: 1,
+      taskId: t3.taskId,
+      planContent: "# Rejected plan",
+    });
+    await host.decideApproval({
+      schemaVersion: 1,
+      approvalId: apr3.approvalId,
+      decision: "REJECTED",
+      decidedBy: "cli-user",
+    });
+    expect(host.db.getTask(t3.taskId)?.stopReason).toBe("approval_rejected");
+    expect(host.db.getRun(t1.runId)?.status).toBe("FAILED");
+  });
+
+  it("P0-D: enforces approval workspace/action/hash scope and stops on budget/no-progress without consuming approval", async () => {
+    const zimoHome = makeTempDir("zimo-p0d-home-");
+    const wsA = makeTempDir("zimo-p0d-wsa-");
+    const wsB = makeTempDir("zimo-p0d-wsb-");
+    const failingAdapters = createMockWorkerAdapters({
+      codex: {
+        handler: async (req) => ({
+          dispatchId: req.dispatchId,
+          worker: "codex",
+          transport: "mock",
+          status: "FAILED",
+          nativeSessionId: null,
+          stdout: "",
+          stderr: "mock failure",
+          outputText: "",
+          outcome: "failed",
+          usage: {
+            inputTokens: null,
+            outputTokens: null,
+            cacheTokens: null,
+            costUsd: null,
+            source: "unavailable",
+            reason: "mock_failure",
+          },
+          exitCode: 1,
+          timedOut: false,
+          cancelled: false,
+          durationMs: 5,
+          errorMessage: "mock failure",
+        }),
+      },
+    });
+    const host = createHostService({
+      zimoHome,
+      allowedWorkspaces: [wsA, wsB],
+      adapters: failingAdapters,
+    });
+    activeServices.push(host);
+
+    // 1. Action scope mismatch ("review_only" cannot authorize workspace-write).
+    const tScope = await host.createTask({
+      schemaVersion: 1,
+      goal: "Scope test",
+      workspace: wsA,
+    });
+    const aprReviewOnly = await host.requestApproval({
+      schemaVersion: 1,
+      taskId: tScope.taskId,
+      planContent: "# Review only",
+      action: "review_only",
+    });
+    await host.decideApproval({
+      schemaVersion: 1,
+      approvalId: aprReviewOnly.approvalId,
+      decision: "APPROVED",
+      decidedBy: "cli-user",
+    });
+    await expectRpcError(
+      host.dispatchTask({
+        schemaVersion: 1,
+        idempotencyKey: "p0d-wrong-action",
+        taskId: tScope.taskId,
+        worker: "codex",
+        role: "developer",
+        workspace: wsA,
+        prompt: "write",
+        mode: "workspace-write",
+        approvalId: aprReviewOnly.approvalId,
+        planVersion: 1,
+      }),
+      "APPROVAL_MISMATCH",
+    );
+
+    // 2. Workspace scope mismatch + plan artifact tamper check.
+    const aprWrite = await host.requestApproval({
+      schemaVersion: 1,
+      taskId: tScope.taskId,
+      planContent: "# Legit plan v2",
+    });
+    await host.decideApproval({
+      schemaVersion: 1,
+      approvalId: aprWrite.approvalId,
+      decision: "APPROVED",
+      decidedBy: "cli-user",
+    });
+    await expectRpcError(
+      host.dispatchTask({
+        schemaVersion: 1,
+        idempotencyKey: "p0d-wrong-ws",
+        taskId: tScope.taskId,
+        worker: "codex",
+        role: "developer",
+        workspace: wsB,
+        prompt: "write wrong repo",
+        mode: "workspace-write",
+        approvalId: aprWrite.approvalId,
+        planVersion: 2,
+      }),
+      "APPROVAL_MISMATCH",
+    );
+    const origPlan = fs.readFileSync(aprWrite.planPath, "utf8");
+    fs.writeFileSync(aprWrite.planPath, "# TAMPERED", "utf8");
+    await expectRpcError(
+      host.dispatchTask({
+        schemaVersion: 1,
+        idempotencyKey: "p0d-tampered-plan",
+        taskId: tScope.taskId,
+        worker: "codex",
+        role: "developer",
+        workspace: wsA,
+        prompt: "write tampered",
+        mode: "workspace-write",
+        approvalId: aprWrite.approvalId,
+        planVersion: 2,
+      }),
+      "APPROVAL_MISMATCH",
+    );
+    fs.writeFileSync(aprWrite.planPath, origPlan, "utf8");
+
+    // 3. Budget stop: maxAttempts + no-progress block dispatch WITHOUT consuming approval.
+    const tBudget = await host.createTask({
+      schemaVersion: 1,
+      goal: "Budgeted task",
+      workspace: wsA,
+      budget: { maxAttempts: 2, maxConsecutiveNoProgress: 2 },
+    });
+    const aprBudget = await host.requestApproval({
+      schemaVersion: 1,
+      taskId: tBudget.taskId,
+      planContent: "# Retry plan",
+    });
+    await host.decideApproval({
+      schemaVersion: 1,
+      approvalId: aprBudget.approvalId,
+      decision: "APPROVED",
+      decidedBy: "cli-user",
+    });
+    await host.dispatchTask({
+      schemaVersion: 1,
+      idempotencyKey: "p0d-fail-1",
+      taskId: tBudget.taskId,
+      worker: "codex",
+      role: "developer",
+      workspace: wsA,
+      prompt: "try 1",
+      mode: "read-only",
+    });
+    await host.waitForAllActive();
+    await host.dispatchTask({
+      schemaVersion: 1,
+      idempotencyKey: "p0d-fail-2",
+      taskId: tBudget.taskId,
+      worker: "codex",
+      role: "developer",
+      workspace: wsA,
+      prompt: "try 2",
+      mode: "read-only",
+    });
+    await host.waitForAllActive();
+    await expectRpcError(
+      host.dispatchTask({
+        schemaVersion: 1,
+        idempotencyKey: "p0d-over-budget",
+        taskId: tBudget.taskId,
+        worker: "codex",
+        role: "developer",
+        workspace: wsA,
+        prompt: "try 3",
+        mode: "workspace-write",
+        approvalId: aprBudget.approvalId,
+        planVersion: 1,
+      }),
+      "INVALID_STATE_TRANSITION",
+    );
+    const afterBudget = await host.queryTask({ schemaVersion: 1, taskId: tBudget.taskId });
+    expect(afterBudget.task?.status).toBe("FAILED");
+    expect(afterBudget.task?.stopReason).toBe("budget_exceeded:max_attempts");
+    expect(afterBudget.latestApproval?.status).toBe("APPROVED");
+    expect(afterBudget.budgetUsage?.attempts).toBe(2);
+    expect(afterBudget.budgetUsage?.consecutiveNoProgress).toBe(2);
+  });
+
+  it("P0-D: stops on maxDurationMs and maxCostUsd budgets without consuming pending approvals", async () => {
+    const zimoHome = makeTempDir("zimo-p0d-dc-home-");
+    const workspace = makeTempDir("zimo-p0d-dc-ws-");
+    const host = createHostService({
+      zimoHome,
+      allowedWorkspaces: [workspace],
+      adapters: createMockWorkerAdapters({
+        codex: {
+          handler: async (req) => {
+            await new Promise((r) => setTimeout(r, 40));
+            return {
+              dispatchId: req.dispatchId,
+              worker: "codex",
+              transport: "mock",
+              status: "SUCCEEDED",
+              nativeSessionId: null,
+              stdout: "ok",
+              stderr: "",
+              outputText: "ok",
+              outcome: "completed",
+              usage: {
+                inputTokens: 100,
+                outputTokens: 50,
+                cacheTokens: null,
+                costUsd: 0.25,
+                source: "worker_cli",
+                reason: null,
+              },
+              exitCode: 0,
+              timedOut: false,
+              cancelled: false,
+              durationMs: 40,
+              errorMessage: null,
+            };
+          },
+        },
+      }),
+    });
+    activeServices.push(host);
+
+    // maxCostUsd check
+    const tCost = await host.createTask({
+      schemaVersion: 1,
+      goal: "Cost-capped task",
+      workspace,
+      budget: { maxCostUsd: 0.2 },
+    });
+    const aprCost = await host.requestApproval({
+      schemaVersion: 1,
+      taskId: tCost.taskId,
+      planContent: "# Cost plan",
+    });
+    await host.decideApproval({
+      schemaVersion: 1,
+      approvalId: aprCost.approvalId,
+      decision: "APPROVED",
+      decidedBy: "cli-user",
+    });
+    await host.dispatchTask({
+      schemaVersion: 1,
+      idempotencyKey: "p0d-cost-1",
+      taskId: tCost.taskId,
+      worker: "codex",
+      role: "developer",
+      workspace,
+      prompt: "run 1",
+      mode: "read-only",
+    });
+    await host.waitForAllActive();
+    await expectRpcError(
+      host.dispatchTask({
+        schemaVersion: 1,
+        idempotencyKey: "p0d-cost-2",
+        taskId: tCost.taskId,
+        worker: "codex",
+        role: "developer",
+        workspace,
+        prompt: "run 2",
+        mode: "workspace-write",
+        approvalId: aprCost.approvalId,
+        planVersion: 1,
+      }),
+      "INVALID_STATE_TRANSITION",
+    );
+    const qCost = await host.queryTask({ schemaVersion: 1, taskId: tCost.taskId });
+    expect(qCost.task?.status).toBe("BLOCKED");
+    expect(qCost.task?.stopReason).toBe("budget_exceeded:max_cost_usd");
+    expect(qCost.latestApproval?.status).toBe("APPROVED");
+    expect(qCost.budgetUsage?.knownCostUsd).toBeCloseTo(0.25, 6);
+    expect(qCost.runStatus).toBe("FAILED");
+
+    // maxDurationMs check
+    const tDur = await host.createTask({
+      schemaVersion: 1,
+      goal: "Duration-capped task",
+      workspace,
+      budget: { maxDurationMs: 10 },
+    });
+    const aprDur = await host.requestApproval({
+      schemaVersion: 1,
+      taskId: tDur.taskId,
+      planContent: "# Duration plan",
+    });
+    await host.decideApproval({
+      schemaVersion: 1,
+      approvalId: aprDur.approvalId,
+      decision: "APPROVED",
+      decidedBy: "cli-user",
+    });
+    await host.dispatchTask({
+      schemaVersion: 1,
+      idempotencyKey: "p0d-dur-1",
+      taskId: tDur.taskId,
+      worker: "codex",
+      role: "developer",
+      workspace,
+      prompt: "run 1",
+      mode: "read-only",
+    });
+    await host.waitForAllActive();
+    await expectRpcError(
+      host.dispatchTask({
+        schemaVersion: 1,
+        idempotencyKey: "p0d-dur-2",
+        taskId: tDur.taskId,
+        worker: "codex",
+        role: "developer",
+        workspace,
+        prompt: "run 2",
+        mode: "workspace-write",
+        approvalId: aprDur.approvalId,
+        planVersion: 1,
+      }),
+      "INVALID_STATE_TRANSITION",
+    );
+    const qDur = await host.queryTask({ schemaVersion: 1, taskId: tDur.taskId });
+    expect(qDur.task?.status).toBe("BLOCKED");
+    expect(qDur.task?.stopReason).toBe("budget_exceeded:max_duration_ms");
+    expect(qDur.latestApproval?.status).toBe("APPROVED");
+    expect(qDur.budgetUsage?.activeDurationMs).toBeGreaterThanOrEqual(10);
   });
 });
