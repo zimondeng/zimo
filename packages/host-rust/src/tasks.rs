@@ -39,7 +39,7 @@ impl Host {
     }
 
     pub fn idle(&self, t: &str) -> Result<()> {
-        if self.db.query_row("SELECT EXISTS(SELECT 1 FROM executions WHERE task_id=? AND status IN ('STARTING','RUNNING','QUEUED'))",[t],|r|r.get::<_,bool>(0))?{
+        if self.queued.iter().any(|q| q.params["taskId"] == t) || self.db.query_row("SELECT EXISTS(SELECT 1 FROM executions WHERE task_id=? AND status IN ('STARTING','RUNNING','QUEUED'))",[t],|r|r.get::<_,bool>(0))?{
             return Err(Failure("TASK_ALREADY_RUNNING","Execution still active".into()))
         }
         Ok(())

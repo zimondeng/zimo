@@ -6,6 +6,7 @@ mod memory;
 mod merge;
 mod notes;
 mod process;
+mod queue;
 mod recovery;
 mod storage;
 mod tasks;
@@ -72,6 +73,7 @@ fn send(frame: &Value) -> Result<()> {
 }
 
 struct Host {
+    queued: Vec<queue::Queued>,
     pending: Option<(Value, process::Outcome)>,
     active: HashMap<String, process::Active>,
     config: Value,
@@ -157,6 +159,7 @@ impl Host {
             mock,
             validators: HashMap::new(),
             pending: None,
+            queued: Vec::new(),
             active: HashMap::new(),
             config,
         })
@@ -219,7 +222,7 @@ impl Host {
             "merge_manage" => self.merge_manage(p),
             "create_task" => self.create_task(p),
             "query_task" => self.query_task(p),
-            "dispatch_task" => self.dispatch(p, false),
+            "dispatch_task" => self.dispatch(p, false, None),
             "message_worker" => self.message(p),
             "read_result" => self.read_result(p),
             "complete_task" => self.complete(p),
@@ -269,11 +272,13 @@ fn main() -> Result<()> {
             }
         }
     });
+    let mut db_version = None;
     loop {
-        let next = if host.active.is_empty() {
+        let next = if host.active.is_empty() && host.queued.is_empty() {
             rx.recv().ok()
         } else {
-            match rx.recv_timeout(std::time::Duration::from_millis(10)) {
+            let delay = if host.active.is_empty() { 100 } else { 10 };
+            match rx.recv_timeout(std::time::Duration::from_millis(delay)) {
                 Ok(line) => Some(line),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(Ok(vec![])),
                 Err(_) => None,
@@ -307,6 +312,17 @@ fn main() -> Result<()> {
             .collect();
         for d in ready {
             host.reap(&d, closing)?;
+        }
+        if !host.queued.is_empty() {
+            let version = (
+                host.db.total_changes(),
+                host.db
+                    .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?,
+            );
+            if closing || db_version != Some(version) {
+                db_version = Some(version);
+                host.drain_queue(closing)?;
+            }
         }
         if closing {
             break;

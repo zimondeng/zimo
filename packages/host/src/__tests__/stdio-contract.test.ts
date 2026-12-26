@@ -778,6 +778,156 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
       .toMatchObject({ task: { status: "BLOCKED" }, sessions: [{ reuseCount: 1 }], budgetUsage: { attempts: 2, knownCostUsd: null } });
   });
 
+  it("queues until acceptance and blocks dependents of cancelled tasks", async () => {
+    const { zimoHome, workspace } = createDirs();
+    const client = new TestStdioClient(["--zimo-home", zimoHome, "--allowed-workspace", workspace, "--mock-workers"]);
+    clients.push(client);
+    const schemaVersion = SCHEMA_VERSION;
+    const create = async (goal: string) => RPC_METHOD_SCHEMAS.create_task.result.parse(
+      await client.call("create_task", { schemaVersion, workspace, goal }),
+    ).taskId;
+    const request = (taskId: string, ...dependsOn: string[]) => ({
+      schemaVersion, taskId, workspace, worker: "codex", role: "developer", mode: "read-only",
+      prompt: "inspect", idempotencyKey: taskId, dependsOn,
+    });
+    const upstream = await create("upstream"), downstream = await create("downstream");
+    expect(await client.callRaw("dispatch_task", request(downstream, downstream)))
+      .toMatchObject({ error: { data: { errorCode: "INVALID_PARAMS" } } });
+    const queued = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(
+      await client.call("dispatch_task", request(downstream, upstream)));
+    expect(queued.status).toBe("QUEUED");
+    const first = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(await client.call("dispatch_task", request(upstream)));
+    await client.waitForEvent(e => e.dispatchId === first.dispatchId && e.eventType === "worker.finished");
+    expect(await client.call("dispatch_task", request(downstream, upstream)))
+      .toMatchObject({ status: "QUEUED", dispatchId: queued.dispatchId, idempotentHit: true });
+    expect(await client.call("complete_task", { schemaVersion, taskId: upstream,
+      checks: [{ criterion: "read", passed: true, dispatchId: first.dispatchId }] })).toMatchObject({ completed: true });
+    await client.waitForEvent(e => e.dispatchId === queued.dispatchId && e.eventType === "worker.finished");
+    const cancelled = await create("cancel"), blocked = await create("blocked");
+    const pending = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(await client.call("dispatch_task", request(blocked, cancelled)));
+    await client.call("cancel_task", { schemaVersion, taskId: cancelled });
+    await client.waitForEvent(e => e.dispatchId === pending.dispatchId && e.status === "BLOCKED");
+    expect(await client.call("query_task", { schemaVersion, taskId: blocked }))
+      .toMatchObject({ task: { status: "BLOCKED", stopReason: "dependency_cancelled:" + cancelled }, executions: [] });
+  }, 10000);
+
+  it.runIf(rustHost)("preserves approvals until launch and rechecks them after another Host releases a dependency", async () => {
+    const { zimoHome, workspace } = createDirs();
+    const args = ["--zimo-home", zimoHome, "--allowed-workspace", workspace, "--mock-workers"];
+    const client = new TestStdioClient(args), cli = new TestStdioClient([...args, "--privileged-cli"]);
+    clients.push(client, cli);
+    const schemaVersion = SCHEMA_VERSION;
+    const create = async (goal: string) => RPC_METHOD_SCHEMAS.create_task.result.parse(
+      await cli.call("create_task", { schemaVersion, workspace, goal }),
+    ).taskId;
+    const dependency = await create("upstream");
+    const queue = async (goal: string) => {
+      const taskId = await create(goal);
+      const { approvalId, planVersion } = RPC_METHOD_SCHEMAS.request_approval.result.parse(await cli.call("request_approval", {
+        schemaVersion, taskId, planContent: "approved plan", summary: goal,
+      }));
+      await cli.call("decide_approval", { schemaVersion, approvalId, decision: "APPROVED" });
+      const ticket = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(await client.call("dispatch_task", {
+        schemaVersion, taskId, workspace, worker: "codex", role: "developer", mode: "workspace-write",
+        prompt: "implement", idempotencyKey: taskId, approvalId, planVersion, dependsOn: [dependency],
+      }));
+      expect(ticket.status).toBe("QUEUED");
+      return { taskId, approvalId, dispatchId: ticket.dispatchId };
+    };
+    const valid = await queue("valid"), expired = await queue("expired");
+    const db = new DatabaseSync(path.join(zimoHome, "state.sqlite"));
+    try {
+      db.exec("PRAGMA busy_timeout=15000");
+      const approval = db.prepare("SELECT status FROM approvals WHERE approval_id=?");
+      expect(approval.get(valid.approvalId)).toMatchObject({ status: "APPROVED" });
+      db.prepare("UPDATE approvals SET expires_at='2000-01-01T00:00:00.000Z' WHERE approval_id=?").run(expired.approvalId);
+      await cli.call("complete_task", { schemaVersion, taskId: dependency,
+        checks: [{ criterion: "checked", passed: true, evidenceSummary: "reviewed" }] });
+      await client.waitForEvent(e => e.dispatchId === valid.dispatchId && e.eventType === "worker.finished");
+      await client.waitForEvent(e => e.dispatchId === expired.dispatchId && e.status === "BLOCKED");
+      expect(approval.get(valid.approvalId)).toMatchObject({ status: "CONSUMED" });
+      expect(approval.get(expired.approvalId)).toMatchObject({ status: "EXPIRED" });
+      expect(db.prepare("SELECT count(*) AS n FROM executions WHERE task_id=?").get(expired.taskId)).toEqual({ n: 0 });
+    } finally {
+      db.close();
+    }
+  }, 10000);
+
+  function gatedWorker() {
+    const { rootDir, zimoHome, workspace } = createDirs();
+    const binaryPath = path.join(rootDir, "writer.mjs");
+    fs.mkdirSync(zimoHome);
+    fs.writeFileSync(path.join(zimoHome, "config.json"), JSON.stringify({
+      allowedWorkspaces: [workspace], workers: { codex: { binaryPath, preferAcp: false } },
+    }));
+    fs.writeFileSync(binaryPath, `
+      import fs from "node:fs";
+      let prompt = "";
+      for await (const chunk of process.stdin) prompt += chunk;
+      fs.appendFileSync("order", prompt + ",");
+      if (prompt.startsWith("hold")) {
+        const timer = setInterval(() => { if (fs.existsSync("release")) clearInterval(timer) }, 10);
+      }
+      console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "done" } }));
+    `);
+    const client = new TestStdioClient(["--zimo-home", zimoHome]);
+    clients.push(client);
+    const schemaVersion = SCHEMA_VERSION;
+    const request = async (prompt: string, priority: number, mode = "workspace-write") => {
+      const { taskId } = RPC_METHOD_SCHEMAS.create_task.result.parse(
+        await client.call("create_task", { schemaVersion, workspace, goal: prompt }));
+      return { schemaVersion, taskId, workspace, prompt, worker: "codex", role: "developer",
+        mode, useWorktree: false, queueOnConflict: true, priority, idempotencyKey: prompt };
+    };
+    const submit = async (req: Awaited<ReturnType<typeof request>> & { dependsOn?: string[] }) =>
+      RPC_METHOD_SCHEMAS.dispatch_task.result.parse(await client.call("dispatch_task", req));
+    return { client, workspace, zimoHome, request, submit, schemaVersion };
+  }
+
+  it.runIf(rustHost)("orders queued writers by priority and cancels without launching", async () => {
+    const { client, workspace, request, submit, schemaVersion } = gatedWorker();
+    expect((await submit(await request("hold", 0))).status).toBe("RUNNING");
+    const low = await request("low", 1);
+    expect(await client.callRaw("dispatch_task", { ...low, queueOnConflict: false }))
+      .toMatchObject({ error: { data: { errorCode: "WORKSPACE_WRITE_CONFLICT" } } });
+    const slow = await submit(low), fast = await submit(await request("high", 10)), drop = await submit(await request("drop", 20));
+    expect([slow, fast, drop].map(d => d.status)).toEqual(["QUEUED", "QUEUED", "QUEUED"]);
+    expect(await submit(low)).toMatchObject({ dispatchId: slow.dispatchId, idempotentHit: true });
+    expect(await client.call("cancel_task", { schemaVersion, taskId: drop.taskId, dispatchId: slow.dispatchId }))
+      .toMatchObject({ cancelled: false });
+    expect(await client.call("cancel_task", { schemaVersion, taskId: drop.taskId, dispatchId: drop.dispatchId }))
+      .toMatchObject({ cancelled: true, forcedKill: false, taskStatus: "CANCELLED" });
+    fs.writeFileSync(path.join(workspace, "release"), "");
+    await client.waitForEvent(e => e.dispatchId === slow.dispatchId && e.eventType === "worker.finished");
+    for (const { dispatchId } of [fast, slow]) {
+      expect(await client.call("read_result", { schemaVersion, dispatchId })).toMatchObject({ status: "SUCCEEDED" });
+    }
+    expect(fs.readFileSync(path.join(workspace, "order"), "utf8")).toBe("hold,high,low,");
+    expect(client.events.some(e => e.dispatchId === drop.dispatchId)).toBe(false);
+  }, 10000);
+
+  it.runIf(rustHost)("reserves eight execution slots and cancels queued work on clean shutdown", async () => {
+    const { client, workspace, zimoHome, request, submit, schemaVersion } = gatedWorker();
+    const slots = await Promise.all(Array.from({ length: 8 }, async (_, i) =>
+      submit(await request("hold" + i, 0, "read-only"))));
+    expect(slots.every(slot => slot.status === "RUNNING")).toBe(true);
+    const extra = await request("extra", 0, "read-only");
+    expect(await client.callRaw("dispatch_task", { ...extra, queueOnConflict: false }))
+      .toMatchObject({ error: { data: { errorCode: "TASK_ALREADY_RUNNING" } } });
+    const ticket = await submit(extra);
+    expect(ticket.status).toBe("QUEUED");
+    await client.call("cancel_task", { schemaVersion, taskId: slots[0]!.taskId, gracePeriodMs: 0 });
+    await client.waitForEvent(e => e.dispatchId === ticket.dispatchId && e.eventType === "worker.finished");
+    const pending = await request("never", 0, "read-only");
+    expect(await submit({ ...pending, dependsOn: [extra.taskId] })).toMatchObject({ status: "QUEUED" });
+    expect(await client.close()).toBe(0);
+    expect(fs.readFileSync(path.join(workspace, "order"), "utf8")).not.toContain("never");
+    const observer = new TestStdioClient(["--zimo-home", zimoHome]);
+    clients.push(observer);
+    expect(await observer.call("query_task", { schemaVersion, taskId: pending.taskId }))
+      .toMatchObject({ task: { status: "CANCELLED", stopReason: "host_closed_before_dispatch" }, executions: [] });
+  }, 15000);
+
   it.runIf(rustHost)("drains both pipes, supervises a process tree and keeps RPC responsive", async () => {
     const { rootDir, zimoHome, workspace } = createDirs();
     const binaryPath = path.join(rootDir, "worker.mjs");

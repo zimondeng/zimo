@@ -98,10 +98,15 @@ impl Host {
         if let Some(target) = session.get("target") {
             req["target"] = target.clone()
         }
-        self.dispatch(&req, true)
+        self.dispatch(&req, true, None)
     }
 
-    pub fn dispatch(&mut self, p: &Value, message: bool) -> Result<Value> {
+    pub fn dispatch(
+        &mut self,
+        p: &Value,
+        message: bool,
+        queued: Option<&queue::Queued>,
+    ) -> Result<Value> {
         if p["prompt"].is_null() && p["handoff"].is_null() && p["deltaPrompt"].is_null() {
             return Err(invalid("Missing prompt"));
         }
@@ -110,8 +115,29 @@ impl Host {
         let role = text(p, "role")?;
         let mode = text(p, "mode")?;
         let key = text(p, "idempotencyKey")?;
+        if let Some(q) = self
+            .queued
+            .iter()
+            .find(|q| q.params["idempotencyKey"] == key)
+        {
+            if ["taskId", "worker", "role", "mode", "target", "workspace"]
+                .iter()
+                .any(|&k| q.params[k] != p[k])
+            {
+                return Err(Failure(
+                    "DUPLICATE_DISPATCH",
+                    "Key belongs to another queued request".into(),
+                ));
+            }
+            let mut result = q.ticket.clone();
+            result["idempotentHit"] = json!(true);
+            return Ok(result);
+        }
         let tx = self.begin()?;
         let task = self.task(t)?;
+        if queued.is_some_and(|q| q.version != task["version"]) {
+            return Err(state());
+        }
         let stored = self.worktree(t)?;
         let ws = if message && !stored.is_null() && p["workspace"] == stored["effectiveWorkspace"] {
             self.ownership(&stored)?;
@@ -119,7 +145,9 @@ impl Host {
         } else {
             self.workspace(text(p, "workspace")?)?
         };
-        if !ws.starts_with(self.workspace(text(&task, "workspace")?)?) {
+        if queued.is_some_and(|q| ws != q.workspace)
+            || !ws.starts_with(self.workspace(text(&task, "workspace")?)?)
+        {
             return Err(mismatch());
         }
         let existing = self.one("SELECT e.*,s.target_json,s.native_session_id FROM executions e LEFT JOIN sessions s USING(session_id) WHERE e.idempotency_key=?", [key])?;
@@ -175,25 +203,7 @@ impl Host {
         if !matches!(task["status"].as_str(), Some("READY" | "REVIEW")) {
             return Err(state());
         }
-        if let Some(deps) = p["dependsOn"].as_array() {
-            for dep in deps {
-                let dependency = self.task(dep.as_str().ok_or_else(state)?)?;
-                if dependency["status"] != "DONE" || dep == t {
-                    return Err(state());
-                }
-            }
-        }
-        if self.db.query_row(
-            "SELECT count(*) FROM executions WHERE status IN ('STARTING','RUNNING')",
-            [],
-            |r| r.get::<_, i64>(0),
-        )? >= 8
-        {
-            return Err(Failure(
-                "TASK_ALREADY_RUNNING",
-                "Host concurrency limit reached".into(),
-            ));
-        }
+        let waiting = self.waiting(p, &ws, &stored, queued.is_some())?;
         let usage = self.budget(&task)?;
         for (used, limit, reason) in [
             ("attempts", "maxAttempts", "budget_exceeded:max_attempts"),
@@ -235,24 +245,42 @@ impl Host {
         {
             return Err(unsupported("No isolated session"));
         }
+        let attempt: i64 = self.db.query_row(
+            "SELECT coalesce(max(attempt),0)+1 FROM executions WHERE task_id=?",
+            [t],
+            |r| r.get(0),
+        )?;
+        let dispatch = match queued {
+            Some(q) if waiting => return Ok(q.ticket.clone()),
+            Some(q)
+                if q.ticket["repoCommonDir"].is_string()
+                    && q.ticket["repoCommonDir"] != json!(worktree::common(&ws)?) =>
+            {
+                return Err(mismatch());
+            }
+            Some(q) => text(&q.ticket, "dispatchId")?.to_owned(),
+            None => id("disp"),
+        };
+        if waiting {
+            let entry = queue::Queued::new(p, &task, &stored, &ws, dispatch, attempt)?;
+            let ticket = entry.ticket.clone();
+            tx.commit()?;
+            self.queued.push(entry);
+            return Ok(ticket);
+        }
         let mut pending = None;
         let wt = self.isolate(&task, p, &ws, &mut pending)?;
         let ws = wt["effectiveWorkspace"]
             .as_str()
             .map(PathBuf::from)
             .unwrap_or(ws);
-        if mode == "workspace-write" {
+        if mode == "workspace-write" && !wt.is_null() {
             for rec in self.rows("SELECT workspace FROM executions WHERE mode='workspace-write' AND status IN ('STARTING','RUNNING')",[])?{
                 let other=Path::new(text(&rec,"workspace")?);
                 if ws.starts_with(other)||other.starts_with(&ws){return Err(Failure("WORKSPACE_WRITE_CONFLICT","Workspace already has a writer".into()))}
             }
         }
-        let attempt: i64 = self.db.query_row(
-            "SELECT coalesce(max(attempt),0)+1 FROM executions WHERE task_id=?",
-            [t],
-            |r| r.get(0),
-        )?;
-        let (dispatch, at) = (id("disp"), now());
+        let at = now();
         let transport = if self.mock { "mock" } else { "native-cli" };
         let model = p["target"]["model"]
             .as_str()
@@ -429,6 +457,17 @@ impl Host {
         let t = text(p, "taskId")?;
         let task = self.task(t)?;
         let d = p["dispatchId"].as_str();
+        if let Some(index) = self.queued.iter().position(|q| q.params["taskId"] == t) {
+            let q = &self.queued[index];
+            let matches = d.is_none_or(|id| q.ticket["dispatchId"] == id);
+            let cancelled = matches && self.stop_queued(q, "CANCELLED", "explicit_cancel")?;
+            let status = self.task(t)?["status"].clone();
+            let result = json!({"taskId":t,"dispatchId":d.or(q.ticket["dispatchId"].as_str()),"status":status,"taskStatus":status,"cancelled":cancelled,"forcedKill":false});
+            if matches {
+                self.queued.remove(index);
+            }
+            return Ok(result);
+        }
         let exec=self.one("SELECT * FROM executions WHERE task_id=?1 AND (?2 IS NULL OR dispatch_id=?2) ORDER BY attempt DESC LIMIT 1",params![t,d])?;
         if exec.is_null() && d.is_some() {
             return Err(invalid("Unknown dispatch for task"));
