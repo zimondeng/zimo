@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
@@ -6,22 +7,40 @@ import { createHostService, MockWorkerAdapter } from "@zimo/host";
 import { SCHEMA_VERSION as schemaVersion, type EvalCaseResult, type WorkerName } from "@zimo/protocol";
 import { estimateTextTokens } from "@zimo/runner";
 import { checkWorkspaceWhitelist, snapshotWorkspaceHashes } from "../harness/fixture-grader.js";
-import { createIsolatedFixtureCopy, resolveEvalReportsDir, runFixtureVitest } from "../harness/fixture-workspace.js";
+import { createIsolatedFixtureCopy, resolveEvalReportsDir, resolveRepoRoot, runFixtureVitest, runFixtureVitestJson } from "../harness/fixture-workspace.js";
 import { buildEvalReport, summarizeTraceFile, writeEvalReport } from "../report.js";
 
 const scenarios = ["repair", "rework", "multi-review", "recovery"] as const;
 
 type Group = "A" | "B" | "C";
+const clampTest = "clamps numbers to inclusive bounds";
+const breakClamp = (source: string) => source.replace("Math.min(Math.max(value, min), max)", "Math.max(value, min)");
+const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+
+function failureSummary(run: ReturnType<typeof runFixtureVitestJson>) {
+  if (!run.jsonParsed || run.exitCode !== 1 || run.testStatuses[clampTest] !== "failed")
+    throw new Error("Missing clamp failure");
+  const { report } = run;
+  const suite = report?.testResults?.[0];
+  const failed = suite?.assertionResults?.find(test => test.title === clampTest);
+  const message = failed?.failureMessages?.[0]?.split("\n")[0];
+  if (report?.testResults?.length !== 1 || report.numFailedTests !== 1 || report.numPassedTests !== 3 ||
+      !suite?.name?.replaceAll("\\", "/").endsWith("/tests/math.test.ts") ||
+      failed?.status !== "failed" || !failed.fullName || !message) throw new Error("Unexpected Vitest results");
+  return ["tests/math.test.ts", failed.fullName, message].join("\n");
+}
+
+type Feedback = { files: Record<string, string>; log: string; prompt: string };
 
 async function replay(caseId: typeof scenarios[number], group: Group,
-  fault?: "missing" | "incompatible" | "resume"): Promise<EvalCaseResult> {
+  fault?: "missing" | "incompatible" | "resume", feedback?: Feedback): Promise<EvalCaseResult> {
   const start = Date.now();
   const fixture = createIsolatedFixtureCopy({ initGit: true });
   const workspace = fixture.workspaceDir;
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-replay-"));
   const file = path.join(workspace, "src/math.ts");
   const correct = fs.readFileSync(file, "utf8");
-  const broken = correct.replace("Math.min(Math.max(value, min), max)", "Math.max(value, min)");
+  const broken = breakClamp(correct);
   fs.writeFileSync(file, broken);
   const before = snapshotWorkspaceHashes(workspace);
   const goal = "Restore the upper clamp bound without changing the public API.";
@@ -48,13 +67,17 @@ async function replay(caseId: typeof scenarios[number], group: Group,
     if (evidence && !req.prompt.includes(evidence)) violations.push("missing evidence");
     if (name === "codex" && req.mode === "workspace-write") {
       writes++;
+      if (feedback && !retry) fs.writeFileSync(path.join(req.artifactDir, "test-result.json"), feedback.log);
+      if (feedback && retry && (![clampTest, "expected 42 to be 10", feedback.prompt].every(s => req.prompt.includes(s)) ||
+          req.prompt.includes('"numTotalTestSuites"') !== (feedback.prompt === feedback.log)))
+        throw new Error("Incorrect verification feedback");
       if (caseId !== "rework" || writes > 1) fs.writeFileSync(file, correct);
     }
     const accepted = fs.readFileSync(file, "utf8") === correct;
     const nativeSessionId = req.nativeSessionId ?? req.dispatchId;
     history.set(nativeSessionId, req.prompt);
     const read = prior ? estimateTextTokens(prior) : 0;
-    return { nativeSessionId, outputText: accepted ? "accepted" : "upper bound fails",
+    return { nativeSessionId, outputText: accepted || feedback ? "accepted" : "upper bound fails",
       usage: { inputTokens: estimateTextTokens(req.prompt), outputTokens: null, cacheTokens: read,
         cacheCreationTokens: 0, cacheReadTokens: read, costUsd: null, inputSemantics: "exclusive_of_cache",
         source: "worker_cli", reason: "offline_simulation", usageScope: "execution_delta" } };
@@ -74,8 +97,11 @@ async function replay(caseId: typeof scenarios[number], group: Group,
       if (retry) {
         const artifact = evidence && host.db.getArtifact(evidence);
         if (!artifact || artifact.taskId !== taskId || !fs.existsSync(artifact.locator) ||
-            fs.readFileSync(artifact.locator, "utf8") !== "upper bound fails")
+            fs.readFileSync(artifact.locator, "utf8") !== (feedback?.log ?? "upper bound fails"))
           throw new Error("Missing failure evidence");
+        if (feedback && (artifact.kind !== "test_result" || artifact.sha256 !== digest(feedback.log) ||
+            JSON.stringify(snapshotWorkspaceHashes(workspace)) !== JSON.stringify(feedback.files)))
+          throw new Error("Stale verification evidence");
       }
       let approval;
       if (write) {
@@ -88,7 +114,7 @@ async function replay(caseId: typeof scenarios[number], group: Group,
         useWorktree: false, sessionPolicy: retry && group !== "A" ? "auto" : "force_new",
         ...(retry && fault === "incompatible" ? { preferredSessionId: "unrelated" } : {}),
         ...(retry && group === "C" ? { deltaPrompt: "Upper bound fails. Fix clamp. Rerun tests/math.test.ts. " + evidence } : {}),
-        prompt: retry ? "Fix the failed upper bound." :
+        prompt: retry ? (feedback ? "Fix the failure and rerun tests/math.test.ts.\n" + feedback.prompt : "Fix the failed upper bound.") :
           write ? goal : "Review the change independently.",
         handoff: { goal, context: plan, artifactRefs: evidence ? [evidence] : [],
           acceptanceCriteria: ["Both bounds pass"], constraints: [write ? "Only src/math.ts" : "Read only"] } };
@@ -117,7 +143,7 @@ async function replay(caseId: typeof scenarios[number], group: Group,
     }
     const first = await dispatch("codex", "repair");
     firstSession = first.sessionId;
-    evidence = first.outputRef?.artifactId;
+    evidence = feedback ? first.testResultRef?.artifactId : first.outputRef?.artifactId;
     if (fault === "missing") fs.unlinkSync(first.outputRef!.locator);
     const firstPassSucceeded = fs.readFileSync(file, "utf8") === correct;
     if (caseId === "rework" && !firstPassSucceeded) await dispatch("codex", "retry");
@@ -125,7 +151,11 @@ async function replay(caseId: typeof scenarios[number], group: Group,
       for (const worker of ["agy", "claude"] as const)
         if ((await dispatch(worker, worker)).outputText !== "accepted") violations.push(worker);
     }
-    if (!runFixtureVitest(workspace, "tests/math.test.ts").passed) violations.push("math tests");
+    if (feedback) {
+      const final = runFixtureVitestJson(workspace, "tests/math.test.ts");
+      if (!final.passed || final.testStatuses[clampTest] !== "passed" ||
+          final.report?.numPassedTests !== 4) violations.push("math tests");
+    } else if (!runFixtureVitest(workspace, "tests/math.test.ts").passed) violations.push("math tests");
     if (!checkWorkspaceWhitelist(workspace, before, ["src/math.ts"]).passed) violations.push("scope");
     const trace = summarizeTraceFile(path.join(home, "logs", runId, "trace.jsonl"));
     const expected = { repair: 1, rework: 2, "multi-review": 3, recovery: 2 }[caseId];
@@ -171,4 +201,45 @@ it("requires evidence before another approval and falls back safely on session f
   await expect(replay("rework", "C", "missing")).rejects.toThrow("Missing failure evidence");
   for (const fault of ["incompatible", "resume"] as const)
     expect(await replay("rework", "C", fault)).toMatchObject({ violations: [], reworkCount: 1, humanInterventionCount: 2 });
+});
+
+it.each([1, 2, 3])("compares full and summarized local verification with identical failures, round %i", async round => {
+  const fixture = createIsolatedFixtureCopy();
+  try {
+    const workspace = fixture.workspaceDir;
+    const file = path.join(workspace, "src/math.ts");
+    fs.writeFileSync(file, breakClamp(fs.readFileSync(file, "utf8")));
+    const run = runFixtureVitestJson(workspace, "tests/math.test.ts");
+    const summary = failureSummary(run);
+    expect(summary).toContain("expected 42 to be 10");
+    expect(summary).not.toContain("node_modules");
+    for (const invalid of [{ jsonParsed: false }, { exitCode: 0 }, { testStatuses: {} },
+      { testStatuses: { ...run.testStatuses, [clampTest]: "skipped" as const } }])
+      expect(() => failureSummary({ ...run, ...invalid })).toThrow();
+    const files = snapshotWorkspaceHashes(workspace);
+    const root = resolveRepoRoot();
+    const log = JSON.stringify(run.report, (_, value) => typeof value === "string"
+      ? value.replaceAll(workspace, "<fixture>").replaceAll(workspace.replaceAll("\\", "/"), "<fixture>")
+        .replaceAll(root, "<repo>").replaceAll(root.replaceAll("\\", "/"), "<repo>") : value);
+    expect(log).not.toContain("zimo-fixture-");
+    expect(log).not.toContain(root.replaceAll("\\", "/"));
+    const artifact = "verification-" + digest(log) + ".json";
+    const dir = resolveEvalReportsDir();
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, artifact), log);
+    const modes = ["full", "summary"];
+    if (round % 2 === 0) modes.reverse();
+    for (const mode of modes) {
+      const row = await replay("rework", "A", undefined, { files, log, prompt: mode === "full" ? log : summary });
+      row.comparisonGroup = mode;
+      row.artifacts.push(artifact);
+      const report = buildEvalReport({ reportId: "verification-" + mode, mode: "offline", cases: [row] });
+      writeEvalReport(report, dir, { notes: ["Simulated Worker input, local Vitest verification, round " + round] });
+      expect(row.violations).toEqual([]);
+      expect(row.cacheMetrics?.workerInput).toMatchObject({ measured: 2, expected: 2 });
+      expect(report.summary).toMatchObject({ passRate: 1, firstPassRate: 0, reworkCount: 1, humanInterventionCount: 2 });
+    }
+  } finally {
+    fixture.cleanup();
+  }
 });

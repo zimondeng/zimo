@@ -1,6 +1,6 @@
 # Zimo 性能优化交接 · 2026-12-26
 
-**下一步测 C1 本地验证失败摘要，再测稳定缓存前缀和 C2 外部进程。** [按行补读对照](#按行补读对照)基于 `9776fad`，审查对照基于 `d19006c`，返工对照基于 `43f2ae6`。主规格见 [性能优化与 Rust 引入规格](./performance-and-rust-spec.md)。当前分支 `main`。
+**下一步测 C1 稳定缓存前缀，再补 C2 外部进程。** [本地验证失败摘要](#本地验证失败摘要)基于 `3217040`，按行补读基于 `9776fad`，审查对照基于 `d19006c`，返工对照基于 `43f2ae6`。主规格见 [性能优化与 Rust 引入规格](./performance-and-rust-spec.md)。当前分支 `main`。
 
 ## 1. 先保护工作区
 
@@ -163,6 +163,25 @@ pnpm --filter @zimo/evals exec vitest run --config vitest.evals.config.ts src/ev
 ```powershell
 pnpm --filter @zimo/evals exec vitest run --config vitest.evals.config.ts src/evals/review-input.eval.ts
 ```
+
+#### 本地验证失败摘要
+
+[返工回放](../packages/evals/src/evals/worker-scenarios.eval.ts)每轮在隔离仓库中移除 clamp 上界检查，运行真实 Vitest。四项测试中一项失败，输入 42 的结果应为 10。两组重放同一次失败，固定 mock Codex、新会话、审批和任务要求。首交故意保留缺陷并声称成功，返工前核对工作区快照、证据所属任务、类型和 SHA-256。返工后每组独立重跑四项测试并核对写入范围。
+
+| 返工反馈 | 每成功任务估算输入 | 每轮覆盖 | 首交通过 | 最终通过 |
+|---|---:|---:|---:|---:|
+| 脱敏后的完整 Vitest JSON | 950 | 2/2 | 0/3 | 3/3 |
+| 测试文件、用例全名、断言首行 | 198 | 2/2 | 0/3 | 3/3 |
+
+Windows x64、Node 24.3.0。三轮交替先后顺序，每组各轮结果一致，每次两次模拟审批、一次返工、零违规。该样本减少 752 个估算 Token，降幅 79.16%。两组都运行本地测试，测量只反映反馈内容的差异。完整 JSON 包含成功记录和堆栈，不能据此推算现有默认提示、四场景整体或真实费用的降幅。尚未改变生产派发逻辑。
+
+构建后执行下列命令。分组报告为 `eval-reports/verification-{full,summary}.json` 和同名 Markdown。每对报告的 `artifacts` 指向同一份脱敏原始证据，文件名含内容摘要。未解析、退出码不符、缺失或跳过目标测试时拒绝生成摘要。
+
+```powershell
+pnpm --filter @zimo/evals exec vitest run --config vitest.evals.config.ts src/evals/worker-scenarios.eval.ts -t "local verification"
+```
+
+下一项基于 `cache-workflow.ts` 固定会话复用策略，仅改变前缀稳定性。主模型与 Worker 分列，分别比较缓存读取、未缓存输入和归一化总输入。
 
 ### 7.3 C2 补齐外部进程与交互测量
 

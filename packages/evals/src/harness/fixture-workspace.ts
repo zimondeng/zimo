@@ -244,6 +244,19 @@ export interface FixtureCommandResult {
  * installed Vitest CLI.
  */
 export interface FixtureVitestJsonResult extends FixtureCommandResult {
+  report?: {
+    numFailedTests?: number;
+    numPassedTests?: number;
+    testResults?: Array<{
+      name?: string;
+      assertionResults?: Array<{
+        fullName?: string;
+        title?: string;
+        status?: string;
+        failureMessages?: string[];
+      }>;
+    }>;
+  };
   testStatuses: Record<string, "passed" | "failed" | "skipped" | "pending">;
   jsonParsed: boolean;
 }
@@ -277,21 +290,13 @@ export function runFixtureVitestJson(
     const exitCode = res.status ?? 1;
     const testStatuses: Record<string, "passed" | "failed" | "skipped" | "pending"> = {};
     let jsonParsed = false;
+    let report: FixtureVitestJsonResult["report"];
     if (fs.existsSync(reportFile)) {
       try {
-        const raw = JSON.parse(fs.readFileSync(reportFile, "utf8")) as {
-          testResults?: Array<{
-            name?: string;
-            assertionResults?: Array<{
-              fullName?: string;
-              title?: string;
-              status?: string;
-            }>;
-          }>;
-        };
-        if (Array.isArray(raw.testResults)) {
+        report = JSON.parse(fs.readFileSync(reportFile, "utf8"));
+        if (Array.isArray(report?.testResults)) {
           jsonParsed = true;
-          for (const suite of raw.testResults) {
+          for (const suite of report.testResults) {
             for (const test of suite.assertionResults ?? []) {
               const rawStatus = test.status;
               const status: "passed" | "failed" | "skipped" | "pending" =
@@ -331,6 +336,7 @@ export function runFixtureVitestJson(
       stdout: res.stdout ?? "",
       stderr: res.stderr ?? "",
       testStatuses,
+      ...(jsonParsed ? { report } : {}),
       jsonParsed,
     };
   } finally {
