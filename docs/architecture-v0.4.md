@@ -446,6 +446,8 @@ Vitest/vitest-evals 作为 TypeScript 侧的离线测试执行入口，Rust Host
 
 ## 13. 参考项目与文档
 
+各模块的选型建议、接入限制和上游测试见[开源项目复用指南](open-source-reuse.md)。以下保留 V0.4 的设计依据。
+
 - [Pi Agent Core](https://github.com/earendil-works/pi/blob/main/packages/agent/README.md)
 - [DSH Superagent 架构](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/main/docs/007-architecture.md)
 - [Orca](https://github.com/stablyai/orca) / [Orchestration](https://api.onorca.dev/docs/cli/orchestration) / [Remote Orca](https://orca.dev/docs/remote-servers)

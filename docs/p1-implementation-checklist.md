@@ -1,10 +1,93 @@
-# Zimo P0.5 / P1 实施清单与路线图
+# Zimo 自主交付路线图
+
+## 当前优先级
+
+目标是让用户在一个对话中提出需求，仅在需要决策、授权或验收时介入。以**人工实际投入时间和最终任务成功率**衡量进展。下列顺序用于后续开发，[初版规格](p0-spec.md)及本文末尾的旧编号仅供追溯。现有能力见 [Superagent 运行说明](superagent-runner.md)。
+
+### P0 自主推进到验收
+
+**用一次跨会话修复来验收。** 用户提出修复需求，按需批准方案，切到另一个对话。原任务自动完成实现、检查、必要的审查和授权范围内的返工，最终在原对话报告证据或具体阻塞。全程无需用户发送「继续」。先跑通单任务，再增加并行度。
+
+| 顺序 | 工作与现有入口 | 通过条件 |
+| --- | --- | --- |
+| P0-A | 绑定任务与发起会话。[事件入队](../packages/runner/src/superagent/attention-gate.ts)目前读取事件到达时的当前会话。 | 在 A 派发、切到 B、A 完成。通知、审批和后续决策只属于 A。重复事件只处理一次，找不到归属时不得交给当前会话。 |
+| P0-B | 在 [SuperagentRunner](../packages/runner/src/superagent/superagent-runner.ts) 处理完成、失败、超时和明确要求继续的审批结果。区分界面通知已读与任务已推进。 | 同一会话串行推进，合并同时完成的分支，用户输入优先。空闲时自动读结果，取消后不再唤醒。只批准、拒绝和批准并继续具有不同效果。 |
+| P0-C | 补齐 [Host](../packages/host/src/control/host-service.ts) 的完成判定。Run 代表用户目标，Task 代表具体工作，Execution 代表一次尝试。 | 写入成功进入 REVIEW。每项验收标准都有对应证据后才进入 DONE。必要任务全部通过才完成 Run。失败、阻塞和取消可追溯。 |
+| P0-D | 先落实授权和停止条件，再允许自动返工。沿用 Host 门禁和人工特权通道。 | 校验任务、工作区、方案版本和允许的操作。已消费的审批不可重用，超范围或缺少授权时暂停。拒绝、取消、无进展或超过次数、时间、费用预算时停止并说明原因。 |
+| P0-E | 对照执行前基线检查变更、测试与类型检查结果。复杂任务按需交给独立 reviewer，失败证据回传原 Worker。 | 用例覆盖虚报成功、缺少证据、越界修改、首次失败后修复通过、持续失败后停止。普通小任务无需调用全部 Worker。 |
+| P0-F（从 A 同步开始） | 扩展 [评测](../packages/evals/src/evals) 与 [评分卡](../packages/evals/src/report.ts)。 | 同一任务和初始仓库下比较单 Agent、人工协调和 Zimo。分别记录催促、交接、纠错、审批次数与人工耗时，再看成功率、首交通过率、返工、总耗时、Token、成本和越权。缺失值保留未知。 |
+
+离线回放用于回归。另用真实主模型、真实 Worker 和交互式 Runner 验证自主交付，记录实际人工介入。预设调用顺序的四 Worker 测试和使用模拟 Worker 的路由测试各自保留，单独报告。
+
+### P1 可靠并行与长期运行
+
+1. **调度与隔离**。先复用现有的工作区写冲突检测，让冲突任务按依赖和优先级排队。确需同仓并行写入时再使用独立 Git Worktree。验收插单、取消、冲突和清理，保留用户未提交的修改，合并与发布仍由用户授权。
+2. **恢复**。区分关闭界面、主动取消和 Host 异常退出。重启后核对存活进程、待审批、未处理结果及 UNKNOWN 状态。验证不丢结果、不重复写入、不擅自重试。
+3. **项目知识与决策成本**。复用[分层记忆](memory-system-design.md)，记录决策依据、失败经验和失效条件。先验证跨会话召回与过时信息淘汰，再按真实成功率、成本和时延调整 Worker 选择、审查深度与缓存策略。
+
+### 后续扩展
+
+本地恢复和授权可靠后，再接入移动端、跨设备审批和 Zimo 自身的受控迭代。暂缓 Rust 全面迁移、增加 Worker 种类、复杂管理界面和分布式调度。缓存优化先用等价任务测量收益。
+
+## GitHub 实现与复用决策
+
+本节按开发阶段列出实现和回归测试。按模块查找可用的 SDK、CLI、许可证和接入限制，请看[开源项目复用指南](open-source-reuse.md)。
+
+**开发顺序**。先查 Zimo 现有实现和已安装依赖，再按下表核对上游源码与测试。能直接调用的能力沿用现有接口。上游运行时与 Zimo 不兼容时，借鉴其处理规则和回归用例，只补本地缺口。
+
+| 优先级 | GitHub 仓库 | 优先复用或借鉴的能力 |
+| --- | --- | --- |
+| P0-A / B、P1 | `earendil-works/pi` | 直接复用 Agent Core 消息队列。参考 Pi Durable 的原会话回报、去重与重启恢复。 |
+| P0-C、P1 | `openai/symphony` | Worker 退出后复核任务状态，区分继续执行、等待人工和失败重试。 |
+| P0-D | `openai/openai-agents-js` | 单次审批、拒绝和恢复后的累计预算。 |
+| P0-E、P1 | `ComposioHQ/agent-orchestrator` | 返工前过滤过期反馈，隔离并行写入并保护未提交修改。 |
+| P0-E / F | `SWE-bench/SWE-bench` | 分别验证缺陷修复与原有功能回归，识别伪造的测试输出。 |
+| P1 | `openai/codex` | 根据来源有效性、使用频次和新鲜度筛选项目记忆。 |
+
+以下链接固定到已查阅的提交，许可证按各仓库根目录列出。**优先复用锁定版本的 Pi Agent Core 1.11.0**。其他项目提供设计与测试参考，暂不引入新的运行时、数据库或服务。若将来复制源码，需先核对相应文件的许可和署名要求。
+
+### P0-A / B 会话归属与自动续办
+
+优先读 [earendil-works/pi · MIT](https://github.com/earendil-works/pi/blob/968e93846beaa5c881d32ed95dd8b7be072e323f/LICENSE) 的 [创建有归属的后台任务](https://github.com/earendil-works/pi/blob/968e93846beaa5c881d32ed95dd8b7be072e323f/packages/durable/test/examples/22-subagent-background.ts#L183-L204) 和 [Reporter 投递与回报](https://github.com/earendil-works/pi/blob/968e93846beaa5c881d32ed95dd8b7be072e323f/packages/durable/test/examples/22-subagent-background.ts#L78-L124)。示例让后台任务记住所属会话，用不同的请求 ID 区分下发和回报，并在一次提交中记录已处理的回答和待发送的结果。这样即使切换了前台会话，结果仍能回到原处。
+
+- **复用已有能力**。[PiRunner](../packages/runner/src/agent/pi-runner.ts) 已封装 [followUp() 队列](https://github.com/earendil-works/pi/blob/968e93846beaa5c881d32ed95dd8b7be072e323f/packages/agent/src/agent.ts#L318-L346)，并在 `prompt()` 中收集工具调用、用量和错误。对照 [continue()](https://github.com/earendil-works/pi/blob/968e93846beaa5c881d32ed95dd8b7be072e323f/packages/agent/src/agent.ts#L398-L425) 与 [忙碌与空闲测试](https://github.com/earendil-works/pi/blob/968e93846beaa5c881d32ed95dd8b7be072e323f/packages/agent/test/agent.test.ts#L750-L827)，用本地模拟模型验证了两种情况。运行中入队的消息会在当前工作结束后被处理，运行中直接调用 `continue()` 会报错。空闲时仅入队不会启动新轮次，`waitForIdle()` 也不会启动它。
+- **Zimo 负责衔接**。优先在 [Runner 会话库](../packages/runner/src/superagent/session-store.ts) 保存创建任务时的 `taskId → conversationId` 关联，派发前即确定归属，防止 Worker 在派发响应返回前就已完成。沿用 `dispatchId` 和 outbox 唯一键去重。按会话串行处理待办，在当前轮次结束时复查队列，补收最后一次队列检查后到达的事件。空闲时通过 Runner 启动新一轮，保留用量统计和会话记录。后台结果要标明来源，不计为用户指令或授权。
+- **保留本地边界**。Pi Durable 与 Agent Core 是不同包，前者仍处于[实验阶段](https://github.com/earendil-works/pi/blob/968e93846beaa5c881d32ed95dd8b7be072e323f/packages/durable/README.md#L1-L5)，示例中迟到的报告还能重新启动对话。Zimo 在真正执行前必须再查任务是否已取消、版本是否仍有效。先复用本地 SQLite 和 Host，不迁移会话存储。
+
+### P0-C 至 F 任务完成、审批与验收
+
+| 对应工作 | 上游实现与回归测试 | 在 Zimo 中采用的部分 |
+| --- | --- | --- |
+| P0-C 任务完成 | [Symphony · Apache-2.0](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/LICENSE) 的[退出与重试分支](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L190-L241)、[正常退出仍需人工输入](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/test/symphony_elixir/orchestrator_status_test.exs#L1116-L1157) | Worker 正常退出后复核任务状态，区分继续、待人处理和失败重试。用本地 Host 的任务、审批、验收证据作判断，无需接入外部工单系统。 |
+| P0-D 审批和预算 | [OpenAI Agents JS · MIT](https://github.com/openai/openai-agents-js/blob/40732e967265eec63bec454729169682abc422f8/LICENSE) 的[单次审批与拒绝](https://github.com/openai/openai-agents-js/blob/40732e967265eec63bec454729169682abc422f8/packages/agents-core/src/runState.ts#L3937-L3978)、[多次恢复共用轮次预算](https://github.com/openai/openai-agents-js/blob/40732e967265eec63bec454729169682abc422f8/packages/agents-core/test/approvalTurnBudget.test.ts#L8-L75) | 验证恢复前后的待审批动作仍匹配，轮次预算跨审批和重启累计。保留 Host 一次性审批，禁止将单次同意扩大为后续写入许可。 |
+| P0-E 返工 | [ComposioHQ/agent-orchestrator · Apache-2.0](https://github.com/ComposioHQ/agent-orchestrator/blob/9b33ad3cef8a78cbf496831f66ba1434bbf16d68/LICENSE) 的 [QueuedNudgeStale](https://github.com/ComposioHQ/agent-orchestrator/blob/9b33ad3cef8a78cbf496831f66ba1434bbf16d68/backend/internal/lifecycle/nudge_revalidate.go#L165-L219)、[过期反馈测试](https://github.com/ComposioHQ/agent-orchestrator/blob/9b33ad3cef8a78cbf496831f66ba1434bbf16d68/backend/internal/lifecycle/nudge_revalidate_test.go#L77-L148) | 发回修复要求前复核最新证据。新一轮已修复、任务已取消或归属已变时，丢弃旧要求。针对本地测试结果做判断，不依赖 PR 或 CI 服务。 |
+| P0-E / F 验收与对照 | [SWE-bench · MIT](https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/LICENSE) 的[修复与回归评分](https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/grading.py#L288-L326)、[伪造通过日志的反例](https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/tests/test_grading_spoofed_output.py#L55-L82) | 扩展 [fixture-grader](../packages/evals/src/harness/fixture-grader.ts)，分开核对原先失败的目标用例是否修复、原先通过的用例是否仍通过。由受控测试进程提供退出码和用例结果。必测项缺失时不得判通过。 |
+
+[现有评分卡](../packages/evals/src/report.ts) 只把 `approval.decided` 计入人工介入。给自动续办、人工催促和人工决策分别记来源。审批等待时长包含用户离开电脑的时间，不能替代人工实际投入时间。对照实验中单独记录人工操作时段，无法采集时保留未知。
+
+### P1 并行、恢复与记忆
+
+| 能力 | 参考实现 | 接入边界 |
+| --- | --- | --- |
+| 调度与隔离 | Symphony 的[排序与派发条件](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L796-L830)，Agent Orchestrator 的[清理前的校验与仓库锁](https://github.com/ComposioHQ/agent-orchestrator/blob/9b33ad3cef8a78cbf496831f66ba1434bbf16d68/backend/internal/adapters/workspace/gitworktree/workspace.go#L923-L953)、[恢复冲突测试](https://github.com/ComposioHQ/agent-orchestrator/blob/9b33ad3cef8a78cbf496831f66ba1434bbf16d68/backend/internal/adapters/workspace/gitworktree/workspace_preserve_test.go#L134-L222) | 按优先级、创建时间和稳定 ID 排序，派发前复核依赖与剩余容量。复用 Git 原生命令，清理前校验受管路径，遇到未提交修改或恢复冲突时保留现场。 |
+| 重启恢复 | Pi Durable 的[SQLite 重启测试](https://github.com/earendil-works/pi/blob/968e93846beaa5c881d32ed95dd8b7be072e323f/packages/durable/test/harness-tasks-recovery.test.ts#L114-L142) | 记录执行意图、稳定请求键和结果。相同动作恢复时沿用原键，先向 Host 核对，不能每次重放都用[工具默认生成的新 UUID](../packages/runner/src/agent/tools.ts)。外部写入结果未知时暂停核验。 |
+| 项目经验 | [Codex · Apache-2.0](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/LICENSE) 的[记忆筛选 SQL](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/state/src/runtime/memories.rs#L457-L511)、[排除已污染来源的测试](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/state/src/runtime/memories.rs#L3615-L3650) | 先按工作区、来源有效性和决策版本筛选，再参考使用频次和新鲜度。沿用 SQLite 分层记忆与 Runner 只读权限，避免高频旧记录覆盖用户新决定。 |
+
+### 首个可独立验收的改动
+
+先在 [Superagent 测试](../packages/runner/src/__tests__/superagent.test.ts) 用模拟事件重现 A 派发、B 活跃、A 完成，再修正归属。覆盖完成早于派发返回、同一事件重放、切回 A 和重启读取。确认 B 的上下文没有 A 的结果后，再启用自动续办。第二步验证空闲和忙碌两条路径都只推进一次，取消后到达的旧结果只留记录。
+
+---
+
+## 历史实施清单
+
+以下保留当时的任务编号、勾选状态与验收数据。后续工作按上方优先级推进，旧清单中的候选方案不构成新增要求。
 
 > 基于 MiniMax Bunny（Grok 调研）、`yetone/alma@v0.4.3038`（Codex 调研）以及 `zimo` 仓库现状（AGY 综合整理）制定。遵循**最小侵入、可测试、验证闭环**原则，不偏离个人本地 CLI / ACP 协作底座定位。
 
 ---
 
-## P0.5（本次立即落地：并发并行 + GPT 权限修复）
+### 原 P0.5 并发并行与 GPT 权限修复
 
 - [x] **P0.5-A 并行调度与多进程并发安全修复**
   - 问题根因：
@@ -44,7 +127,7 @@
 
 ---
 
-## P1（近期高 ROI、低侵入，待依次实施）
+### 原 P1 实施记录与候选项
 
 - [ ] **P1-1 一层直派硬约束 + 用户原话无损透传**
   - 来源：MiniMax Bunny
@@ -108,7 +191,7 @@
 
 ---
 
-## P2（中长期演进：Phase 2/3 或 Rust Host 迁移阶段）
+### 原 P2 候选项
 
 - [ ] **P2-1 持久化 Inbox/Outbox + 零模型门禁 + 多端游标**（`packages/host` / 未来 Rust Host，`2s` 合批、限流、低额度熔断，服务 IM 渠道与多端同步）
 - [ ] **P2-2 窗口外四类持久账本 + 0.6E 软压缩检查点**（`packages/host` Wiki/FTS5 + `packages/runner/src/agent/pi-runner.ts`，探讨 vs 拍板分离、规矩/待答双区账本、原文前后轮回拉）
@@ -118,7 +201,7 @@
 
 ---
 
-## 明确不采纳 / 延后项
+### 原延后项
 
 1. **多端原生客户端（Go 桌面 / SwiftUI / Kotlin Compose）**：主入口聚焦开源 Pi 1 对 1 Superagent 终端 CLI，不自建三端原生 App。
 2. **自建 E2EE 云中继与 7×24 云端弹性沙箱**：远程优先按需走 Tailscale/SSH，不依赖闭源 Pi Roam。

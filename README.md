@@ -60,3 +60,7 @@ Running bare `zimo` opens the streaming `@earendil-works/pi-tui` interface (`--p
 | `Ctrl+C` | Abort streaming turn, or exit when idle |
 
 See [docs/superagent-runner.md](docs/superagent-runner.md) for architecture details and non-interactive CLI flags.
+
+The [open-source reuse guide](docs/open-source-reuse.md) lists tools, licenses, and integration constraints by module.
+
+See the [autonomous delivery roadmap](docs/p1-implementation-checklist.md) for priorities and acceptance criteria, and the [GitHub implementation guide](docs/p1-implementation-checklist.md#github-实现与复用决策) for reusable components and upstream tests.
