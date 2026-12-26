@@ -1,0 +1,246 @@
+mod acceptance;
+mod memory;
+mod storage;
+mod tasks;
+mod worker;
+
+use chrono::{SecondsFormat, Utc};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    env, fs,
+    io::{self, BufRead, Write},
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
+
+static CONTRACT: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/contract.json"))).unwrap()
+});
+
+type Result<T> = std::result::Result<T, Failure>;
+#[derive(Debug)]
+struct Failure(&'static str, String);
+fn invalid(msg: &str) -> Failure {
+    Failure("INVALID_PARAMS", msg.into())
+}
+fn unsupported(msg: &str) -> Failure {
+    Failure("UNSUPPORTED_CAPABILITY", msg.into())
+}
+impl From<rusqlite::Error> for Failure {
+    fn from(_: rusqlite::Error) -> Self {
+        Self("INTERNAL_ERROR", "SQLite operation failed".into())
+    }
+}
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Self {
+        Self("INTERNAL_ERROR", format!("Host I/O failed: {:?}", e.kind()))
+    }
+}
+impl From<serde_json::Error> for Failure {
+    fn from(_: serde_json::Error) -> Self {
+        invalid("Invalid JSON data")
+    }
+}
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+fn id(prefix: &str) -> String {
+    format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
+}
+fn text<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
+    p[key]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid(key))
+}
+fn send(frame: &Value) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{frame}")?;
+    out.flush()?;
+    Ok(())
+}
+
+struct Host {
+    pending: Vec<(Value, String)>,
+    db: Connection,
+    home: PathBuf,
+    roots: Vec<PathBuf>,
+    privileged: bool,
+    mock: bool,
+    validators: HashMap<String, jsonschema::Validator>,
+}
+
+impl Host {
+    fn open() -> Result<Self> {
+        let mut home = env::var_os("ZIMO_HOME").map(PathBuf::from);
+        let mut allowed = Vec::new();
+        let (mut privileged, mut mock) = (false, false);
+        let mut args = env::args().skip(1);
+        while let Some(arg) = args.next() {
+            let (key, inline) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+            let mut value = || {
+                inline
+                    .map(String::from)
+                    .or_else(|| args.next())
+                    .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                    .ok_or_else(|| invalid(key))
+            };
+            match key {
+                "--zimo-home" => home = Some(value()?.into()),
+                "--allowed-workspace" => allowed.push(PathBuf::from(value()?)),
+                "--privileged-cli" if inline.is_none() => privileged = true,
+                "--mock-workers" if inline.is_none() => mock = true,
+                _ => return Err(invalid("Unknown Host option")),
+            }
+        }
+        let home = home
+            .or_else(|| env::home_dir().map(|h| h.join(".zimo")))
+            .filter(|h| !h.as_os_str().is_empty())
+            .ok_or_else(|| invalid("Missing Zimo home"))?;
+        fs::create_dir_all(&home)?;
+        let home = dunce::canonicalize(home)?;
+        let config = home.join("config.json");
+        if config.exists() {
+            let config: Value = serde_json::from_slice(&fs::read(config)?)?;
+            if !jsonschema::validator_for(&CONTRACT["config"])
+                .expect("generated config schema")
+                .is_valid(&config)
+            {
+                return Err(invalid("Invalid config.json"));
+            }
+            if let Some(items) = config.get("allowedWorkspaces") {
+                for path in items
+                    .as_array()
+                    .ok_or_else(|| invalid("allowedWorkspaces"))?
+                {
+                    allowed.push(path.as_str().ok_or_else(|| invalid("workspace"))?.into());
+                }
+            }
+        }
+        if let Some(paths) = env::var_os("ZIMO_ALLOWED_WORKSPACES") {
+            allowed.extend(env::split_paths(&paths));
+        }
+        let mut roots = Vec::new();
+        for raw in allowed {
+            if raw.as_os_str().to_string_lossy().trim().is_empty() {
+                continue;
+            }
+            if let Ok(path) = dunce::canonicalize(raw)
+                && path.is_dir()
+                && !roots.contains(&path)
+            {
+                roots.push(path);
+            }
+        }
+        let db = storage::open(&home)?;
+        Ok(Self {
+            db,
+            home,
+            roots,
+            privileged,
+            mock,
+            validators: HashMap::new(),
+            pending: Vec::new(),
+        })
+    }
+
+    fn workspace(&self, raw: &str) -> Result<PathBuf> {
+        let denied = || {
+            Failure(
+                "WORKSPACE_NOT_ALLOWED",
+                "Workspace outside authorized directories".into(),
+            )
+        };
+        let path = dunce::canonicalize(raw).map_err(|_| denied())?;
+        if !path.is_dir() || !self.roots.iter().any(|root| path.starts_with(root)) {
+            return Err(denied());
+        }
+        Ok(path)
+    }
+
+    fn call(&mut self, req: &Value) -> Result<Value> {
+        let method = text(req, "method")?;
+        let p = &req["params"];
+        if req["jsonrpc"] != "2.0" || p["schemaVersion"] != CONTRACT["version"] {
+            return Err(invalid("Invalid JSON-RPC envelope or version"));
+        }
+        let schema = &CONTRACT["params"][method];
+        if schema.is_null() {
+            return Err(invalid("Unknown RPC method"));
+        }
+        if !self.privileged
+            && CONTRACT["privileged"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s == method)
+        {
+            return Err(Failure(
+                "APPROVAL_MISMATCH",
+                format!("{method} is restricted to privileged CLI sessions"),
+            ));
+        }
+        let validator = self
+            .validators
+            .entry(method.into())
+            .or_insert_with(|| jsonschema::validator_for(schema).expect("generated Zimo schema"));
+        if !validator.is_valid(p) {
+            return Err(invalid("Parameter validation failed"));
+        }
+        match method {
+            "host.info" => Ok(
+                json!({"protocolVersion":CONTRACT["version"],"hostImpl":"rust","zimoHome":self.home,"allowedWorkspaces":self.roots}),
+            ),
+            "list_workers" if self.mock => Ok(json!({"workers":CONTRACT["mocks"]})),
+            "create_task" => self.create_task(p),
+            "query_task" => self.query_task(p),
+            "dispatch_task" => self.dispatch(p),
+            "read_result" => self.read_result(p),
+            "complete_task" => self.complete(p),
+            "request_approval" => self.request_approval(p),
+            "decide_approval" => self.decide_approval(p),
+            "memory_stats" => self.memory_stats(),
+            "memory_search" => self.search(p),
+            "memory_query_sql" => self.sql(p),
+            _ => Err(unsupported("Method not yet available in native Host")),
+        }
+    }
+
+    fn frame(&mut self, line: &[u8]) -> Value {
+        let req: Value = serde_json::from_slice(line).unwrap_or(Value::Null);
+        let id = &req["id"];
+        let valid = id.as_str().is_some_and(|s| !s.is_empty())
+            || id
+                .as_i64()
+                .is_some_and(|n| n.unsigned_abs() <= 9_007_199_254_740_991);
+        let result = if valid {
+            self.call(&req)
+        } else {
+            Err(invalid("Malformed frame or invalid request id"))
+        };
+        let id = if valid { id } else { &Value::Null };
+        match result {
+            Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
+            Err(Failure(code, msg)) => {
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":CONTRACT["errors"][code],"message":msg,"data":{"errorCode":code}}})
+            }
+        }
+    }
+}
+fn main() -> Result<()> {
+    let mut host = Host::open()?;
+    for line in io::stdin().lock().split(b'\n') {
+        let line = line?;
+        if !line.trim_ascii().is_empty() {
+            send(&host.frame(&line))?;
+        }
+        while let Some((ctx, output)) = host.pending.pop() {
+            host.finish(ctx, output)?;
+        }
+    }
+    Ok(())
+}

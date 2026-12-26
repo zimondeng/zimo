@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOST_BIN = path.resolve(__dirname, "../../dist/bin/zimo-host.js");
+const rustHost = process.env.ZIMO_TEST_RUST_HOST;
 
 interface PendingCall {
   resolve: (msg: JsonRpcSuccessResponse | JsonRpcErrorResponse) => void;
@@ -39,10 +40,10 @@ class TestStdioClient {
     resolve: (evt: TraceEvent) => void;
   }> = [];
 
-  constructor(args: string[]) {
-    this.child = spawn(process.execPath, [HOST_BIN, ...args], {
+  constructor(args: string[], native = rustHost) {
+    this.child = spawn(native || process.execPath, native ? args : [HOST_BIN, ...args], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env },
+      env: { ...process.env, ZIMO_ALLOWED_WORKSPACES: "" },
     });
 
     this.child.stdout.setEncoding("utf8");
@@ -210,7 +211,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     );
 
     expect(info.protocolVersion).toBe(1);
-    expect(info.hostImpl).toBe("ts");
+    expect(info.hostImpl).toBe(rustHost ? "rust" : "ts");
     expect(info.allowedWorkspaces).toHaveLength(1);
 
     const workersRes = RPC_METHOD_SCHEMAS.list_workers.result.parse(
@@ -414,6 +415,73 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
 
     const exitCode = await runnerHost.close();
     expect(exitCode).toBe(0);
+  });
+
+  it.runIf(rustHost)("shares state across TS, Rust and TS without replaying a write", async () => {
+    const { zimoHome, workspace } = createDirs();
+    const args = ["--zimo-home", zimoHome, "--allowed-workspace", workspace, "--mock-workers"];
+    const ts = new TestStdioClient(args, "");
+    const rust = new TestStdioClient([...args, "--privileged-cli"]);
+    clients.push(ts, rust);
+    const schemaVersion = SCHEMA_VERSION;
+    const { taskId } = RPC_METHOD_SCHEMAS.create_task.result.parse(
+      await ts.call("create_task", { schemaVersion, goal: "共享数据库", workspace }),
+    );
+    const { approvalId } = RPC_METHOD_SCHEMAS.request_approval.result.parse(
+      await ts.call("request_approval", { schemaVersion, taskId, planContent: "计划" }),
+    );
+    const approval = { schemaVersion, approvalId, decision: "APPROVED" };
+    await rust.call("decide_approval", approval);
+    expect(await rust.callRaw("decide_approval", approval)).toMatchObject({
+      error: { data: { errorCode: "APPROVAL_MISMATCH" } },
+    });
+    const request = { schemaVersion, taskId, workspace, approvalId, worker: "codex",
+      role: "developer", prompt: "共享结果", mode: "workspace-write", idempotencyKey: "one" };
+    const { dispatchId } = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(
+      await rust.call("dispatch_task", request),
+    );
+    await rust.waitForEvent(e => e.eventType === "worker.finished" && e.dispatchId === dispatchId);
+    expect(await ts.call("dispatch_task", request)).toMatchObject({ dispatchId, idempotentHit: true });
+    const result = RPC_METHOD_SCHEMAS.read_result.result.parse(
+      await ts.call("read_result", { schemaVersion, dispatchId }),
+    );
+    expect(result.outputText).toContain("共享结果");
+    fs.appendFileSync(result.outputRef!.locator, "altered");
+    expect(await rust.call("complete_task", { schemaVersion, taskId, checks: [
+      { criterion: "hash", passed: true, evidenceArtifactId: result.outputRef!.artifactId },
+    ] })).toMatchObject({ completed: false, failedCriteria: ["hash"] });
+  });
+
+  it.runIf(rustHost)("rejects path escapes, stale plans, modified plans and unauthorized SQL", async () => {
+    const { rootDir, zimoHome, workspace } = createDirs();
+    const client = new TestStdioClient(["--zimo-home", zimoHome, "--allowed-workspace", workspace, "--privileged-cli"]);
+    clients.push(client);
+    const schemaVersion = SCHEMA_VERSION;
+    const create = { schemaVersion, goal: "guard", workspace };
+    const escape = path.join(workspace, "link");
+    fs.symlinkSync(rootDir, escape, "junction");
+    expect(await client.callRaw("create_task", { ...create, workspace: escape })).toMatchObject({
+      error: { data: { errorCode: "WORKSPACE_NOT_ALLOWED" } },
+    });
+    expect(await client.callRaw("create_task", { ...create, runId: "../escape" })).toHaveProperty("error");
+    const { taskId } = RPC_METHOD_SCHEMAS.create_task.result.parse(await client.call("create_task", create));
+    const freeze = async () => RPC_METHOD_SCHEMAS.request_approval.result.parse(
+      await client.call("request_approval", { schemaVersion, taskId, planContent: "plan" }),
+    );
+    const old = await freeze();
+    const current = await freeze();
+    fs.appendFileSync(current.planPath, "changed");
+    for (const { approvalId } of [old, current]) {
+      expect(await client.callRaw("decide_approval", { schemaVersion, approvalId, decision: "APPROVED" }))
+        .toMatchObject({ error: { data: { errorCode: "APPROVAL_MISMATCH" } } });
+    }
+    for (const sql of ["SELECT * FROM sqlite_schema", "SELECT 1; DELETE FROM tasks", "PRAGMA database_list",
+      "SELECT * FROM task_acceptance", "SELECT load_extension('x')"]) {
+      expect(await client.callRaw("memory_query_sql", { schemaVersion, sql }))
+        .toMatchObject({ error: { data: { errorCode: "INVALID_PARAMS" } } });
+    }
+    expect(await client.call("memory_query_sql", { schemaVersion, sql: "SELECT ? AS key FROM tasks", params: ["abc"] }))
+      .toMatchObject({ rows: [{ key: "abc" }] });
   });
 
   it("returns INVALID_PARAMS on malformed params and handles missing real registry gracefully without --mock-workers", async () => {

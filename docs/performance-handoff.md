@@ -301,10 +301,16 @@ R0.1 两组使用相同 Host。显式网关按协议加载适配器，延迟加�
 
 复跑第 6 节固定回归集。越权写入、会话泄漏、重复执行或审批绕过任一发生，先修复再评估收益。新目标要求持续推进 Rust 迁移，原先的热点门槛用于决定优化顺序。默认切换沿用规格中目标指标改善至少 20%、其他关键指标回退不超过 5%、Q1 全通过的门槛。
 
+候选实现位于 [packages/host-rust](../packages/host-rust)。需要 Rust 2024 工具链与已安装的工作区依赖。构建时从协议和 Host 导出校验规则、SQLite 表结构、索引与触发器。运行时使用原生 stdio 和 SQLite。开发测试使用临时目录，旧库先用 TS Host 升级。生产入口仍使用 TS，不在写入后自动重试。
+
+共享契约覆盖 mock 派发、计划审批、验收及结果读取。跨实现回归覆盖 TS 建任务、Rust 审批派发、TS 去重与读取。候选尚未具备完整 Worker、工作树合并、恢复、记忆和使用量能力。检索使用字面匹配。共享生命周期通过不能替代 Q1。
+
 ### 常用命令
 
 ```powershell
 pnpm build
+pnpm test:rust
+pnpm build:rust
 pnpm typecheck
 pnpm test
 pnpm evals

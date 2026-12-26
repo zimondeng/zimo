@@ -1,0 +1,19 @@
+[package]
+name = "zimo-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "zimo-host"
+path = "src/main.rs"
+
+[dependencies]
+dunce = "1"
+rusqlite = { version = "0.37", features = ["bundled", "hooks", "limits", "serde_json", "extra_check"] }
+jsonschema = { version = "0.33", default-features = false }
+regex = "1"
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+sha2 = "0.10"

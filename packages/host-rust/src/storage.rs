@@ -1,0 +1,213 @@
+use super::*;
+use regex::Regex;
+use rusqlite::{Transaction, TransactionBehavior, params, types::ValueRef};
+use sha2::{Digest, Sha256};
+
+pub fn open(home: &Path) -> Result<Connection> {
+    let mut db = Connection::open(home.join("state.sqlite"))?;
+    db.execute_batch(include_str!(concat!(env!("OUT_DIR"), "/pragmas.sql")))?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !tx.table_exists(None, "runs")? {
+        tx.execute_batch(include_str!(concat!(env!("OUT_DIR"), "/schema.sql")))?;
+    }
+    tx.prepare("SELECT original_prompt,integration_checks_json FROM tasks LIMIT 0")
+        .map_err(|_| unsupported("Open this older database with the TS Host first"))?;
+    tx.commit()?;
+    Ok(db)
+}
+
+pub fn row(r: &rusqlite::Row, raw: bool) -> rusqlite::Result<Value> {
+    let mut obj = json!({});
+    for (i, col) in r.as_ref().column_names().into_iter().enumerate() {
+        let mut v = match r.get_ref(i)? {
+            ValueRef::Null => Value::Null,
+            ValueRef::Integer(n) => json!(n),
+            ValueRef::Real(n) => json!(n),
+            ValueRef::Text(s) => json!(String::from_utf8_lossy(s)),
+            ValueRef::Blob(_) => return Err(rusqlite::Error::InvalidQuery),
+        };
+        if raw {
+            obj[col] = v;
+            continue;
+        }
+        let mut key = col;
+        if let Some(k) = col.strip_suffix("_json") {
+            key = k;
+            if let Some(s) = v.as_str() {
+                v = serde_json::from_str(s).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            }
+        }
+        if key == "integration_checks" && v.is_null() {
+            v = json!([]);
+        }
+        if matches!(key, "session_reused" | "session_reuse_reason" | "target") && v.is_null() {
+            continue;
+        }
+        if matches!(
+            key,
+            "session_reused" | "passed" | "active" | "no_changes" | "resumable"
+        ) {
+            v = json!(v == 1);
+        }
+        let mut parts = key.split('_');
+        let mut name = parts.next().unwrap().to_owned();
+        for part in parts {
+            let mut chars = part.chars();
+            if let Some(c) = chars.next() {
+                name.push(c.to_ascii_uppercase());
+                name.push_str(chars.as_str());
+            }
+        }
+        obj[name] = v;
+    }
+    Ok(obj)
+}
+
+pub fn safe(name: &str) -> Result<&str> {
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name.contains(['/', '\\', ':', '\0'])
+        || !matches!(
+            Path::new(name).components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+    {
+        return Err(invalid("Unsafe path component"));
+    }
+    Ok(name)
+}
+fn directory(home: &Path, parts: &[&str]) -> Result<PathBuf> {
+    let mut path = home.to_owned();
+    for part in parts {
+        path.push(safe(part)?);
+        if let Err(err) = fs::create_dir(&path)
+            && err.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(err.into());
+        }
+        if dunce::canonicalize(&path)? != path || !path.is_dir() {
+            return Err(invalid("Unsafe storage directory"));
+        }
+    }
+    Ok(path)
+}
+
+pub fn redact(v: &mut Value, depth: u8) {
+    static KEY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new("(?i)api[_-]?key|secret|token|password|passwd|authorization|cookie|credential|private[_-]?key").unwrap()
+    });
+    static SECRET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\bBearer\s+[a-z0-9._~+/=-]{8,}|\bsk-[a-z0-9_-]{16,}|\bgh[pousr]_[a-z0-9]{20,}|\bxox[baprs]-[a-z0-9-]{10,}|\bAIza[a-z0-9_-]{20,}|(?:API_KEY|SECRET|TOKEN|PASSWORD)\s*=\s*[^\s"'\x60]+"#).unwrap()
+    });
+    if depth > 8 {
+        *v = json!("[TRUNCATED]");
+        return;
+    }
+    match v {
+        Value::String(s) => *s = SECRET.replace_all(s.as_str(), "[REDACTED]").into_owned(),
+        Value::Array(a) => {
+            for item in a {
+                redact(item, depth + 1)
+            }
+        }
+        Value::Object(o) => {
+            for (k, item) in o {
+                if KEY.is_match(k) {
+                    *item = json!("[REDACTED]")
+                } else {
+                    redact(item, depth + 1)
+                }
+            }
+        }
+        _ => (),
+    }
+}
+
+impl Host {
+    pub fn begin(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(
+            &self.db,
+            TransactionBehavior::Immediate,
+        )?)
+    }
+    pub fn rows(&self, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Value>> {
+        Ok(self
+            .db
+            .prepare_cached(sql)?
+            .query_map(args, |r| row(r, false))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn one(&self, sql: &str, args: impl rusqlite::Params) -> Result<Value> {
+        Ok(self
+            .rows(sql, args)?
+            .into_iter()
+            .next()
+            .unwrap_or(Value::Null))
+    }
+    pub fn task(&self, t: &str) -> Result<Value> {
+        let task = self.one("SELECT * FROM tasks WHERE task_id=?", [t])?;
+        if task.is_null() {
+            return Err(invalid("Task not found"));
+        }
+        Ok(task)
+    }
+    pub fn artifact(
+        &self,
+        task: &Value,
+        kind: &str,
+        version: i64,
+        name: &str,
+        body: &str,
+        producer: &str,
+    ) -> Result<Value> {
+        let (run, t) = (text(task, "runId")?, text(task, "taskId")?);
+        let mut parts = vec!["artifacts", run, t];
+        if let Some((_, dispatch)) = producer.split_once(':') {
+            parts.push(dispatch)
+        }
+        let path = directory(&self.home, &parts)?.join(safe(name)?);
+        let sha = format!("{:x}", Sha256::digest(body));
+        let art = id("art");
+        self.db.execute("INSERT INTO artifacts(artifact_id,run_id,task_id,kind,version,locator,sha256,producer,size_bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",params![art,run,t,kind,version,path.to_str(),sha,producer,body.len(),now()])?;
+        let mut f = fs::File::create_new(&path)?;
+        f.write_all(body.as_bytes())?;
+        self.one("SELECT * FROM artifacts WHERE artifact_id=?", [art])
+    }
+    pub fn contents(&self, art: &Value) -> Result<String> {
+        let path = Path::new(text(art, "locator")?);
+        let mut parts = vec!["artifacts", text(art, "runId")?, text(art, "taskId")?];
+        if let Some((_, dispatch)) = text(art, "producer")?.split_once(':') {
+            parts.push(dispatch)
+        }
+        let dir = directory(&self.home, &parts)?;
+        if path.parent() != Some(&dir) || dunce::canonicalize(path)? != path {
+            return Err(invalid("Unexpected artifact path"));
+        }
+        let bytes = fs::read(path)?;
+        if art["sha256"] != format!("{:x}", Sha256::digest(&bytes)) {
+            return Err(Failure(
+                "APPROVAL_MISMATCH",
+                "Artifact contents changed".into(),
+            ));
+        }
+        String::from_utf8(bytes).map_err(|_| invalid("Invalid artifact encoding"))
+    }
+    pub fn emit(&self, ctx: &Value, kind: &str, status: &str, mut payload: Value) -> Result<()> {
+        let run = text(ctx, "runId")?;
+        let event = id("evt");
+        let at = now();
+        redact(&mut payload, 0);
+        let frame = json!({"schemaVersion":CONTRACT["version"],"eventId":event,"runId":run,"taskId":ctx["taskId"],"dispatchId":ctx["dispatchId"],"sessionId":ctx["sessionId"],"eventType":kind,"source":"host","timestamp":at,"status":status,"durationMs":null,"artifactRef":payload["artifactRef"],"profileVersion":null,"model":null,"agentVersion":null,"usage":ctx["usage"],"payload":payload});
+        self.db.execute("INSERT INTO events(event_id,run_id,task_id,dispatch_id,session_id,event_type,source,status,payload_json,created_at) VALUES(?,?,?,?,?,?,'host',?,?,?)",params![event,run,ctx["taskId"].as_str(),ctx["dispatchId"].as_str(),ctx["sessionId"].as_str(),kind,status,payload.to_string(),at])?;
+        let path = directory(&self.home, &["logs", run])?.join("trace.jsonl");
+        if path.symlink_metadata().is_ok() && dunce::canonicalize(&path)? != path {
+            return Err(invalid("Unsafe trace path"));
+        }
+        fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)?
+            .write_all(format!("{frame}\n").as_bytes())?;
+        send(&json!({"jsonrpc":"2.0","method":"event","params":frame}))
+    }
+}
