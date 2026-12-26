@@ -14,6 +14,15 @@ let fixture: ReturnType<typeof createIsolatedFixtureCopy>;
 let workspace: string;
 let zimoHome: string;
 let client: HostClient;
+const rust = !!process.env.ZIMO_RUST_HOST;
+function localWorker(worker: "claude" | "codex", source: string) {
+  const binaryPath = path.join(zimoHome, "worker.cjs");
+  fs.writeFileSync(binaryPath, source);
+  fs.writeFileSync(path.join(zimoHome, "config.json"), JSON.stringify({ workers: {
+    agy: { enabled: false }, grok: { enabled: false }, codex: { enabled: false }, claude: { enabled: false },
+    [worker]: { binaryPath, preferAcp: false },
+  } }));
+}
 beforeEach(() => {
   fixture = createIsolatedFixtureCopy();
   workspace = fixture.workspaceDir;
@@ -61,8 +70,9 @@ describeEval("Negative Runner paths", { harness: zimoOfflineHarness }, test => {
   });
 
   test("propagates an actual failed worker result and trace", async ({ run }) => {
+    if (rust) localWorker("codex", "process.stdin.resume(); setTimeout(() => process.exit(7), 10)");
     const { output } = await run({
-      workspace, zimoHome, prompt: "Inspect math", failingWorkers: ["codex"], slowWorkers: { codex: 10 },
+      workspace, zimoHome, prompt: "Inspect math", mockWorkers: !rust, failingWorkers: ["codex"], slowWorkers: { codex: 10 },
       steps: [
         { toolCalls: [{ name: "create_task", arguments: { goal: "Inspect math", workspace } }] },
         ctx => ({ toolCalls: [{ name: "dispatch_task", arguments: {
@@ -73,7 +83,7 @@ describeEval("Negative Runner paths", { harness: zimoOfflineHarness }, test => {
       ],
     });
     expect(output.dispatches[0]).toMatchObject({
-      status: "FAILED", errorMessage: expect.stringContaining("mock_codex_failed_for_eval"),
+      status: "FAILED", errorMessage: expect.stringContaining(rust ? "CLI exited with code 7" : "mock_codex_failed_for_eval"),
     });
     expect(output.traceSummary?.perWorker["codex"]).toMatchObject({ failedCount: 1, succeededCount: 0 });
   });
@@ -98,6 +108,25 @@ for (const scenario of ["stale", "consumed"]) {
 
 for (const cancel of [true, false]) {
   it(`reaps a real Node process on ${cancel ? "cancel_task" : "timeout"}`, async () => {
+    if (rust) {
+      localWorker("claude", "process.stdin.resume(); setInterval(() => {}, 1000)");
+      client = new HostClient({ zimoHome, allowedWorkspaces: [workspace] });
+      expect((await client.hostInfo()).hostImpl).toBe("rust");
+      const { taskId } = await client.createTask({ goal: "Wait", workspace });
+      const { dispatchId } = await client.dispatchTask({
+        taskId, workspace, worker: "claude", role: "reviewer", mode: "read-only",
+        idempotencyKey: taskId, prompt: "Wait", timeoutMs: cancel ? 10_000 : 400,
+      });
+      const pid = (await client.queryTask({ taskId })).executions[0]!.pid!;
+      expect(pid).toBeGreaterThan(0);
+      expect(isProcessAlive(pid)).toBe(true);
+      if (cancel) expect(await client.cancelTask({ taskId, dispatchId, gracePeriodMs: 100 })).toMatchObject({ status: "CANCELLED" });
+      const result = await client.waitForDispatch(dispatchId);
+      expect(result.status).toBe(cancel ? "CANCELLED" : "FAILED");
+      expect(result.outcome).toBe(cancel ? "cancelled" : "timeout");
+      await expect.poll(() => isProcessAlive(pid), { timeout: 500, interval: 25 }).toBe(false);
+      return;
+    }
     const runner = new NativeCliRunner();
     const adapter = new MockWorkerAdapter({ name: "claude", transport: "native-cli" });
     let pid = 0;

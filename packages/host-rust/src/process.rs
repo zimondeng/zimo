@@ -346,7 +346,10 @@ pub fn start(
         }
         out.duration_ms = start.elapsed().as_millis() as u64;
         if out.code != Some(0) && out.error.is_none() && !out.cancelled {
-            out.error = Some("Worker exited unsuccessfully".into())
+            out.error = Some(match out.code {
+                Some(code) => format!("CLI exited with code {code}"),
+                None => "CLI terminated without an exit code".into(),
+            })
         }
         if out.output.is_empty() && out.status() == "SUCCEEDED" {
             out.error = Some("Worker returned no structured result".into())

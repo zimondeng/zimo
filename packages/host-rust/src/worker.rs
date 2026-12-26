@@ -539,7 +539,21 @@ impl Host {
         let output = self.artifact(&ctx, "output", 1, "output.txt", &result.output, &producer)?;
         let out = text(&output, "artifactId")?.to_owned();
         artifacts.push(output);
-        self.db.execute("UPDATE executions SET status=?,exit_code=?,outcome=?,output_artifact_id=?,usage_json=?,ended_at=?,error_message=? WHERE dispatch_id=?",params![status,result.code,if status=="SUCCEEDED"{"completed"}else{status},out,usage,at,result.error,dispatch])?;
+        let outcome = match status {
+            "CANCELLED" => "cancelled",
+            "SUCCEEDED" if self.mock => "completed",
+            "SUCCEEDED" => "end_turn",
+            _ if result.error.as_deref() == Some("EXECUTION_TIMEOUT") => "timeout",
+            _ if result
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("Worker launch failed:")) =>
+            {
+                "launch_failed"
+            }
+            _ => "error",
+        };
+        self.db.execute("UPDATE executions SET status=?,exit_code=?,outcome=?,output_artifact_id=?,usage_json=?,ended_at=?,error_message=? WHERE dispatch_id=?",params![status,result.code,outcome,out,usage,at,result.error,dispatch])?;
         self.db.execute("UPDATE sessions SET status=?,native_session_id=coalesce(?,native_session_id),updated_at=?,last_used_at=? WHERE session_id=?",params![if status=="SUCCEEDED"{"ACTIVE"}else{"CLOSED"},result.session,at,at,session])?;
         self.db.execute("UPDATE tasks SET status=?,updated_at=?,version=version+1,stop_reason=? WHERE task_id=?",params![task_status,at,result.cancelled.then_some("explicit_cancel"),t])?;
         self.reconcile(text(&ctx, "runId")?)?;
