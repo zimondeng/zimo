@@ -1,5 +1,7 @@
 mod acceptance;
 mod memory;
+mod process;
+mod recovery;
 mod storage;
 mod tasks;
 mod worker;
@@ -63,7 +65,9 @@ fn send(frame: &Value) -> Result<()> {
 }
 
 struct Host {
-    pending: Vec<(Value, String)>,
+    pending: Option<(Value, process::Outcome)>,
+    active: HashMap<String, process::Active>,
+    config: Value,
     db: Connection,
     home: PathBuf,
     roots: Vec<PathBuf>,
@@ -103,9 +107,10 @@ impl Host {
             .ok_or_else(|| invalid("Missing Zimo home"))?;
         fs::create_dir_all(&home)?;
         let home = dunce::canonicalize(home)?;
-        let config = home.join("config.json");
-        if config.exists() {
-            let config: Value = serde_json::from_slice(&fs::read(config)?)?;
+        let config_path = home.join("config.json");
+        let mut config = json!({});
+        if config_path.exists() {
+            config = serde_json::from_slice(&fs::read(config_path)?)?;
             if !jsonschema::validator_for(&CONTRACT["config"])
                 .expect("generated config schema")
                 .is_valid(&config)
@@ -144,7 +149,9 @@ impl Host {
             privileged,
             mock,
             validators: HashMap::new(),
-            pending: Vec::new(),
+            pending: None,
+            active: HashMap::new(),
+            config,
         })
     }
 
@@ -196,9 +203,13 @@ impl Host {
                 json!({"protocolVersion":CONTRACT["version"],"hostImpl":"rust","zimoHome":self.home,"allowedWorkspaces":self.roots}),
             ),
             "list_workers" if self.mock => Ok(json!({"workers":CONTRACT["mocks"]})),
+            "list_workers" => Ok(self.workers()),
+            "cancel_task" => self.cancel(p),
+            "recovery_status" => self.recovery_status(),
             "create_task" => self.create_task(p),
             "query_task" => self.query_task(p),
-            "dispatch_task" => self.dispatch(p),
+            "dispatch_task" => self.dispatch(p, false),
+            "message_worker" => self.message(p),
             "read_result" => self.read_result(p),
             "complete_task" => self.complete(p),
             "request_approval" => self.request_approval(p),
@@ -233,13 +244,46 @@ impl Host {
 }
 fn main() -> Result<()> {
     let mut host = Host::open()?;
-    for line in io::stdin().lock().split(b'\n') {
-        let line = line?;
-        if !line.trim_ascii().is_empty() {
-            send(&host.frame(&line))?;
+    host.recover()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(32);
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().split(b'\n') {
+            if tx.send(line).is_err() {
+                break;
+            }
         }
-        while let Some((ctx, output)) = host.pending.pop() {
-            host.finish(ctx, output)?;
+    });
+    loop {
+        let next = if host.active.is_empty() {
+            rx.recv().ok()
+        } else {
+            match rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                Ok(line) => Some(line),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(Ok(vec![])),
+                Err(_) => None,
+            }
+        };
+        let closing = next.is_none();
+        if let Some(line) = next {
+            let line = line?;
+            if !line.trim_ascii().is_empty() {
+                send(&host.frame(&line))?
+            }
+        }
+        if let Some((ctx, result)) = host.pending.take() {
+            host.finish(ctx, result)?;
+        }
+        let ready: Vec<_> = host
+            .active
+            .iter()
+            .filter(|(_, a)| closing || a.handle.is_finished())
+            .map(|(d, _)| d.clone())
+            .collect();
+        for d in ready {
+            host.reap(&d, closing)?;
+        }
+        if closing {
+            break;
         }
     }
     Ok(())

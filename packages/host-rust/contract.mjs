@@ -6,14 +6,34 @@ import { CLI_ONLY_RPC_METHODS, RPC_METHOD_SCHEMAS, RPC_ERROR_NUMERIC_CODES, SCHE
 import { initializeHostSchema, HOST_SQLITE_PRAGMAS } from "../host/dist/db/schema.js";
 import { ALLOWED_MEMORY_SQL_TABLES } from "../host/dist/memory/sql-sandbox.js";
 import { createMockWorkerAdapters } from "../host/dist/adapters/mock-adapter.js";
+import { createDefaultWorkerAdapterList } from "../host/dist/adapters/registry.js";
+import { buildCodexNativeExecArgs } from "../host/dist/adapters/codex-adapter.js";
+import { buildClaudeNativeArgs } from "../host/dist/adapters/claude-adapter.js";
+import { buildAgyNativeArgs } from "../host/dist/adapters/agy-adapter.js";
+import { buildGrokNativeArgs } from "../host/dist/adapters/grok-adapter.js";
 
 const out = process.argv[2];
 const { z } = createRequire(new URL("../protocol/package.json", import.meta.url))("zod");
+// Keep CLI flags and permission modes identical to the adapter definitions.
+const builders = { codex: req => buildCodexNativeExecArgs(req, "$last"), claude: buildClaudeNativeArgs,
+  agy: buildAgyNativeArgs, grok: buildGrokNativeArgs };
+const native = {};
+for (const { name, defaultRoles } of createDefaultWorkerAdapterList()) {
+  const args = {};
+  for (const mode of ["read-only", "workspace-write"]) {
+    args[mode] = Array.from({ length: 8 }, (_, mask) => builders[name]({
+      mode, workspace: "$workspace", prompt: "$prompt",
+      target: { model: mask & 1 ? "$model" : undefined, effort: mask & 2 ? "$effort" : undefined },
+      nativeSessionId: mask & 4 ? "$session" : undefined,
+    }));
+  }
+  native[name] = { args, roles: defaultRoles };
+}
 const params = Object.fromEntries(Object.entries(RPC_METHOD_SCHEMAS).map(([method, rule]) =>
   [method, z.toJSONSchema(rule.params, { io: "input" })]));
 writeFileSync(join(out, "contract.json"), JSON.stringify({
   version: SCHEMA_VERSION, privileged: CLI_ONLY_RPC_METHODS, errors: RPC_ERROR_NUMERIC_CODES,
-  tables: ALLOWED_MEMORY_SQL_TABLES, params,
+  tables: ALLOWED_MEMORY_SQL_TABLES, params, native,
   config: z.toJSONSchema(ZimoConfigSchema, { io: "input" }),
   mocks: await Promise.all(createMockWorkerAdapters().map(adapter => adapter.probe())),
 }));

@@ -153,7 +153,7 @@ class TestStdioClient {
   }
 
   async close(): Promise<number | null> {
-    if (this.child.exitCode !== null) {
+    if (this.child.exitCode !== null || this.child.signalCode !== null) {
       return this.child.exitCode;
     }
     this.child.stdin.end();
@@ -482,6 +482,125 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     }
     expect(await client.call("memory_query_sql", { schemaVersion, sql: "SELECT ? AS key FROM tasks", params: ["abc"] }))
       .toMatchObject({ rows: [{ key: "abc" }] });
+  });
+
+  it.runIf(rustHost)("keeps sessions scoped and blocks new attempts at the budget limit", async () => {
+    const { zimoHome, workspace } = createDirs();
+    const host = new TestStdioClient(["--zimo-home", zimoHome, "--allowed-workspace", workspace, "--mock-workers"]);
+    clients.push(host);
+    const schemaVersion = SCHEMA_VERSION;
+    const create = async () => RPC_METHOD_SCHEMAS.create_task.result.parse(
+      await host.call("create_task", { schemaVersion, workspace, goal: "test", budget: { maxAttempts: 2 } }),
+    );
+    const { taskId } = await create();
+    const request = { schemaVersion, taskId, workspace, worker: "codex", role: "developer",
+      mode: "read-only", idempotencyKey: "d1", prompt: "test", target: { model: "m", effort: "high" } };
+    const first = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(await host.call("dispatch_task", request));
+    await host.waitForEvent(e => e.dispatchId === first.dispatchId && e.eventType === "worker.finished");
+    const msg = { schemaVersion, taskId, sessionId: first.sessionId, prompt: "again", idempotencyKey: "m2" };
+    expect(await host.callRaw("message_worker", { ...msg, taskId: (await create()).taskId })).toHaveProperty("error");
+    expect(await host.callRaw("message_worker", { ...msg, mode: "workspace-write" })).toHaveProperty("error");
+    expect(await host.callRaw("dispatch_task", { ...request, target: { model: "other" } }))
+      .toMatchObject({ error: { data: { errorCode: "DUPLICATE_DISPATCH" } } });
+    const next = RPC_METHOD_SCHEMAS.message_worker.result.parse(await host.call("message_worker", msg));
+    expect(next.sessionId).toBe(first.sessionId);
+    await host.waitForEvent(e => e.dispatchId === next.dispatchId && e.eventType === "worker.finished");
+    expect(await host.call("message_worker", msg)).toMatchObject({ idempotentHit: true, dispatchId: next.dispatchId });
+    expect(await host.callRaw("dispatch_task", { ...request, idempotencyKey: "d3" }))
+      .toMatchObject({ error: { data: { errorCode: "INVALID_STATE_TRANSITION" } } });
+    expect(RPC_METHOD_SCHEMAS.query_task.result.parse(await host.call("query_task", { schemaVersion, taskId })))
+      .toMatchObject({ task: { status: "BLOCKED" }, sessions: [{ reuseCount: 1 }], budgetUsage: { attempts: 2, knownCostUsd: null } });
+  });
+
+  it.runIf(rustHost)("drains both pipes, supervises a process tree and keeps RPC responsive", async () => {
+    const { rootDir, zimoHome, workspace } = createDirs();
+    const binaryPath = path.join(rootDir, "worker.mjs");
+    fs.mkdirSync(zimoHome);
+    fs.writeFileSync(path.join(zimoHome, "config.json"), JSON.stringify({
+      allowedWorkspaces: [workspace], workers: { codex: { binaryPath, preferAcp: false } },
+    }));
+    fs.writeFileSync(binaryPath, `
+      import { spawn } from "node:child_process";
+      import { writeFileSync } from "node:fs";
+      import assert from "node:assert/strict";
+      assert.equal(process.argv[2], "exec");
+      assert.equal(process.argv[process.argv.indexOf("-s") + 1], "read-only");
+      let prompt = "";
+      for await (const chunk of process.stdin) prompt += chunk;
+      if (prompt === "ok") {
+        process.stderr.write("x".repeat(256 * 1024));
+        console.log(JSON.stringify({ type: "thread.started", thread_id: "session-1" }));
+        console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "完成" } }));
+        console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 22, output_tokens: 3 } }));
+      } else if (prompt === "fail") {
+        process.exitCode = 7;
+      } else {
+        const child = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"]);
+        writeFileSync(prompt + ".pid", String(child.pid));
+        setInterval(()=>{}, 1000);
+      }
+    `);
+    const client = new TestStdioClient(["--zimo-home", zimoHome]);
+    clients.push(client);
+    const schemaVersion = SCHEMA_VERSION;
+    const dispatch = async (prompt: string) => {
+      const { taskId } = RPC_METHOD_SCHEMAS.create_task.result.parse(
+        await client.call("create_task", { schemaVersion, workspace, goal: prompt }),
+      );
+      return RPC_METHOD_SCHEMAS.dispatch_task.result.parse(await client.call("dispatch_task", {
+        schemaVersion, taskId, workspace, prompt, worker: "codex", role: "developer",
+        mode: "read-only", idempotencyKey: prompt, timeoutMs: prompt === "slow" ? 500 : 10000,
+      }));
+    };
+    const result = async (dispatchId: string) => {
+      await client.waitForEvent(e => e.eventType === "worker.finished" && e.dispatchId === dispatchId);
+      return RPC_METHOD_SCHEMAS.read_result.result.parse(await client.call("read_result", { schemaVersion, dispatchId }));
+    };
+    const { taskId, dispatchId } = await dispatch("cancel");
+    const pidFile = path.join(workspace, "cancel.pid");
+    await expect.poll(() => fs.existsSync(pidFile)).toBe(true);
+    const pid = Number(fs.readFileSync(pidFile, "utf8"));
+    expect(await result((await dispatch("ok")).dispatchId)).toMatchObject({
+      status: "SUCCEEDED", outputText: "完成", nativeSessionId: "session-1",
+      usage: { inputTokens: 22, outputTokens: 3, source: "worker_cli" },
+      stderrRef: { sizeBytes: 262144 },
+    });
+    expect(await client.call("cancel_task", { schemaVersion, taskId, dispatchId, gracePeriodMs: 0 }))
+      .toMatchObject({ cancelled: true, taskStatus: "CANCELLED" });
+    expect(await result(dispatchId)).toMatchObject({ status: "CANCELLED" });
+    await expect.poll(() => {
+      try { process.kill(pid, 0); return true; } catch { return false; }
+    }).toBe(false);
+    expect(await result((await dispatch("fail")).dispatchId)).toMatchObject({ status: "FAILED", exitCode: 7 });
+    expect(await result((await dispatch("slow")).dispatchId)).toMatchObject({ status: "FAILED", errorMessage: "EXECUTION_TIMEOUT" });
+    const crash = await dispatch("crash");
+    const crashFile = path.join(workspace, "crash.pid");
+    await expect.poll(() => fs.existsSync(crashFile)).toBe(true);
+    const observer = new TestStdioClient(["--zimo-home", zimoHome]);
+    clients.push(observer);
+    const recovery = async (host: TestStdioClient) => RPC_METHOD_SCHEMAS.recovery_status.result.parse(
+      await host.call("recovery_status", { schemaVersion }),
+    );
+    expect(await recovery(observer)).toMatchObject({ liveExternalCount: 1, unknownExecutions: [] });
+    expect(await observer.callRaw("cancel_task", { schemaVersion, taskId: crash.taskId }))
+      .toMatchObject({ error: { data: { errorCode: "UNSUPPORTED_CAPABILITY" } } });
+    if (process.platform === "win32") {
+      const childPid = Number(fs.readFileSync(crashFile, "utf8"));
+      const exited = new Promise(resolve => client.child.once("exit", resolve));
+      client.child.kill();
+      await exited;
+      await expect.poll(() => {
+        try { process.kill(childPid, 0); return true; } catch { return false; }
+      }).toBe(false);
+      const restarted = new TestStdioClient(["--zimo-home", zimoHome]);
+      clients.push(restarted);
+      expect(await recovery(restarted)).toMatchObject({
+        liveExternalCount: 0, unknownExecutions: [{ dispatchId: crash.dispatchId, status: "UNKNOWN" }],
+      });
+    } else {
+      await client.close();
+      expect(await recovery(observer)).toMatchObject({ liveExternalCount: 0 });
+    }
   });
 
   it("returns INVALID_PARAMS on malformed params and handles missing real registry gracefully without --mock-workers", async () => {

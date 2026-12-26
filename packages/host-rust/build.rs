@@ -6,7 +6,7 @@ fn main() {
         "../protocol/dist",
         "../host/dist/db",
         "../host/dist/memory/sql-sandbox.js",
-        "../host/dist/adapters/mock-adapter.js",
+        "../host/dist/adapters",
     ] {
         println!("cargo:rerun-if-changed={path}");
     }

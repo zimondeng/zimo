@@ -15,6 +15,29 @@ pub fn state() -> Failure {
 }
 
 impl Host {
+    pub fn budget(&self, task: &Value) -> Result<Value> {
+        let mut limits = json!({"maxAttempts":12,"maxConsecutiveNoProgress":4});
+        if let Some(opts) = task["budget"].as_object() {
+            limits.as_object_mut().unwrap().extend(opts.clone());
+        }
+        let t = text(task, "taskId")?;
+        let mut usage=self.one("SELECT count(*) attempts,coalesce(sum(max(0,round((julianday(ended_at)-julianday(started_at))*86400000))),0) active_duration_ms,sum(json_extract(usage_json,'$.costUsd')) known_cost_usd,count(json_extract(usage_json,'$.costUsd')) executions_with_cost FROM executions WHERE task_id=?",[t])?;
+        let mut stalled = 0;
+        let mut last = None;
+        for e in self.rows("SELECT e.status,e.mode,a.sha256 FROM executions e LEFT JOIN artifacts a ON a.artifact_id=e.output_artifact_id WHERE e.task_id=? AND e.ended_at IS NOT NULL ORDER BY e.attempt DESC",[t])?{
+            if matches!(e["status"].as_str(),Some("FAILED"|"UNKNOWN")){stalled+=1;last=None;continue}
+            if e["status"]!="SUCCEEDED"||e["mode"]!="workspace-write"||e["sha256"].is_null(){break}
+            if let Some(hash)=&last{
+                if hash!=&e["sha256"]{break}
+                stalled+=1;
+            }
+            last=Some(e["sha256"].clone());
+        }
+        usage["consecutiveNoProgress"] = json!(stalled);
+        usage["limits"] = limits;
+        Ok(usage)
+    }
+
     pub fn idle(&self, t: &str) -> Result<()> {
         if self.db.query_row("SELECT EXISTS(SELECT 1 FROM executions WHERE task_id=? AND status IN ('STARTING','RUNNING','QUEUED'))",[t],|r|r.get::<_,bool>(0))?{
             return Err(Failure("TASK_ALREADY_RUNNING","Execution still active".into()))
@@ -96,12 +119,13 @@ impl Host {
             if task.is_null() {
                 return Ok(out);
             }
+            out["budgetUsage"] = self.budget(&task)?;
             out["task"] = task;
             out["executions"] = json!(self.rows(
                 "SELECT * FROM executions WHERE task_id=? ORDER BY attempt",
                 [t]
             )?);
-            out["sessions"]=json!(self.rows("SELECT session_id,worker,role,target_json,mode,model,status,reuse_count,last_used_at,(status='ACTIVE' AND native_session_id IS NOT NULL AND transport='mock') resumable FROM sessions WHERE task_id=? ORDER BY updated_at DESC",[t])?);
+            out["sessions"]=json!(self.rows("SELECT session_id,worker,role,target_json,mode,model,status,reuse_count,last_used_at,(status='ACTIVE' AND native_session_id IS NOT NULL AND transport IN ('mock','native-cli')) resumable FROM sessions WHERE task_id=? ORDER BY updated_at DESC",[t])?);
             out["approvals"] = json!(self.rows(
                 "SELECT * FROM approvals WHERE task_id=? ORDER BY plan_version",
                 [t]

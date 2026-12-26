@@ -76,7 +76,7 @@ pub fn safe(name: &str) -> Result<&str> {
     }
     Ok(name)
 }
-fn directory(home: &Path, parts: &[&str]) -> Result<PathBuf> {
+pub fn directory(home: &Path, parts: &[&str]) -> Result<PathBuf> {
     let mut path = home.to_owned();
     for part in parts {
         path.push(safe(part)?);

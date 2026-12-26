@@ -7,12 +7,104 @@ fn unavailable() -> Value {
 }
 
 impl Host {
-    pub fn dispatch(&mut self, p: &Value) -> Result<Value> {
-        let prompt = p["prompt"]
+    fn prompt(&self, p: &Value, task: &Value, reused: bool) -> Result<String> {
+        if reused && let Some(delta) = p["deltaPrompt"].as_str() {
+            return Ok(delta.into());
+        }
+        let h = &p["handoff"];
+        let original = task["originalPrompt"]
             .as_str()
-            .or(p["handoff"]["goal"].as_str())
-            .or(p["deltaPrompt"].as_str())
-            .ok_or_else(|| invalid("Missing prompt"))?;
+            .unwrap_or(text(task, "goal")?);
+        if h.is_null() {
+            if let Some(s) = p["prompt"].as_str() {
+                return Ok(s.into());
+            }
+            let plan = self.one(
+                "SELECT * FROM artifacts WHERE task_id=? AND kind='plan' AND version=?",
+                params![text(task, "taskId")?, task["planVersion"].as_i64()],
+            )?;
+            let summary = if plan.is_null() {
+                String::new()
+            } else {
+                self.contents(&plan)?.chars().take(800).collect()
+            };
+            return Ok(format!(
+                "{original}\nFrozen planVersion={} {summary}\n{}",
+                task["planVersion"],
+                text(p, "deltaPrompt")?
+            ));
+        }
+        let mut sections = vec![];
+        if let Some(s) = p["prompt"].as_str()
+            && p["prompt"] != h["goal"]
+        {
+            sections.push(s.trim().into())
+        }
+        sections.push(format!("Goal:\n{}", text(h, "goal")?));
+        if let Some(v) = h.get("planVersion") {
+            sections.push(format!("Plan Version: v{v}"))
+        }
+        if let Some(s) = h["planSummary"].as_str()
+            && h["planSummary"] != h["context"]
+        {
+            sections.push(format!("Plan Summary:\n{s}"))
+        }
+        for (key, label) in [
+            ("constraints", "Constraints"),
+            ("acceptanceCriteria", "Acceptance Criteria"),
+            ("artifactRefs", "Referenced Artifacts"),
+        ] {
+            if let Some(items) = h[key].as_array()
+                && !items.is_empty()
+            {
+                sections.push(format!(
+                    "{label}:\n- {}",
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n- ")
+                ));
+            }
+        }
+        if let Some(s) = h["context"].as_str() {
+            sections.push(format!("Context:\n{s}"))
+        }
+        let full = sections.join("\n\n");
+        Ok(if full.contains(original) {
+            full
+        } else {
+            format!("Original User Request (verbatim):\n{original}\n\n{full}")
+        })
+    }
+
+    pub fn message(&mut self, p: &Value) -> Result<Value> {
+        let session = self.one(
+            "SELECT * FROM sessions WHERE task_id=? AND session_id=?",
+            params![text(p, "taskId")?, text(p, "sessionId")?],
+        )?;
+        if session.is_null()
+            || session["nativeSessionId"].is_null()
+            || p.get("mode").is_some_and(|m| m != &session["mode"])
+        {
+            return Err(unsupported("Incompatible session scope"));
+        }
+        let mut req = json!({"taskId":p["taskId"],"workspace":session["workspace"],"worker":session["worker"],"role":session["role"],"mode":session["mode"],"prompt":p["prompt"],"idempotencyKey":p["idempotencyKey"],"preferredSessionId":p["sessionId"],"sessionPolicy":"require_resume"});
+        for k in ["approvalId", "planVersion", "timeoutMs"] {
+            if let Some(v) = p.get(k) {
+                req[k] = v.clone()
+            }
+        }
+        if let Some(target) = session.get("target") {
+            req["target"] = target.clone()
+        }
+        self.dispatch(&req, true)
+    }
+
+    pub fn dispatch(&mut self, p: &Value, message: bool) -> Result<Value> {
+        if p["prompt"].is_null() && p["handoff"].is_null() && p["deltaPrompt"].is_null() {
+            return Err(invalid("Missing prompt"));
+        }
         let t = text(p, "taskId")?;
         let worker = text(p, "worker")?;
         let role = text(p, "role")?;
@@ -24,12 +116,14 @@ impl Host {
         if !ws.starts_with(self.workspace(text(&task, "workspace")?)?) {
             return Err(mismatch());
         }
-        let existing = self.one("SELECT * FROM executions WHERE idempotency_key=?", [key])?;
+        let existing = self.one("SELECT e.*,s.target_json,s.native_session_id FROM executions e LEFT JOIN sessions s USING(session_id) WHERE e.idempotency_key=?", [key])?;
         if !existing.is_null() {
             if ["taskId", "worker", "role", "mode"]
                 .iter()
                 .any(|&k| p[k] != existing[k])
                 || existing["workspace"] != json!(ws)
+                || existing["target"] != p["target"]
+                || (message && existing["sessionId"] != p["preferredSessionId"])
             {
                 return Err(Failure(
                     "DUPLICATE_DISPATCH",
@@ -37,7 +131,7 @@ impl Host {
                 ));
             }
             return Ok(
-                json!({"dispatchId":existing["dispatchId"],"taskId":t,"sessionId":existing["sessionId"],"attempt":existing["attempt"],"worker":worker,"status":existing["status"],"idempotentHit":true,"startedAt":existing["startedAt"]}),
+                json!({"dispatchId":existing["dispatchId"],"taskId":t,"sessionId":existing["sessionId"],"attempt":existing["attempt"],"worker":worker,"status":existing["status"],"nativeSessionId":existing["nativeSessionId"],"sessionReused":existing["sessionReused"]==true,"idempotentHit":true,"startedAt":existing["startedAt"]}),
             );
         }
         self.idle(t)?;
@@ -74,11 +168,8 @@ impl Host {
         if !matches!(task["status"].as_str(), Some("READY" | "REVIEW")) {
             return Err(state());
         }
-        if !self.mock
-            || p["useWorktree"] == true
-            || p["sessionPolicy"] == "require_resume"
+        if p["useWorktree"] == true
             || !p["dependsOn"].is_null()
-            || !task["budget"].is_null()
             || !self
                 .one("SELECT 1 FROM task_worktrees WHERE task_id=?", [t])?
                 .is_null()
@@ -86,9 +177,53 @@ impl Host {
             return Err(unsupported("Unsupported dispatch configuration"));
         }
         if mode == "workspace-write" {
+            if p["useWorktree"] != false && ws.ancestors().any(|dir| dir.join(".git").exists()) {
+                return Err(unsupported("Managed Git worktree required"));
+            }
             for rec in self.rows("SELECT workspace FROM executions WHERE mode='workspace-write' AND status IN ('STARTING','RUNNING')",[])?{
                 let other=Path::new(text(&rec,"workspace")?);
                 if ws.starts_with(other)||other.starts_with(&ws){return Err(Failure("WORKSPACE_WRITE_CONFLICT","Workspace already has a writer".into()))}
+            }
+        }
+        if self.db.query_row(
+            "SELECT count(*) FROM executions WHERE status IN ('STARTING','RUNNING')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? >= 8
+        {
+            return Err(Failure(
+                "TASK_ALREADY_RUNNING",
+                "Host concurrency limit reached".into(),
+            ));
+        }
+        let usage = self.budget(&task)?;
+        for (used, limit, reason) in [
+            ("attempts", "maxAttempts", "budget_exceeded:max_attempts"),
+            (
+                "activeDurationMs",
+                "maxDurationMs",
+                "budget_exceeded:max_duration_ms",
+            ),
+            ("knownCostUsd", "maxCostUsd", "budget_exceeded:max_cost_usd"),
+            (
+                "consecutiveNoProgress",
+                "maxConsecutiveNoProgress",
+                "no_progress",
+            ),
+        ] {
+            if let (Some(n), Some(max)) = (usage[used].as_f64(), usage["limits"][limit].as_f64())
+                && n >= max
+            {
+                self.db.execute("UPDATE tasks SET status='BLOCKED',version=version+1,updated_at=?,stop_reason=? WHERE task_id=?",params![now(),reason,t])?;
+                self.reconcile(text(&task, "runId")?)?;
+                tx.commit()?;
+                self.emit(
+                    &task,
+                    "error",
+                    "BLOCKED",
+                    json!({"reason":reason,"budgetUsage":usage}),
+                )?;
+                return Err(Failure("INVALID_STATE_TRANSITION", reason.into()));
             }
         }
         let attempt: i64 = self.db.query_row(
@@ -96,9 +231,58 @@ impl Host {
             [t],
             |r| r.get(0),
         )?;
-        let (dispatch, session, at) = (id("disp"), id("sess"), now());
-        self.db.execute("INSERT INTO sessions(session_id,task_id,worker,status,created_at,updated_at,workspace,role,mode,transport,last_used_at) VALUES(?,?,?,'ACTIVE',?,?,?,?,?,'mock',?)",params![session,t,worker,at,at,ws.to_str(),role,mode,at])?;
-        self.db.execute("INSERT INTO executions(dispatch_id,task_id,session_id,attempt,worker,transport,role,mode,plan_version,approval_id,idempotency_key,host_pid,workspace,status,started_at,session_reused) VALUES(?,?,?,?,?,'mock',?,?,?,?,?,?,?,'RUNNING',?,0)",params![dispatch,t,session,attempt,worker,role,mode,version,approval,key,std::process::id(),ws.to_str(),at])?;
+        let (dispatch, at) = (id("disp"), now());
+        let transport = if self.mock { "mock" } else { "native-cli" };
+        let model = p["target"]["model"]
+            .as_str()
+            .or(self.config["workers"][worker]["defaultModel"].as_str());
+        let forced = p["sessionPolicy"] == "force_new"
+            || (p["sessionPolicy"] != "require_resume"
+                && env::var("ZIMO_SESSION_AFFINITY").as_deref() == Ok("off"));
+        let prior = if !forced && (self.mock || message) {
+            self.rows("SELECT * FROM sessions WHERE task_id=?1 AND worker=?2 AND role=?3 AND mode=?4 AND workspace=?5 AND transport=?6 AND model IS ?7 AND status='ACTIVE' AND native_session_id IS NOT NULL AND (?8 IS NULL OR session_id=?8) ORDER BY last_used_at DESC",
+                params![t,worker,role,mode,ws.to_str(),transport,model,p["preferredSessionId"].as_str()])?.into_iter().find(|s|s["target"]==p["target"])
+        } else {
+            None
+        };
+        let reused = prior.is_some();
+        if !reused && p["sessionPolicy"] == "require_resume" {
+            return Err(unsupported("No compatible session"));
+        }
+        let reason = if message {
+            "explicit_message"
+        } else if reused {
+            "affinity_match"
+        } else if forced {
+            "force_new"
+        } else if !self.mock {
+            "resume_unsupported"
+        } else {
+            "no_session"
+        };
+        let prior = prior.unwrap_or_default();
+        let session = prior["sessionId"]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| id("sess"));
+        let assembled = self.prompt(p, &task, reused)?;
+        let prompt = assembled.as_str();
+        let ctx = json!({"sessionReused":reused,"sessionReuseReason":reason,"nativeSessionId":prior["nativeSessionId"],"runId":task["runId"],"taskId":t,"dispatchId":dispatch,"sessionId":session,"worker":worker,"role":role,"workspace":ws,"mode":mode,"attempt":attempt,"startedAt":at,"status":"RUNNING","idempotentHit":false,"transport":transport});
+        let cmd = if self.mock {
+            None
+        } else {
+            Some(self.command(p, &ctx, prompt)?)
+        };
+        if reused {
+            self.db.execute("UPDATE sessions SET reuse_count=reuse_count+1,last_used_at=?,updated_at=? WHERE session_id=?",params![at,at,session])?;
+        } else {
+            let target = p.get("target").map(|target| match target.get("effort") {
+                Some(effort) => format!(r#"{{"model":{},"effort":{}}}"#, target["model"], effort),
+                None => target.to_string(),
+            });
+            self.db.execute("INSERT INTO sessions(session_id,task_id,worker,status,created_at,updated_at,workspace,role,mode,transport,last_used_at,target_json,model) VALUES(?,?,?,'ACTIVE',?,?,?,?,?,?,?,?,?)",params![session,t,worker,at,at,ws.to_str(),role,mode,transport,at,target,model])?;
+        }
+        self.db.execute("INSERT INTO executions(dispatch_id,task_id,session_id,attempt,worker,transport,role,mode,plan_version,approval_id,idempotency_key,host_pid,workspace,status,started_at,session_reused,session_reuse_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'RUNNING',?,?,?)",params![dispatch,t,session,attempt,worker,transport,role,mode,version,approval,key,std::process::id(),ws.to_str(),at,reused,reason])?;
         self.db.execute(
             "UPDATE approvals SET status='CONSUMED' WHERE approval_id=?",
             [approval],
@@ -107,76 +291,183 @@ impl Host {
             "UPDATE tasks SET status='RUNNING',version=version+1,updated_at=? WHERE task_id=?",
             params![at, t],
         )?;
-        let ctx = json!({"runId":task["runId"],"taskId":t,"dispatchId":dispatch,"sessionId":session,"worker":worker,"role":role,"workspace":ws,"mode":mode,"attempt":attempt,"startedAt":at,"status":"RUNNING","idempotentHit":false});
         self.remember(
             &ctx,
-            "dispatch.prompt",
+            if message {
+                "worker.message"
+            } else {
+                "dispatch.prompt"
+            },
             &dispatch,
             role,
             prompt,
             json!({"mode":mode}),
         )?;
         tx.commit()?;
+        if let Some(cmd) = cmd {
+            let ms = p["timeoutMs"]
+                .as_u64()
+                .or(self.config["defaults"]["timeoutMs"].as_u64())
+                .unwrap_or(600000);
+            let input = if matches!(worker, "codex" | "claude") {
+                prompt.to_owned()
+            } else {
+                String::new()
+            };
+            match process::start(
+                cmd,
+                ctx.clone(),
+                input,
+                std::time::Duration::from_millis(ms),
+            ) {
+                Ok((pid, active)) => {
+                    self.active.insert(dispatch.clone(), active);
+                    self.db.execute(
+                        "UPDATE executions SET pid=? WHERE dispatch_id=?",
+                        params![pid, dispatch],
+                    )?;
+                }
+                Err(e) => {
+                    self.pending = Some((
+                        ctx.clone(),
+                        process::Outcome {
+                            error: Some(format!("Worker launch failed: {:?}", e.kind())),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+        } else {
+            let output = format!(
+                "[mock:{worker}] completed {role} task for prompt: {}",
+                prompt.chars().take(120).collect::<String>()
+            );
+            self.pending = Some((
+                ctx.clone(),
+                process::Outcome {
+                    stdout: output.clone(),
+                    output,
+                    session: Some(
+                        prior["nativeSessionId"]
+                            .as_str()
+                            .map(String::from)
+                            .unwrap_or_else(|| id("mock")),
+                    ),
+                    code: Some(0),
+                    ..Default::default()
+                },
+            ));
+        }
         self.emit(
             &ctx,
             "worker.started",
             "RUNNING",
-            json!({"worker":worker,"role":role,"mode":mode,"transport":"mock"}),
+            json!({"worker":worker,"role":role,"mode":mode,"transport":transport}),
         )?;
-        let output = format!(
-            "[mock:{worker}] completed {role} task for prompt: {}",
-            prompt.chars().take(120).collect::<String>()
-        );
-        self.pending.push((ctx.clone(), output));
         Ok(ctx)
     }
-    pub fn finish(&self, mut ctx: Value, output: String) -> Result<()> {
+
+    pub fn reap(&mut self, d: &str, kill: bool) -> Result<bool> {
+        let a = self
+            .active
+            .remove(d)
+            .ok_or_else(|| invalid("No local worker"))?;
+        if kill {
+            let _ = a.cancel.send(());
+        }
+        let result = a.handle.join().unwrap_or_else(|_| process::Outcome {
+            error: Some("Worker supervisor failed".into()),
+            ..Default::default()
+        });
+        let cancelled = result.cancelled;
+        self.finish(a.ctx, result)?;
+        Ok(cancelled)
+    }
+    pub fn cancel(&mut self, p: &Value) -> Result<Value> {
+        let t = text(p, "taskId")?;
+        let task = self.task(t)?;
+        let d = p["dispatchId"].as_str();
+        let exec=self.one("SELECT * FROM executions WHERE task_id=?1 AND (?2 IS NULL OR dispatch_id=?2) ORDER BY attempt DESC LIMIT 1",params![t,d])?;
+        if exec.is_null() && d.is_some() {
+            return Err(invalid("Unknown dispatch for task"));
+        }
+        let mut cancelled = false;
+        let mut forced = false;
+        if matches!(
+            exec["status"].as_str(),
+            Some("STARTING" | "RUNNING" | "QUEUED")
+        ) {
+            let key = text(&exec, "dispatchId")?;
+            if !self.active.contains_key(key) {
+                return Err(unsupported("Execution owned by another Host"));
+            }
+            forced = self.reap(key, true)?;
+            cancelled = forced;
+        } else if d.is_none()
+            && !matches!(
+                task["status"].as_str(),
+                Some("DONE" | "CANCELLED" | "FAILED")
+            )
+        {
+            let tx = self.begin()?;
+            self.idle(t)?;
+            cancelled=self.db.execute("UPDATE tasks SET status='CANCELLED',updated_at=?,stop_reason='explicit_cancel',version=version+1 WHERE task_id=? AND version=?",params![now(),t,task["version"].as_i64()])?==1;
+            self.reconcile(text(&task, "runId")?)?;
+            tx.commit()?;
+        }
+        let status = self.task(t)?["status"].clone();
+        Ok(
+            json!({"taskId":t,"dispatchId":exec["dispatchId"],"status":status,"taskStatus":status,"cancelled":cancelled,"forcedKill":forced}),
+        )
+    }
+
+    pub fn finish(&self, mut ctx: Value, result: process::Outcome) -> Result<()> {
         let tx = self.begin()?;
         let t = text(&ctx, "taskId")?;
         let worker = text(&ctx, "worker")?;
         let dispatch = text(&ctx, "dispatchId")?;
         let session = text(&ctx, "sessionId")?;
         let producer = format!("{worker}:{dispatch}");
-        let usage = unavailable();
+        let status = result.status();
+        let task_status = match status {
+            "SUCCEEDED" if ctx["mode"] == "workspace-write" => "REVIEW",
+            "SUCCEEDED" => "READY",
+            other => other,
+        };
+        let usage = if result.usage.is_null() {
+            unavailable()
+        } else {
+            result.usage
+        };
         let at = now();
         let mut artifacts = vec![];
         for (kind, file, body) in [
-            ("stdout", "stdout.log", output.as_str()),
-            ("stderr", "stderr.log", ""),
-            ("output", "output.txt", output.as_str()),
+            ("stdout", "stdout.log", result.stdout.as_str()),
+            ("stderr", "stderr.log", result.stderr.as_str()),
+            ("output", "output.txt", result.output.as_str()),
         ] {
             artifacts.push(self.artifact(&ctx, kind, 1, file, body, &producer)?);
         }
         let out = text(&artifacts[2], "artifactId")?;
-        self.db.execute("UPDATE executions SET status='SUCCEEDED',exit_code=0,outcome='completed',output_artifact_id=?,usage_json=?,ended_at=? WHERE dispatch_id=?",params![out,usage,at,dispatch])?;
-        self.db.execute("UPDATE sessions SET native_session_id=?,updated_at=?,last_used_at=? WHERE session_id=?",params![id("mock"),at,at,session])?;
-        self.db.execute(
-            "UPDATE tasks SET status=?,updated_at=?,version=version+1 WHERE task_id=?",
-            params![
-                if ctx["mode"] == "workspace-write" {
-                    "REVIEW"
-                } else {
-                    "READY"
-                },
-                at,
-                t
-            ],
-        )?;
+        self.db.execute("UPDATE executions SET status=?,exit_code=?,outcome=?,output_artifact_id=?,usage_json=?,ended_at=?,error_message=? WHERE dispatch_id=?",params![status,result.code,if status=="SUCCEEDED"{"completed"}else{status},out,usage,at,result.error,dispatch])?;
+        self.db.execute("UPDATE sessions SET status=?,native_session_id=coalesce(?,native_session_id),updated_at=?,last_used_at=? WHERE session_id=?",params![if status=="SUCCEEDED"{"ACTIVE"}else{"CLOSED"},result.session,at,at,session])?;
+        self.db.execute("UPDATE tasks SET status=?,updated_at=?,version=version+1,stop_reason=? WHERE task_id=?",params![task_status,at,result.cancelled.then_some("explicit_cancel"),t])?;
+        self.reconcile(text(&ctx, "runId")?)?;
         self.remember(
             &ctx,
             "execution.result",
             dispatch,
-            "SUCCEEDED",
-            &output,
+            status,
+            &result.output,
             json!({"outputArtifactId":out}),
         )?;
         tx.commit()?;
         for art in &artifacts {
-            self.emit(&ctx,"artifact.registered","SUCCEEDED",json!({"artifactRef":art["artifactId"],"kind":art["kind"],"locator":art["locator"],"sha256":art["sha256"],"sizeBytes":art["sizeBytes"]}))?;
+            self.emit(&ctx,"artifact.registered",status,json!({"artifactRef":art["artifactId"],"kind":art["kind"],"locator":art["locator"],"sha256":art["sha256"],"sizeBytes":art["sizeBytes"]}))?;
         }
-        let payload = json!({"worker":worker,"role":ctx["role"],"mode":ctx["mode"],"exitCode":0,"outputArtifactId":out});
+        let payload = json!({"worker":worker,"role":ctx["role"],"mode":ctx["mode"],"exitCode":result.code,"errorMessage":result.error,"outputArtifactId":out});
         ctx["usage"] = usage;
-        self.emit(&ctx, "worker.finished", "SUCCEEDED", payload)
+        self.emit(&ctx, "worker.finished", status, payload)
     }
     pub fn read_result(&self, p: &Value) -> Result<Value> {
         let (t, d) = (p["taskId"].as_str(), p["dispatchId"].as_str());
