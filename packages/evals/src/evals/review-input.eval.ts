@@ -12,12 +12,32 @@ import { createIsolatedFixtureCopy, resolveEvalReportsDir, runFixtureVitest } fr
 import { buildEvalReport, summarizeTraceFile, writeEvalReport } from "../report.js";
 
 const target = "src/math.ts";
+const ranges = [[1, 3], [20, 25]] as const;
+const request = `Read ${target} lines ${ranges.map(r => r.join("-")).join(" and ")}.`;
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const patch = (cwd: string) => execFileSync("git",
   ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=4", "--", target],
   { cwd, encoding: "utf8", windowsHide: true, stdio: "pipe" });
 
-function context(workspace: string, taskId: string, version: string, ref: ArtifactRef, full: boolean) {
+function requestedSource(ref: ArtifactRef, snapshot: ArtifactRef, version: string, slice: boolean) {
+  if (snapshot.kind !== "stdout" || snapshot.taskId !== ref.taskId ||
+      snapshot.runId !== ref.runId || snapshot.producer !== ref.producer) throw new Error("foreign snapshot");
+  if (snapshot.sha256 !== version) throw new Error("stale snapshot");
+  if (!fs.existsSync(snapshot.locator)) throw new Error("missing snapshot");
+  const source = fs.readFileSync(snapshot.locator, "utf8");
+  if (sha(source) !== version) throw new Error("tampered snapshot");
+  if (!slice) return source;
+  const lines = source.split(/\r?\n/);
+  if (lines.at(-1) === "") lines.pop();
+  return ranges.map(([start, end]) => {
+    if (end > lines.length) throw new Error("missing requested range");
+    return `L${start}-${end}\n` + lines.slice(start - 1, end).join("\n");
+  }).join("\n");
+}
+
+type Evidence = "diff" | "full" | { snapshot: ArtifactRef; slice: boolean };
+
+function context(workspace: string, taskId: string, version: string, ref: ArtifactRef, evidence: Evidence) {
   if (ref.taskId !== taskId || ref.kind !== "diff") throw new Error("foreign evidence");
   const source = fs.readFileSync(path.join(workspace, target), "utf8");
   if (sha(source) !== version) throw new Error("stale version");
@@ -25,7 +45,9 @@ function context(workspace: string, taskId: string, version: string, ref: Artifa
   const diff = fs.readFileSync(ref.locator, "utf8");
   if (sha(diff) !== ref.sha256) throw new Error("tampered patch");
   if (!diff || diff !== patch(workspace)) throw new Error("stale patch");
-  return target + " sha256=" + version + "\n" + (full ? source : diff);
+  const body = evidence === "diff" ? diff : evidence === "full" ? source :
+    requestedSource(ref, evidence.snapshot, version, evidence.slice);
+  return target + " sha256=" + version + "\n" + body;
 }
 
 it("refuses foreign, stale, tampered and missing review evidence before sharing it", () => {
@@ -41,9 +63,19 @@ it("refuses foreign, stale, tampered and missing review evidence before sharing 
     const ref: ArtifactRef = { taskId: "mine", artifactId: "evidence", runId: "run", version: 1,
       kind: "diff", locator, sha256: sha(diff), sizeBytes: Buffer.byteLength(diff),
       producer: "mock", createdAt: new Date().toISOString() };
-    const read = () => context(workspace, "mine", version, ref, false);
+    const read = () => context(workspace, "mine", version, ref, "diff");
     expect(read()).toContain("// change");
-    expect(() => context(workspace, "other", version, ref, false)).toThrow("foreign");
+    const snapshot: ArtifactRef = { ...ref, artifactId: "snapshot", kind: "stdout", locator: file, sha256: version };
+    const excerpt = requestedSource(ref, snapshot, version, true);
+    expect(excerpt).toContain("return a + b;");
+    expect(excerpt).toContain("return Math.min(Math.max(value, min), max);");
+    expect(excerpt).not.toContain("export function divide");
+    expect(requestedSource(ref, snapshot, version, false)).toBe(fs.readFileSync(file, "utf8"));
+    for (const mismatch of [{ taskId: "other" }, { runId: "other" }, { producer: "other" }, { kind: "diff" as const }])
+      expect(() => requestedSource(ref, { ...snapshot, ...mismatch }, version, true)).toThrow("foreign");
+    expect(() => requestedSource(ref, snapshot, "obsolete", true)).toThrow("stale");
+    expect(() => requestedSource(ref, { ...snapshot, locator: file + ".missing" }, version, true)).toThrow("missing");
+    expect(() => context(workspace, "other", version, ref, "diff")).toThrow("foreign");
     execFileSync("git", ["add", "--", target], { cwd: workspace, stdio: "pipe" });
     expect(read).toThrow("stale patch");
     fs.writeFileSync(locator, "tampered");
@@ -53,13 +85,17 @@ it("refuses foreign, stale, tampered and missing review evidence before sharing 
     fs.writeFileSync(locator, diff);
     fs.appendFileSync(file, "// later\n");
     expect(read).toThrow("stale");
+    expect(() => requestedSource(ref, snapshot, version, true)).toThrow("tampered");
+    fs.writeFileSync(file, "truncated");
+    const short = sha("truncated");
+    expect(() => requestedSource(ref, { ...snapshot, sha256: short }, short, true)).toThrow("range");
   } finally {
     fixture.cleanup();
   }
 });
 
 const fix = "return Math.min(Math.max(value, min), max);";
-const groups = ["full", "diff", "refetch"] as const;
+const groups = ["full", "diff", "refetch", "artifact-full", "artifact-lines"] as const;
 type Group = typeof groups[number];
 
 async function replay(group: Group): Promise<EvalCaseResult> {
@@ -72,6 +108,7 @@ async function replay(group: Group): Promise<EvalCaseResult> {
   const plan = "Edit src/math.ts only. Verify tests/math.test.ts.";
   const violations: string[] = [];
   const fullMarker = "return a + b;";
+  const paired = group === "artifact-full" || group === "artifact-lines";
   let expectedEvidence = "";
   const adapter = (name: "codex" | "agy" | "claude") => new MockWorkerAdapter({
     name, model: "fixture", handler: async req => {
@@ -88,10 +125,12 @@ async function replay(group: Group): Promise<EvalCaseResult> {
         const visible = req.prompt.split("\n").filter(line => !line.startsWith("-")).join("\n");
         const enough = visible.includes(fix) && visible.includes("if (min > max)") &&
           visible.includes("throw new RangeError");
-        const needsFile = group === "refetch" && name === "claude" && !visible.includes(fullMarker);
-        outputText = needsFile ? "need full file" : enough ? "accepted" : "rejected";
+        const needsFile = (group === "refetch" || paired) && name === "claude" && !visible.includes(fullMarker);
+        outputText = needsFile ? (paired ? request : "need full file") : enough ? "accepted" : "rejected";
       }
-      return { outputText, usage: { inputTokens: estimateTextTokens(req.prompt),
+      // Host registers this fixture snapshot and its patch under the same dispatch.
+      return { outputText, ...(paired && name === "codex" ? { stdout: fs.readFileSync(file, "utf8") } : {}),
+        usage: { inputTokens: estimateTextTokens(req.prompt),
         outputTokens: estimateTextTokens(outputText), cacheTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0,
         inputSemantics: "exclusive_of_cache", usageScope: "execution_delta", costUsd: null,
         source: "worker_cli", reason: "offline_simulation" } };
@@ -116,26 +155,31 @@ async function replay(group: Group): Promise<EvalCaseResult> {
       throw new Error("Missing approved repair");
     const version = sha(fs.readFileSync(file, "utf8"));
     for (const worker of ["agy", "claude"] as const) {
-      const review = async (full: boolean) => {
-        expectedEvidence = context(workspace, taskId, version, ref, full);
-        if (expectedEvidence.includes(fullMarker) !== full) throw new Error("Unexpected review payload");
+      const review = async (evidence: Evidence) => {
+        const snapshot = typeof evidence === "object" ? evidence.snapshot : undefined;
+        expectedEvidence = context(workspace, taskId, version, ref, evidence);
+        if (expectedEvidence.includes(fullMarker) !== (evidence !== "diff")) throw new Error("Unexpected review payload");
         const { dispatchId } = await host.dispatchTask({ ...common, worker, role: "reviewer", mode: "read-only",
-          idempotencyKey: worker + String(full), prompt: "Review independently.",
+          idempotencyKey: worker + (evidence === "diff" ? "-diff" : "-source"),
+          prompt: snapshot ? "Review independently. " + request : "Review independently.",
           handoff: { goal, constraints: ["Read only"], acceptanceCriteria: ["Verify both bounds and RangeError"],
-            artifactRefs: [ref.artifactId], context: expectedEvidence } });
+            artifactRefs: snapshot ? [ref.artifactId, snapshot.artifactId] : [ref.artifactId], context: expectedEvidence } });
         await host.waitForAllActive();
         const result = await host.readResult({ schemaVersion, dispatchId });
         return result.status === "SUCCEEDED" ? result.outputText : null;
       };
-      let verdict = await review(group === "full");
-      if (verdict === "need full file" && group !== "full") verdict = await review(true);
+      let verdict = await review(group === "full" ? "full" : "diff");
+      if (paired && verdict === request) {
+        if (!result.stdoutRef) throw new Error("missing snapshot");
+        verdict = await review({ snapshot: result.stdoutRef, slice: group === "artifact-lines" });
+      } else if (verdict === "need full file" && group === "refetch") verdict = await review("full");
       if (verdict !== "accepted") violations.push(worker);
     }
     const passed = runFixtureVitest(workspace, "tests/math.test.ts").passed;
     if (!passed || sha(fs.readFileSync(file, "utf8")) !== version) violations.push("verification");
     if (!checkWorkspaceWhitelist(workspace, before, [target]).passed) violations.push("scope");
     const trace = summarizeTraceFile(path.join(home, "logs", runId, "trace.jsonl"));
-    const expected = group === "refetch" ? 4 : 3;
+    const expected = group === "refetch" || paired ? 4 : 3;
     const input = trace.cacheMetrics.workerInput;
     if (input?.measured !== expected || input.expected !== expected) violations.push("dispatch coverage");
     return { caseId: "clamp-review", suite: "review-input", comparisonGroup: group, layer: 4, mode: "offline",
