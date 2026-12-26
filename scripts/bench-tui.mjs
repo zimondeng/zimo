@@ -33,7 +33,7 @@ function phases(home) {
   return values;
 }
 
-async function measure({ trace, binary = entry }) {
+async function measure({ trace, binary = entry, rustHost }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-tui-"));
   const home = path.join(root, "home");
   const workspace = path.join(root, "workspace");
@@ -58,6 +58,7 @@ async function measure({ trace, binary = entry }) {
     const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: root, TMP: root,
       HOME: root, USERPROFILE: root, ZIMO_HOME: home, LOCAL_KEY: "fake",
       ZIMO_DISABLE_AUTO_UPDATE: "1", ZIMO_NO_UPDATE_CHECK: "1", NO_PROXY: "127.0.0.1" };
+    if (rustHost) env.ZIMO_RUST_HOST = rustHost;
     if (trace) env.NODE_OPTIONS = "--import=" + new URL("./tui-probes.mjs", import.meta.url).href;
     const start = performance.now();
     const child = spawn(process.execPath, ["--import", tty, binary, "--mock-workers"], {
@@ -87,6 +88,7 @@ async function measure({ trace, binary = entry }) {
     assert.equal(code, 0, [signal, errors, stripVTControlCharacters(screen).slice(-1000)].join("\n"));
     assert(typed && submitted && feedback && answered && feedback <= answered);
     assert.equal(requests.length, 1);
+    assert(fs.existsSync(path.join(home, "state.sqlite")), "Host did not initialize storage");
     assert.deepEqual(requests[0].messages.at(-1), { role: "user", content: [{ type: "text", text: prompt }] });
     return { ...(trace && phases(home)), firstFrameMs: typed - start, inputReadyMs: submitted - start, echoMs: submitted - typed,
       feedbackMs: feedback - submitted, answerMs: answered - submitted, inputToAnswerMs: answered - typed };
@@ -98,7 +100,14 @@ async function measure({ trace, binary = entry }) {
 }
 
 const baseline = process.argv.indexOf("--baseline");
-const groups = baseline !== -1
+const rust = process.argv.indexOf("--rust-host");
+if (rust !== -1) {
+  assert(baseline === -1 && !process.argv.includes("--phases"), "Compare hosts with the same uninstrumented Runner");
+  fs.accessSync(process.argv[rust + 1], fs.constants.X_OK);
+}
+const groups = rust !== -1
+  ? [{ name: "ts" }, { name: "rust", rustHost: path.resolve(process.argv[rust + 1]) }]
+  : baseline !== -1
   ? [{ name: "baseline", binary: path.resolve(process.argv[baseline + 1]) }, { name: "current" }]
   : process.argv.includes("--phases") ? [{ trace: false }, { trace: true }] : [{}];
 const samples = new Map(groups.map(group => [group, []]));

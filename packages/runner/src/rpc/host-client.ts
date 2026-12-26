@@ -78,7 +78,7 @@ export interface HostClientOptions {
    * MUST NEVER be true for Pi Runner LLM sessions.
    */
   privilegedCli?: boolean;
-  /** Passes `--mock-workers` to the TS Host for deterministic offline runs. */
+  /** Passes `--mock-workers` to the Host for deterministic offline runs. */
   mockWorkers?: boolean;
   /** Override executable (defaults to `process.execPath`). Enables clean Rust Host binary swap. */
   hostCommand?: string;
@@ -260,11 +260,6 @@ export class HostClient implements HostRpcClient {
       return;
     }
 
-    const command = this.options.hostCommand ?? process.execPath;
-    const args = this.options.hostArgs
-      ? [...this.options.hostArgs]
-      : this.buildDefaultHostArgs();
-
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ...this.options.env,
@@ -272,6 +267,15 @@ export class HostClient implements HostRpcClient {
     if (this.options.zimoHome) {
       env["ZIMO_HOME"] = this.options.zimoHome;
     }
+    const native = this.options.hostCommand === undefined && this.options.hostArgs === undefined
+      ? env["ZIMO_RUST_HOST"] : undefined;
+    if (native && !path.isAbsolute(native)) {
+      throw new Error("ZIMO_RUST_HOST requires an absolute executable path");
+    }
+    const command = this.options.hostCommand ?? (native || process.execPath);
+    const args = this.options.hostArgs
+      ? [...this.options.hostArgs]
+      : this.buildDefaultHostArgs(Boolean(native));
 
     const child = spawn(command, args, {
       stdio: ["pipe", "pipe", "pipe"],
@@ -755,9 +759,8 @@ export class HostClient implements HostRpcClient {
     this.child = null;
   }
 
-  private buildDefaultHostArgs(): string[] {
-    const scriptPath = resolveDefaultHostScriptPath();
-    const args: string[] = [scriptPath];
+  private buildDefaultHostArgs(native: boolean): string[] {
+    const args: string[] = native ? [] : [resolveDefaultHostScriptPath()];
     if (this.options.zimoHome) {
       args.push("--zimo-home", this.options.zimoHome);
     }

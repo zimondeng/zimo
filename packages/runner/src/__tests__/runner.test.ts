@@ -603,6 +603,11 @@ function makeFakeHostClientOptions(
 }
 
 describe("Runner tool security boundary", () => {
+  it("rejects relative Rust Host overrides before spawning", () => {
+    const client = new HostClient({ env: { ZIMO_RUST_HOST: "./zimo-host" } });
+    expect(() => client.start()).toThrow("ZIMO_RUST_HOST requires an absolute executable path");
+  });
+
   it("keeps one delivery policy across modes and scopes background instructions to Superagent", () => {
     const runner = buildRunnerSystemPrompt();
     const interactive = buildSuperagentSystemPrompt({ defaultWorkspace: "/project" });
