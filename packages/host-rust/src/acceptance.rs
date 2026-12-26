@@ -20,16 +20,51 @@ impl Host {
             return Err(tasks::state());
         }
         self.idle(t)?;
-        if !self
-            .one("SELECT 1 FROM task_worktrees WHERE task_id=?", [t])?
-            .is_null()
-        {
-            return Err(unsupported("Worktree delivery required"));
-        }
+        let wt = self.worktree(t)?;
+        let mut changes = vec![];
+        let head = if !wt.is_null() {
+            let previous = self.latest_merge(t)?;
+            if task["status"] == "DONE"
+                && matches!(previous["stage"].as_str(), Some("MERGED" | "NO_CHANGES"))
+            {
+                return self.completion_result(&task, true, vec![], vec![], &previous, None);
+            }
+            let (commit, files) = match self.inspect_delivery(&wt) {
+                Ok(v) => v,
+                Err(Failure(_, reason)) => {
+                    return self.completion_result(
+                        &task,
+                        false,
+                        vec![],
+                        vec![],
+                        &Value::Null,
+                        Some(&reason),
+                    );
+                }
+            };
+            if files.is_empty()
+                && p["noChangesReason"]
+                    .as_str()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                return self.completion_result(
+                    &task,
+                    false,
+                    vec![],
+                    vec![],
+                    &Value::Null,
+                    Some("no_changes_reason_required"),
+                );
+            }
+            changes = files;
+            Some(commit)
+        } else {
+            None
+        };
         let write=self.one("SELECT dispatch_id,attempt FROM executions WHERE task_id=? AND mode='workspace-write' ORDER BY attempt DESC LIMIT 1",[t])?;
         let mut latest = BTreeMap::new();
         let version = task["planVersion"].as_i64().ok_or_else(tasks::state)?;
-        for c in self.rows("SELECT * FROM task_acceptance WHERE task_id=? AND plan_version=? AND write_dispatch_id IS ? ORDER BY id",params![t,version,write["dispatchId"].as_str()])?{
+        for c in self.rows("SELECT * FROM task_acceptance WHERE task_id=? AND plan_version=? AND write_dispatch_id IS ? AND head_commit IS ? ORDER BY id",params![t,version,write["dispatchId"].as_str(),head])?{
             latest.insert(text(&c,"criterion")?.to_owned(),c);
         }
         let checks = p["checks"].as_array().into_iter().flatten();
@@ -77,7 +112,7 @@ impl Host {
             if old && (valid || c["passed"] != true) {
                 continue;
             }
-            self.db.execute("INSERT INTO task_acceptance(task_id,criterion,passed,evidence_artifact_id,evidence_summary,verified_by,dispatch_id,plan_version,write_dispatch_id,recorded_at) VALUES(?,?,?,(SELECT artifact_id FROM artifacts WHERE artifact_id=? AND task_id=?),?,?,(SELECT dispatch_id FROM executions WHERE dispatch_id=? AND task_id=?),?,?,?)",params![t,criterion,valid,evidence,t,summary,c["verifiedBy"].as_str().unwrap_or("host"),dispatch,t,version,write["dispatchId"].as_str(),now()])?;
+            self.db.execute("INSERT INTO task_acceptance(task_id,criterion,passed,evidence_artifact_id,evidence_summary,verified_by,dispatch_id,plan_version,write_dispatch_id,head_commit,recorded_at) VALUES(?,?,?,(SELECT artifact_id FROM artifacts WHERE artifact_id=? AND task_id=?),?,?,(SELECT dispatch_id FROM executions WHERE dispatch_id=? AND task_id=?),?,?,?,?)",params![t,criterion,valid,evidence,t,summary,c["verifiedBy"].as_str().unwrap_or("host"),dispatch,t,version,write["dispatchId"].as_str(),head,now()])?;
             latest.insert(criterion.into(), json!({"passed":valid}));
         }
         let mut missing = vec![];
@@ -102,10 +137,16 @@ impl Host {
                 }
             }
         }
-        let done = missing.is_empty() && failed.is_empty();
+        let passed = missing.is_empty() && failed.is_empty();
+        let mut integration = if passed && let Some(head) = &head {
+            self.enqueue(&task, &wt, p, head, &changes, &write)?
+        } else {
+            Value::Null
+        };
+        let done = passed && (head.is_none() || integration["stage"] == "NO_CHANGES");
         let status = if done { "DONE" } else { "REVIEW" };
         self.db.execute("UPDATE tasks SET status=?1,version=version+1,stop_reason=NULL,updated_at=?2 WHERE task_id=?3 AND status<>?1",params![status,now(),t])?;
-        let run_status = self.reconcile(run)?;
+        self.reconcile(run)?;
         let results = self.rows(
             "SELECT * FROM task_acceptance WHERE task_id=? ORDER BY id",
             [t],
@@ -119,8 +160,17 @@ impl Host {
             json!({"completed":done,"missingCriteria":missing,"failedCriteria":failed}),
         )?;
         tx.commit()?;
-        Ok(
-            json!({"taskId":t,"runId":run,"taskStatus":status,"runStatus":run_status,"completed":done,"acceptancePassed":done,"missingCriteria":missing,"failedCriteria":failed,"acceptanceResults":results}),
-        )
+        if !integration.is_null() {
+            self.emit(
+                &task,
+                "integration.updated",
+                text(&integration, "stage")?,
+                integration.clone(),
+            )?;
+            if integration["stage"] == "MERGE_PENDING" && p["autoProcessMerge"] != false {
+                integration = self.process_merge(&integration)?;
+            }
+        }
+        self.completion_result(&task, passed, missing, failed, &integration, None)
     }
 }

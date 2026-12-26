@@ -1,0 +1,383 @@
+use super::*;
+use command_group::CommandGroup;
+use rusqlite::params;
+use std::{
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+use tasks::state;
+use worktree::{branch, dirty, git};
+
+fn check_command(path: &Path, check: &Value) -> Result<Value> {
+    let name = text(check, "name")?;
+    let command = text(check, "command")?;
+    let args = check["args"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    let mut cmd = Command::new(command);
+    cmd.current_dir(path)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut group = cmd.group();
+    #[cfg(windows)]
+    group.kill_on_drop(true).creation_flags(0x08000000);
+    let start = Instant::now();
+    let timeout = Duration::from_millis(check["timeoutMs"].as_u64().unwrap_or(120000));
+    let mut code = None;
+    let mut summary = "launch_failed";
+    if let Ok(mut child) = group.spawn() {
+        loop {
+            if let Some(exit) = child.try_wait()? {
+                code = exit.code();
+                summary = if exit.success() { "passed" } else { "failed" };
+                break;
+            }
+            if start.elapsed() >= timeout {
+                child.kill()?;
+                child.wait()?;
+                summary = "timeout";
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok(
+        json!({"name":name,"command":command,"exitCode":code,"passed":code==Some(0),"durationMs":start.elapsed().as_millis(),"artifactId":null,"summary":summary}),
+    )
+}
+
+impl Host {
+    // Serialize checks and ref updates without keeping SQLite locked across child processes.
+    pub fn merge_lock(&self, item: &Value) -> Result<Option<fs::File>> {
+        use sha2::{Digest, Sha256};
+        let key = format!(
+            "{}\0{}",
+            text(item, "repoCommonDir")?,
+            text(item, "targetBranch")?
+        );
+        let path = storage::directory(&self.home, &["worktrees", "locks"])?
+            .join(format!("{:x}", Sha256::digest(key)));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    fn merge_gate(&self, item: &Value) -> Result<(Value, Value, Value)> {
+        let t = text(item, "taskId")?;
+        let task = self.task(t)?;
+        self.idle(t)?;
+        let wt = self.worktree(t)?;
+        let current = self.latest_merge(t)?;
+        if current["queueId"] != item["queueId"]
+            || current["deliveryId"] != item["deliveryId"]
+            || current["stage"] != item["stage"]
+            || task["status"] != "REVIEW"
+            || task["planVersion"] != item["planVersion"]
+            || wt["targetBranch"] != item["targetBranch"]
+            || wt["repoCommonDir"] != item["repoCommonDir"]
+        {
+            return Err(state());
+        }
+        let grant = self.matching_grant(&task, &wt)?;
+        if grant.is_null() || grant["authorizationId"] != current["authorizationId"] {
+            return Err(tasks::mismatch());
+        }
+        let (head, files) = self.inspect_delivery(&wt)?;
+        if item["headCommit"] != head || files.is_empty() {
+            return Err(state());
+        }
+        let delivery = self.one(
+            "SELECT * FROM task_deliveries WHERE delivery_id=?",
+            [text(item, "deliveryId")?],
+        )?;
+        let write=self.one("SELECT dispatch_id FROM executions WHERE task_id=? AND mode='workspace-write' ORDER BY attempt DESC LIMIT 1",[t])?;
+        if delivery["dispatchId"] != write["dispatchId"]
+            || delivery["headCommit"] != head
+            || delivery["taskId"] != t
+        {
+            return Err(state());
+        }
+        let checks=self.rows("SELECT c.* FROM task_acceptance c WHERE c.id IN (SELECT max(id) FROM task_acceptance WHERE task_id=? AND head_commit=? AND plan_version=? AND write_dispatch_id IS ? GROUP BY criterion)",
+            params![t,head,task["planVersion"].as_i64(),write["dispatchId"].as_str()])?;
+        let required = task["acceptance"].as_array().ok_or_else(state)?;
+        if checks.is_empty()
+            || required.iter().any(|key| {
+                !checks.iter().any(|c| {
+                    c["criterion"] == key.as_str().unwrap_or_default().trim() && c["passed"] == true
+                })
+            })
+        {
+            return Err(state());
+        }
+        for c in checks {
+            if c["passed"] != true {
+                if required.is_empty() {
+                    return Err(state());
+                }
+                continue;
+            }
+            if let Some(k) = c["evidenceArtifactId"].as_str() {
+                let art = self.one(
+                    "SELECT * FROM artifacts WHERE task_id=? AND artifact_id=?",
+                    params![t, k],
+                )?;
+                self.verify(&art, io::sink())?;
+            }
+            if let Some(d)=c["dispatchId"].as_str()&&self.one("SELECT 1 FROM executions WHERE task_id=? AND dispatch_id=? AND status='SUCCEEDED' AND coalesce(plan_version,0)=?",params![t,d,task["planVersion"].as_i64()])?.is_null(){return Err(state())}
+        }
+        Ok((task, wt, grant))
+    }
+
+    pub fn process_merge(&self, item: &Value) -> Result<Value> {
+        let t = text(item, "taskId")?;
+        let q = text(item, "queueId")?;
+        let _lock = self.merge_lock(item)?.ok_or_else(state)?;
+        if item["stage"] != "MERGE_PENDING" {
+            return Err(state());
+        }
+        let (task, wt, grant) = self.merge_gate(item)?;
+        if !self.one("SELECT 1 FROM merge_queue WHERE repo_common_dir=? AND target_branch=? AND stage='MERGING'",params![text(item,"repoCommonDir")?,text(item,"targetBranch")?])?.is_null(){return Err(state())}
+        let root = Path::new(text(&wt, "repoRoot")?);
+        let target = text(item, "targetBranch")?;
+        let (_, base) = branch(root, Some(target))?;
+        let head = text(item, "headCommit")?;
+        let output = worktree::git_output(
+            root,
+            &[
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "-z",
+                &base,
+                head,
+            ],
+        )?;
+        let tree =
+            String::from_utf8(output.stdout).map_err(|_| invalid("Git path is not UTF-8"))?;
+        let mut fields = tree.split_terminator('\0');
+        let mut conflicts = vec![];
+        let mut failure = None;
+        let mut results = vec![];
+        let mut candidate = None;
+        if output.status.success() {
+            let tree = fields.next().ok_or_else(state)?;
+            let commit = git(
+                root,
+                &[
+                    "commit-tree",
+                    tree,
+                    "-p",
+                    &base,
+                    "-m",
+                    &format!("Zimo delivery {t}"),
+                ],
+            )?;
+            let checks = grant["integrationChecks"].as_array().ok_or_else(state)?;
+            if task["integrationChecks"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|c| !checks.contains(c)))
+            {
+                failure = Some("integration_check_requires_authorization")
+            } else if !checks.is_empty() {
+                let path = storage::directory(&self.home, &["worktrees", "integration"])?
+                    .join(id("check"));
+                let s = path.to_str().ok_or_else(state)?;
+                git(root, &["worktree", "add", "--detach", s, &commit])?;
+                for check in checks {
+                    let result = check_command(&path, check)?;
+                    if result["passed"] != true {
+                        failure = Some("integration_check_failed")
+                    }
+                    results.push(result);
+                    if failure.is_some() {
+                        break;
+                    }
+                }
+                if git(&path, &["rev-parse", "HEAD"])? != commit
+                    || dirty(&path, false)?["hasLocalChanges"] == true
+                {
+                    failure = Some("integration_workspace_changed")
+                }
+                if git(root, &["worktree", "remove", s]).is_err() {
+                    failure = Some("integration_cleanup_failed")
+                }
+            }
+            candidate = Some(commit);
+        } else if output.status.code() == Some(1) {
+            conflicts.extend(fields.skip(1).take_while(|path| !path.is_empty()));
+            failure = Some("merge_conflict")
+        } else {
+            failure = Some("git_error")
+        }
+        let failed = results
+            .iter()
+            .filter(|v| v["passed"] != true)
+            .collect::<Vec<_>>();
+        let tx = self.begin()?;
+        let latest = self.latest_merge(t)?;
+        if latest["queueId"] == q
+            && latest["deliveryId"] == item["deliveryId"]
+            && latest["stage"] == "AWAITING_AUTH"
+        {
+            return Ok(latest);
+        }
+        if latest != *item || self.task(t)? != task || self.matching_grant(&task, &wt)? != grant {
+            return Err(state());
+        }
+        let at = now();
+        let stage = if failure.is_some() {
+            if failure == Some("git_error")
+                || item["attempt"].as_u64().unwrap_or(0) + 1
+                    >= item["maxAttempts"].as_u64().unwrap_or(3)
+            {
+                "BLOCKED"
+            } else {
+                "REWORK"
+            }
+        } else {
+            "MERGING"
+        };
+        self.db.execute("UPDATE merge_queue SET stage=?,attempt=attempt+1,expected_target_commit=?,candidate_commit=?,check_results_json=?,failed_checks_json=?,conflict_files_json=?,failure_reason=?,merge_intent_phase=?,updated_at=? WHERE queue_id=?",
+            params![stage,base,candidate,json!(results),json!(failed),json!(conflicts),failure,if failure.is_none(){"UPDATING_REF"}else{"NONE"},at,q])?;
+        if failure.is_some() {
+            self.db.execute("UPDATE tasks SET status=?,stop_reason=?,version=version+1,updated_at=? WHERE task_id=?",params![if stage=="REWORK"{"READY"}else{"BLOCKED"},failure,at,t])?;
+            self.reconcile(text(&task, "runId")?)?;
+            tx.commit()?;
+            let current = self.latest_merge(t)?;
+            self.emit(&task, "integration.updated", stage, current.clone())?;
+            return Ok(current);
+        }
+        tx.commit()?;
+        let tx = self.begin()?;
+        let current = self.latest_merge(t)?;
+        let commit = candidate.ok_or_else(state)?;
+        if current["queueId"] != q
+            || current["stage"] != "MERGING"
+            || current["candidateCommit"] != commit
+        {
+            return Err(state());
+        }
+        let apply = || -> Result<()> {
+            self.merge_gate(&current)?;
+            if branch(root, Some(target))?.1 != base {
+                return Err(state());
+            }
+            let reference = format!("refs/heads/{target}");
+            let worktrees = git(root, &["worktree", "list", "--porcelain", "-z"])?;
+            let mut checkout = None;
+            let mut location = None;
+            for line in worktrees.split('\0') {
+                if let Some(s) = line.strip_prefix("worktree ") {
+                    location = Some(s)
+                }
+                if line.strip_prefix("branch ") == Some(reference.as_str()) {
+                    checkout = location
+                }
+            }
+            if let Some(path) = checkout {
+                let path = dunce::canonicalize(path)?;
+                if path != root
+                    || git(root, &["symbolic-ref", "HEAD"])? != reference
+                    || dirty(root, false)?["hasLocalChanges"] == true
+                {
+                    return Err(state());
+                }
+                git(
+                    root,
+                    &["merge", "--ff-only", "--no-overwrite-ignore", &commit],
+                )?;
+            } else {
+                git(root, &["update-ref", &reference, &commit, &base])?;
+            }
+            if branch(root, Some(target))?.1 != commit {
+                return Err(state());
+            }
+            Ok(())
+        };
+        let success = apply().is_ok();
+        let stage = if success { "MERGED" } else { "BLOCKED" };
+        self.db.execute("UPDATE merge_queue SET stage=?,merged_commit=?,failure_reason=?,merge_intent_phase='NONE',updated_at=? WHERE queue_id=?",params![stage,success.then_some(&commit),(!success).then_some("target_or_delivery_changed"),now(),q])?;
+        self.db.execute(
+            "UPDATE tasks SET status=?,version=version+1,updated_at=? WHERE task_id=?",
+            params![if success { "DONE" } else { "REVIEW" }, now(), t],
+        )?;
+        self.reconcile(text(&task, "runId")?)?;
+        tx.commit()?;
+        if success {
+            let _ = self.manage(&json!({"action":"remove","taskId":t}));
+        }
+        let updated = self.latest_merge(t)?;
+        self.emit(&task, "integration.updated", stage, updated.clone())?;
+        Ok(updated)
+    }
+
+    pub fn merge_manage(&self, p: &Value) -> Result<Value> {
+        let action = text(p, "action")?;
+        let repo = self.repo_filter(p)?;
+        let target = p["targetBranch"]
+            .as_str()
+            .map(|s| s.trim_start_matches("refs/heads/"));
+        let items=self.rows("SELECT * FROM merge_queue WHERE (?1 IS NULL OR task_id=?1) AND (?2 IS NULL OR run_id=?2) AND (?3 IS NULL OR repo_common_dir=?3) AND (?4 IS NULL OR target_branch=?4) ORDER BY rowid",params![p["taskId"].as_str(),p["runId"].as_str(),repo,target])?;
+        if action == "status" {
+            return Ok(json!({"integrations":items}));
+        }
+        if action == "process" {
+            let mut processed = vec![];
+            for item in items {
+                if item["stage"] == "MERGE_PENDING" {
+                    processed.push(self.process_merge(&item)?);
+                }
+            }
+            return Ok(json!({"processed":processed}));
+        }
+        let t = text(p, "taskId")?;
+        let Some(item) = items.last() else {
+            return Ok(json!({"cancelled":false,"reason":"no_integration_found"}));
+        };
+        if matches!(item["stage"].as_str(), Some("MERGED" | "NO_CHANGES")) {
+            if action == "retry" && p["retryCleanup"] == true {
+                return Ok(json!({"cleanup":self.manage(&json!({"action":"remove","taskId":t}))?}));
+            }
+            return Ok(
+                json!({"cancelled":false,"reason":"already_merged_no_rollback","mergedCommit":item["mergedCommit"]}),
+            );
+        }
+        let tx = self.begin()?;
+        self.idle(t)?;
+        let q = text(item, "queueId")?;
+        if self.latest_merge(t)? != *item || item["stage"] == "MERGING" {
+            return Err(state());
+        }
+        if action == "cancel" {
+            self.db.execute("UPDATE merge_queue SET stage='BLOCKED',failure_reason=?,updated_at=? WHERE queue_id=?",params![p["reason"].as_str().unwrap_or("cancelled"),now(),q])?;
+            self.db.execute("UPDATE tasks SET status='CANCELLED',version=version+1,updated_at=? WHERE task_id=?",params![now(),t])?;
+            self.reconcile(text(item, "runId")?)?;
+            tx.commit()?;
+            return Ok(json!({"cancelled":true}));
+        }
+        let task = self.task(t)?;
+        if task["status"] != "REVIEW" {
+            return Err(state());
+        }
+        let grant = self.matching_grant(&task, &self.worktree(t)?)?;
+        if grant.is_null() {
+            return Err(tasks::mismatch());
+        }
+        self.db.execute("UPDATE merge_queue SET stage='MERGE_PENDING',authorization_id=?,updated_at=? WHERE queue_id=?",params![text(&grant,"authorizationId")?,now(),q])?;
+        tx.commit()?;
+        Ok(json!({"processed":[self.process_merge(&self.latest_merge(t)?)?]}))
+    }
+}

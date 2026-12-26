@@ -7,7 +7,12 @@ pub fn open(home: &Path) -> Result<Connection> {
     let mut db = Connection::open(home.join("state.sqlite"))?;
     db.execute_batch(include_str!(concat!(env!("OUT_DIR"), "/pragmas.sql")))?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !tx.table_exists(None, "runs")? {
+    // Read the transaction snapshot, not connection-local table metadata from before the lock.
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runs')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
         tx.execute_batch(include_str!(concat!(env!("OUT_DIR"), "/schema.sql")))?;
     }
     tx.prepare("SELECT original_prompt,integration_checks_json FROM tasks LIMIT 0")

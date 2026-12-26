@@ -1,6 +1,9 @@
 mod acceptance;
+mod authorization;
 mod backfill;
+mod delivery;
 mod memory;
+mod merge;
 mod notes;
 mod process;
 mod recovery;
@@ -8,6 +11,7 @@ mod storage;
 mod tasks;
 mod usage;
 mod worker;
+mod worktree;
 
 use chrono::{SecondsFormat, Utc};
 use rusqlite::Connection;
@@ -210,6 +214,9 @@ impl Host {
             "cancel_task" => self.cancel(p),
             "recovery_status" => self.recovery_status(),
             "usage_summary" => self.usage_summary(p),
+            "worktree_manage" => self.manage(p),
+            "merge_authorize" => self.authorize(p),
+            "merge_manage" => self.merge_manage(p),
             "create_task" => self.create_task(p),
             "query_task" => self.query_task(p),
             "dispatch_task" => self.dispatch(p, false),

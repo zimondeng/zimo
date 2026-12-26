@@ -1,0 +1,337 @@
+use super::*;
+use rusqlite::params;
+use sha2::{Digest, Sha256};
+use std::process::{Command, Stdio};
+use tasks::state;
+
+pub struct PendingWorktree<'a> {
+    host: &'a Host,
+    root: PathBuf,
+    path: String,
+    branch: String,
+    base: String,
+    pub committed: bool,
+}
+
+impl Drop for PendingWorktree<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        // Never force removal or delete a branch that has advanced.
+        let rollback = || -> Result<()> {
+            if dirty(Path::new(&self.path), true)?["hasLocalChanges"] == true {
+                return Err(state());
+            }
+            git(&self.root, &["worktree", "remove", &self.path])?;
+            let (registry, mut entries) = self.host.registry()?;
+            let count = entries.len();
+            entries.retain(|r| r["path"] != self.path || r["branch"] != self.branch);
+            if entries.len() != count {
+                self.host.save_registry(&registry, &entries)?;
+            }
+            git(
+                &self.root,
+                &[
+                    "update-ref",
+                    "-d",
+                    &format!("refs/heads/{}", self.branch),
+                    &self.base,
+                ],
+            )?;
+            Ok(())
+        };
+        if let Err(e) = rollback() {
+            eprintln!("Worktree rollback incomplete for {}: {}", self.branch, e.1);
+        }
+    }
+}
+
+pub fn git_output(ws: &Path, args: &[&str]) -> Result<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(ws)
+        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        cmd.env_remove(key);
+    }
+    Ok(cmd
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "--no-pager",
+        ])
+        .args(args)
+        .output()?)
+}
+
+pub fn git(ws: &Path, args: &[&str]) -> Result<String> {
+    let result = git_output(ws, args)?;
+    if !result.status.success() {
+        return Err(Failure(
+            "INVALID_STATE_TRANSITION",
+            format!("Git {} failed", args[0]),
+        ));
+    }
+    Ok(String::from_utf8(result.stdout)
+        .map_err(|_| invalid("Git path is not UTF-8"))?
+        .trim_end_matches(['\r', '\n'])
+        .to_owned())
+}
+pub fn common(ws: &Path) -> Result<PathBuf> {
+    Ok(dunce::canonicalize(git(
+        ws,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?)?)
+}
+pub fn branch(ws: &Path, requested: Option<&str>) -> Result<(String, String)> {
+    let target = match requested {
+        Some(s) => s.strip_prefix("refs/heads/").unwrap_or(s).to_owned(),
+        None => git(ws, &["symbolic-ref", "--short", "HEAD"])?,
+    };
+    if target.starts_with('-') || target.is_empty() {
+        return Err(invalid("Invalid branch"));
+    }
+    let reference = format!("refs/heads/{target}");
+    git(ws, &["check-ref-format", &reference])?;
+    let commit = git(
+        ws,
+        &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
+    )?;
+    Ok((target, commit))
+}
+
+pub fn dirty(ws: &Path, ignored: bool) -> Result<Value> {
+    let mut args = vec![
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--no-renames",
+    ];
+    if ignored {
+        args.push("--ignored")
+    }
+    let status = git(ws, &args)?;
+    let (mut staged, mut unstaged, mut untracked) = (vec![], vec![], vec![]);
+    for line in status.split_terminator('\0') {
+        let name = line.get(3..).ok_or_else(state)?;
+        let bytes = line.as_bytes();
+        if matches!(bytes[0], b'?' | b'!') {
+            untracked.push(name);
+            continue;
+        }
+        if bytes[0] != b' ' {
+            staged.push(name)
+        }
+        if bytes[1] != b' ' {
+            unstaged.push(name)
+        }
+    }
+    Ok(
+        json!({"stagedPaths":staged,"unstagedPaths":unstaged,"untrackedPaths":untracked,"hasLocalChanges":!status.is_empty(),"warnings":[]}),
+    )
+}
+
+impl Host {
+    fn registry(&self) -> Result<(PathBuf, Vec<Value>)> {
+        let path = storage::directory(&self.home, &["worktrees"])?.join("registry.json");
+        let entries = if path.try_exists()? {
+            if dunce::canonicalize(&path)? != path {
+                return Err(state());
+            }
+            serde_json::from_slice(&fs::read(&path)?)?
+        } else {
+            vec![]
+        };
+        Ok((path, entries))
+    }
+    fn save_registry(&self, registry: &Path, entries: &[Value]) -> Result<()> {
+        let tmp = registry.with_file_name(id("registry"));
+        fs::File::create_new(&tmp)?.write_all(&serde_json::to_vec_pretty(entries)?)?;
+        fs::rename(tmp, registry)?;
+        Ok(())
+    }
+    pub fn worktree(&self, t: &str) -> Result<Value> {
+        self.one(
+            "SELECT *,worktree_path AS path FROM task_worktrees WHERE task_id=?",
+            [t],
+        )
+    }
+    pub fn ownership(&self, wt: &Value) -> Result<PathBuf> {
+        let t = text(wt, "taskId")?;
+        let task = self.task(t)?;
+        let ws = self.workspace(text(&task, "workspace")?)?;
+        let root = dunce::canonicalize(text(wt, "repoRoot")?)?;
+        let path = dunce::canonicalize(text(wt, "path")?)?;
+        let rel = wt["relativeSubdir"].as_str().unwrap_or_default();
+        let effective = dunce::canonicalize(path.join(rel))?;
+        let registered = self.registry()?.1.into_iter().any(|r| {
+            ["taskId", "path", "repoCommonDir", "branch", "baseCommit"]
+                .iter()
+                .all(|&k| r[k] == wt[k])
+        });
+        if !registered
+            || !path.starts_with(self.home.join("worktrees"))
+            || !effective.starts_with(&path)
+            || !effective.is_dir()
+            || effective != Path::new(text(wt, "effectiveWorkspace")?)
+            || path != Path::new(text(wt, "path")?)
+            || !root.join(rel).starts_with(&ws)
+            || dunce::canonicalize(root.join(rel))? != root.join(rel)
+            || common(&root)? != Path::new(text(wt, "repoCommonDir")?)
+            || common(&path)? != Path::new(text(wt, "repoCommonDir")?)
+            || git(&path, &["symbolic-ref", "--short", "HEAD"])? != text(wt, "branch")?
+            || dunce::canonicalize(git(&path, &["rev-parse", "--show-toplevel"])?)? != path
+            || !git(&root, &["worktree", "list", "--porcelain", "-z"])?
+                .split('\0')
+                .filter_map(|s| s.strip_prefix("worktree "))
+                .any(|s| dunce::canonicalize(s).is_ok_and(|v| v == path))
+        {
+            return Err(Failure(
+                "INVALID_STATE_TRANSITION",
+                "Worktree ownership mismatch".into(),
+            ));
+        }
+        Ok(effective)
+    }
+    pub fn isolate<'a>(
+        &'a self,
+        task: &Value,
+        p: &Value,
+        ws: &Path,
+        pending: &mut Option<PendingWorktree<'a>>,
+    ) -> Result<Value> {
+        let t = text(task, "taskId")?;
+        let existing = self.worktree(t)?;
+        if p["mode"] != "workspace-write" && (existing.is_null() || p["role"] != "reviewer") {
+            return Ok(Value::Null);
+        }
+        if p["includeBaselineDrafts"] == true || p["dependsOnDrafts"] == true {
+            return Err(unsupported("Baseline draft snapshot required"));
+        }
+        let requested = p["targetBranch"].as_str().or(task["targetBranch"].as_str());
+        if !existing.is_null() {
+            self.ownership(&existing)?;
+            if common(ws)? != Path::new(text(&existing, "repoCommonDir")?)
+                || requested.is_some_and(|name| {
+                    name.trim_start_matches("refs/heads/") != existing["targetBranch"]
+                })
+            {
+                return Err(state());
+            }
+            return Ok(existing);
+        }
+        if p["useWorktree"] == false {
+            return Ok(Value::Null);
+        }
+        if !ws.ancestors().any(|a| a.join(".git").exists()) {
+            if p["useWorktree"] == true {
+                return Err(state());
+            }
+            return Ok(Value::Null);
+        }
+        let root = dunce::canonicalize(git(ws, &["rev-parse", "--show-toplevel"])?)?;
+        let repo = common(ws)?;
+        let rel = ws
+            .strip_prefix(&root)
+            .map_err(|_| state())?
+            .to_str()
+            .ok_or_else(state)?
+            .replace('\\', "/");
+        let (target, base) = branch(ws, requested)?;
+        let repo_name = repo.to_str().ok_or_else(state)?;
+        let normalized = if cfg!(windows) {
+            repo_name.to_lowercase()
+        } else {
+            repo_name.into()
+        };
+        let hash = format!("{:x}", Sha256::digest(normalized));
+        let path =
+            storage::directory(&self.home, &["worktrees", &hash[..12]])?.join(storage::safe(t)?);
+        let name = format!("zimo/{t}");
+        let (registry, mut entries) = self.registry()?;
+        if entries.iter().any(|r| r["taskId"] == t) || path.symlink_metadata().is_ok() {
+            return Err(state());
+        }
+        let mut baseline = dirty(&root, false)?;
+        for (key, val) in [
+            ("repoRoot", json!(root)),
+            ("repoCommonDir", json!(repo)),
+            ("relativeSubdir", json!(rel)),
+            ("targetBranch", json!(target)),
+            ("baseCommit", json!(base)),
+        ] {
+            baseline[key] = val;
+        }
+        if baseline["hasLocalChanges"] == true {
+            baseline["warnings"] = json!(["Local drafts were excluded from the isolated worktree"])
+        }
+        let location = path.to_str().ok_or_else(state)?;
+        git(&root, &["worktree", "add", "-b", &name, location, &base])?;
+        *pending = Some(PendingWorktree {
+            host: self,
+            root: root.clone(),
+            path: location.into(),
+            branch: name.clone(),
+            base: base.clone(),
+            committed: false,
+        });
+        let effective = path.join(&rel);
+        if !effective.is_dir()
+            || dunce::canonicalize(&effective)? != effective
+            || dunce::canonicalize(&path)? != path
+        {
+            return Err(state());
+        }
+        let at = now();
+        let record = json!({"taskId":t,"path":path,"branch":name,"repoRoot":root,"repoCommonDir":repo,"relativeSubdir":rel,"effectiveWorkspace":effective,"targetBranch":target,"baseCommit":base,"createdAt":at});
+        entries.push(record);
+        self.db.execute("INSERT INTO task_worktrees(task_id,repo_root,repo_common_dir,relative_subdir,target_branch,worktree_path,effective_workspace,branch,base_commit,baseline_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",params![t,root.to_str(),repo_name,rel,target,location,effective.to_str(),name,base,baseline,at,at])?;
+        self.save_registry(&registry, &entries)?;
+        self.worktree(t)
+    }
+
+    pub fn manage(&self, p: &Value) -> Result<Value> {
+        let tx = self.begin()?;
+        let (registry, mut entries) = self.registry()?;
+        if p["action"] == "list" {
+            return Ok(json!({"worktrees":entries}));
+        }
+        let t = text(p, "taskId")?;
+        self.idle(t)?;
+        let wt = self.worktree(t)?;
+        if wt.is_null() || !entries.iter().any(|r| r["taskId"] == t) {
+            return Ok(json!({"removed":false,"reason":"not_managed"}));
+        }
+        self.ownership(&wt)?;
+        let path = text(&wt, "path")?;
+        let status = dirty(Path::new(path), true)?;
+        if status["hasLocalChanges"] == true {
+            let mut paths = vec![];
+            for key in ["stagedPaths", "unstagedPaths", "untrackedPaths"] {
+                paths.extend(status[key].as_array().unwrap())
+            }
+            return Ok(json!({"removed":false,"reason":"dirty_worktree","dirtyPaths":paths}));
+        }
+        git(
+            Path::new(text(&wt, "repoRoot")?),
+            &["worktree", "remove", path],
+        )?;
+        entries.retain(|r| r["taskId"] != t);
+        self.save_registry(&registry, &entries)?;
+        self.db.execute("UPDATE task_worktrees SET cleanup_status='CLEANED',cleanup_error=NULL,updated_at=? WHERE task_id=?",params![now(),t])?;
+        self.db.execute("UPDATE merge_queue SET cleanup_status='CLEANED',cleanup_error=NULL,next_action=NULL,updated_at=? WHERE task_id=? AND stage IN ('MERGED','NO_CHANGES')",params![now(),t])?;
+        tx.commit()?;
+        Ok(json!({"removed":true,"reason":"removed"}))
+    }
+}

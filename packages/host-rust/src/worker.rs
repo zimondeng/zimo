@@ -112,7 +112,13 @@ impl Host {
         let key = text(p, "idempotencyKey")?;
         let tx = self.begin()?;
         let task = self.task(t)?;
-        let ws = self.workspace(text(p, "workspace")?)?;
+        let stored = self.worktree(t)?;
+        let ws = if message && !stored.is_null() && p["workspace"] == stored["effectiveWorkspace"] {
+            self.ownership(&stored)?;
+            self.workspace(text(&task, "workspace")?)?
+        } else {
+            self.workspace(text(p, "workspace")?)?
+        };
         if !ws.starts_with(self.workspace(text(&task, "workspace")?)?) {
             return Err(mismatch());
         }
@@ -121,7 +127,8 @@ impl Host {
             if ["taskId", "worker", "role", "mode"]
                 .iter()
                 .any(|&k| p[k] != existing[k])
-                || existing["workspace"] != json!(ws)
+                || (existing["workspace"] != json!(ws)
+                    && existing["workspace"] != stored["effectiveWorkspace"])
                 || existing["target"] != p["target"]
                 || (message && existing["sessionId"] != p["preferredSessionId"])
             {
@@ -168,21 +175,12 @@ impl Host {
         if !matches!(task["status"].as_str(), Some("READY" | "REVIEW")) {
             return Err(state());
         }
-        if p["useWorktree"] == true
-            || !p["dependsOn"].is_null()
-            || !self
-                .one("SELECT 1 FROM task_worktrees WHERE task_id=?", [t])?
-                .is_null()
-        {
-            return Err(unsupported("Unsupported dispatch configuration"));
-        }
-        if mode == "workspace-write" {
-            if p["useWorktree"] != false && ws.ancestors().any(|dir| dir.join(".git").exists()) {
-                return Err(unsupported("Managed Git worktree required"));
-            }
-            for rec in self.rows("SELECT workspace FROM executions WHERE mode='workspace-write' AND status IN ('STARTING','RUNNING')",[])?{
-                let other=Path::new(text(&rec,"workspace")?);
-                if ws.starts_with(other)||other.starts_with(&ws){return Err(Failure("WORKSPACE_WRITE_CONFLICT","Workspace already has a writer".into()))}
+        if let Some(deps) = p["dependsOn"].as_array() {
+            for dep in deps {
+                let dependency = self.task(dep.as_str().ok_or_else(state)?)?;
+                if dependency["status"] != "DONE" || dep == t {
+                    return Err(state());
+                }
             }
         }
         if self.db.query_row(
@@ -226,6 +224,29 @@ impl Host {
                 return Err(Failure("INVALID_STATE_TRANSITION", reason.into()));
             }
         }
+        if !self.mock && self.binary(worker).is_none() {
+            return Err(Failure("WORKER_UNAVAILABLE", "Worker unavailable".into()));
+        }
+        if p["sessionPolicy"] == "require_resume"
+            && stored.is_null()
+            && mode == "workspace-write"
+            && p["useWorktree"] != false
+            && ws.ancestors().any(|dir| dir.join(".git").exists())
+        {
+            return Err(unsupported("No isolated session"));
+        }
+        let mut pending = None;
+        let wt = self.isolate(&task, p, &ws, &mut pending)?;
+        let ws = wt["effectiveWorkspace"]
+            .as_str()
+            .map(PathBuf::from)
+            .unwrap_or(ws);
+        if mode == "workspace-write" {
+            for rec in self.rows("SELECT workspace FROM executions WHERE mode='workspace-write' AND status IN ('STARTING','RUNNING')",[])?{
+                let other=Path::new(text(&rec,"workspace")?);
+                if ws.starts_with(other)||other.starts_with(&ws){return Err(Failure("WORKSPACE_WRITE_CONFLICT","Workspace already has a writer".into()))}
+            }
+        }
         let attempt: i64 = self.db.query_row(
             "SELECT coalesce(max(attempt),0)+1 FROM executions WHERE task_id=?",
             [t],
@@ -265,9 +286,22 @@ impl Host {
             .as_str()
             .map(String::from)
             .unwrap_or_else(|| id("sess"));
-        let assembled = self.prompt(p, &task, reused)?;
+        let mut assembled = self.prompt(p, &task, reused)?;
+        if !wt.is_null() && !reused {
+            let label = if mode == "workspace-write" {
+                "Isolated Git Worktree"
+            } else {
+                "Read-Only Delivery Review Binding"
+            };
+            assembled = format!(
+                "[{label}]\nworkspace: {}\nbranch: {}\nbaseCommit: {}\n\n{assembled}",
+                ws.display(),
+                text(&wt, "branch")?,
+                text(&wt, "baseCommit")?
+            );
+        }
         let prompt = assembled.as_str();
-        let ctx = json!({"sessionReused":reused,"sessionReuseReason":reason,"nativeSessionId":prior["nativeSessionId"],"runId":task["runId"],"taskId":t,"dispatchId":dispatch,"sessionId":session,"worker":worker,"role":role,"workspace":ws,"mode":mode,"attempt":attempt,"startedAt":at,"status":"RUNNING","idempotentHit":false,"transport":transport});
+        let ctx = json!({"worktreePath":wt["path"],"worktreeBranch":wt["branch"],"baseCommit":wt["baseCommit"],"targetBranch":wt["targetBranch"],"repoCommonDir":wt["repoCommonDir"],"baseline":wt["baseline"],"sessionReused":reused,"sessionReuseReason":reason,"nativeSessionId":prior["nativeSessionId"],"runId":task["runId"],"taskId":t,"dispatchId":dispatch,"sessionId":session,"worker":worker,"role":role,"workspace":ws,"mode":mode,"attempt":attempt,"startedAt":at,"status":"RUNNING","idempotentHit":false,"transport":transport});
         let dir = storage::directory(
             &self.home,
             &["artifacts", text(&task, "runId")?, t, &dispatch],
@@ -308,6 +342,10 @@ impl Host {
             json!({"mode":mode}),
         )?;
         tx.commit()?;
+        if let Some(mut worktree) = pending.take() {
+            worktree.committed = true;
+        }
+        drop(pending);
         if let Some(cmd) = cmd {
             let ms = p["timeoutMs"]
                 .as_u64()

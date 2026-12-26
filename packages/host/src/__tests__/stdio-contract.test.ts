@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import os from "node:os";
@@ -105,6 +105,9 @@ class TestStdioClient {
     method: string,
     params: Record<string, unknown>,
   ): Promise<JsonRpcSuccessResponse | JsonRpcErrorResponse> {
+    if (this.child.exitCode !== null || this.child.signalCode !== null) {
+      throw new Error(`Host exited before ${method}. stderr=${this.stderrText}`);
+    }
     const id = this.nextId++;
     const frame = serializeNdjson({
       jsonrpc: JSONRPC_VERSION,
@@ -478,6 +481,207 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     expect(await backfill(false)).toMatchObject({ inserted: 0, skipped: 1 });
     expect(await client.call("memory_profile", { ...profile, action: "delete" })).toMatchObject({ deleted: true });
   });
+
+  it("isolates subdirectory writes and preserves local drafts and dirty worktrees", async () => {
+    const { zimoHome, workspace: root } = createDirs();
+    const workspace = path.join(root, "app");
+    fs.mkdirSync(workspace);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" });
+    git("init", "-q", "-b", "main");
+    git("config", "user.name", "Fixture");
+    git("config", "user.email", "fixture@example.invalid");
+    const source = path.join(workspace, "source");
+    fs.writeFileSync(source, "base");
+    git("add", "app/source");
+    git("commit", "-qm", "base");
+    fs.writeFileSync(source, "draft");
+    const args = ["--zimo-home", zimoHome, "--allowed-workspace", root, "--mock-workers"];
+    const host = new TestStdioClient(args);
+    clients.push(host);
+    const schemaVersion = SCHEMA_VERSION;
+    const { taskId } = RPC_METHOD_SCHEMAS.create_task.result.parse(
+      await host.call("create_task", { schemaVersion, workspace, goal: "isolate" }),
+    );
+    const request = { schemaVersion, workspace, taskId, worker: "codex", role: "developer",
+      prompt: "change", mode: "workspace-write", idempotencyKey: "isolate" };
+    if (rustHost) {
+      const db = new DatabaseSync(path.join(zimoHome, "state.sqlite"));
+      try {
+        db.exec("CREATE TRIGGER reject_dispatch BEFORE INSERT ON executions BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+        expect(await host.callRaw("dispatch_task", request)).toHaveProperty("error");
+        expect(git("branch", "--list", "zimo/" + taskId).toString()).toBe("");
+        expect(git("worktree", "list", "--porcelain").toString()).not.toContain(taskId);
+        expect(await host.call("worktree_manage", { schemaVersion, action: "list" })).toMatchObject({ worktrees: [] });
+        db.exec("DROP TRIGGER reject_dispatch");
+      } finally {
+        db.close();
+      }
+    }
+    const dispatch = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(await host.call("dispatch_task", request));
+    await host.waitForEvent(e => e.dispatchId === dispatch.dispatchId && e.eventType === "worker.finished");
+    const wt = dispatch.worktreePath!;
+    expect(dispatch.baseline?.hasLocalChanges).toBe(true);
+    expect(fs.readFileSync(path.join(wt, "app", "source"), "utf8")).toBe("base");
+    const reader = new TestStdioClient(args, "");
+    clients.push(reader);
+    expect(RPC_METHOD_SCHEMAS.query_task.result.parse(await reader.call("query_task", { schemaVersion, taskId })))
+      .toMatchObject({ worktree: { path: wt, relativeSubdir: "app", targetBranch: "main" } });
+    const untracked = path.join(wt, "app", "local");
+    fs.writeFileSync(untracked, "keep");
+    const remove = () => host.call("worktree_manage", { schemaVersion, action: "remove", taskId });
+    expect(await remove()).toMatchObject({ removed: false, reason: "dirty_worktree" });
+    expect(fs.readFileSync(untracked, "utf8")).toBe("keep");
+    fs.unlinkSync(untracked);
+    if (rustHost) {
+      fs.writeFileSync(path.join(wt, "outside"), "out of scope");
+      git("-C", wt, "add", "outside");
+      git("-C", wt, "commit", "-qm", "outside");
+      expect(await host.call("complete_task", { schemaVersion, taskId, checks: [] }))
+        .toMatchObject({ completed: false, reason: "out_of_scope_path" });
+    }
+    expect(await remove()).toMatchObject({ removed: true });
+    expect(fs.existsSync(wt)).toBe(false);
+    expect(fs.readFileSync(source, "utf8")).toBe("draft");
+  }, 15000);
+
+  it.runIf(rustHost)("opens a fresh database concurrently across hosts", async () => {
+    const { zimoHome, workspace } = createDirs();
+    const hosts = Array.from({ length: 4 }, () => new TestStdioClient(["--zimo-home", zimoHome, "--mock-workers", "--allowed-workspace", workspace]));
+    clients.push(...hosts);
+    const tasks = await Promise.all(hosts.map(host => host.call("create_task", {
+      schemaVersion: SCHEMA_VERSION, workspace, goal: "concurrent open",
+    })));
+    expect(new Set(tasks.map(task => RPC_METHOD_SCHEMAS.create_task.result.parse(task).taskId)).size).toBe(4);
+  });
+
+  async function mergeFixture() {
+    const { zimoHome, workspace } = createDirs();
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+    git(workspace, "init", "-q", "-b", "main");
+    git(workspace, "config", "user.name", "Fixture");
+    git(workspace, "config", "user.email", "fixture@example.invalid");
+    git(workspace, "commit", "--allow-empty", "-qm", "base");
+    const base = git(workspace, "rev-parse", "HEAD");
+    const args = ["--zimo-home", zimoHome, "--allowed-workspace", workspace, "--mock-workers"];
+    const host = new TestStdioClient(args);
+    const cli = new TestStdioClient([...args, "--privileged-cli"]);
+    clients.push(host, cli);
+    const schemaVersion = SCHEMA_VERSION;
+    const { taskId } = RPC_METHOD_SCHEMAS.create_task.result.parse(
+      await host.call("create_task", { schemaVersion, workspace, goal: "merge" }),
+    );
+    const request = { schemaVersion, workspace, taskId, worker: "codex", role: "developer",
+      prompt: "change", mode: "workspace-write", idempotencyKey: "merge" };
+    const dispatch = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(await host.call("dispatch_task", request));
+    await host.waitForEvent(e => e.dispatchId === dispatch.dispatchId && e.eventType === "worker.finished");
+    const wt = dispatch.worktreePath!;
+    const complete = async (verify: boolean) => RPC_METHOD_SCHEMAS.complete_task.result.parse(await host.call("complete_task", {
+      schemaVersion, taskId, checks: verify ? [{ criterion: "unit", passed: true, dispatchId: dispatch.dispatchId }] : [],
+    }));
+    fs.writeFileSync(path.join(wt, "a"), "accepted");
+    expect(await complete(true)).toMatchObject({ completed: false });
+    git(wt, "add", "a");
+    git(wt, "commit", "-qm", "feature");
+    return { git, host, cli, args, zimoHome, workspace, wt, base, complete, schemaVersion, taskId };
+  }
+
+  it.runIf(rustHost).each(["conflict", "failed check", "target advanced"])(
+    "preserves the target after %s", async scenario => {
+      const { git, cli, workspace, complete, schemaVersion, taskId } = await mergeFixture();
+      if (scenario === "conflict") {
+        fs.writeFileSync(path.join(workspace, "a"), "local");
+        git(workspace, "add", "a");
+        git(workspace, "commit", "-qm", "local");
+      }
+      const previous = git(workspace, "rev-parse", "HEAD");
+      const code = scenario === "target advanced"
+        ? "require('node:child_process').execFileSync('git',['commit','--allow-empty','-qm','advanced'],{cwd:process.argv[1]})"
+        : "process.exit(1)";
+      await cli.call("merge_authorize", { schemaVersion, workspace, taskId, action: "grant", targetBranch: "main",
+        integrationChecks: [{ name: "test", command: process.execPath, args: ["-e", code, workspace] }] });
+      const result = await complete(true);
+      if (scenario === "target advanced") {
+        expect(result).toMatchObject({ completed: false, integrationStage: "BLOCKED", reason: "target_or_delivery_changed" });
+        expect(git(workspace, "log", "-1", "--format=%s")).toBe("advanced");
+        expect(git(workspace, "rev-parse", "HEAD^")).toBe(previous);
+      } else {
+        expect(result).toMatchObject({ completed: false, integrationStage: "REWORK",
+          integration: { conflictFiles: scenario === "conflict" ? ["a"] : [] },
+          reason: scenario === "conflict" ? "merge_conflict" : "integration_check_failed" });
+        expect(git(workspace, "rev-parse", "HEAD")).toBe(previous);
+      }
+    }, 20000);
+
+  it.runIf(rustHost)("honors revocation by another Host while an integration check is running", async () => {
+    const { git, host, cli, zimoHome, workspace, base, complete, schemaVersion, taskId } = await mergeFixture();
+    const marker = path.join(zimoHome, "checking");
+    const code = `
+      const fs = require("node:fs"), marker = process.argv[1];
+      fs.writeFileSync(marker, "");
+      const timer = setInterval(() => { if (!fs.existsSync(marker)) clearInterval(timer) }, 10);
+    `;
+    const grant = RPC_METHOD_SCHEMAS.merge_authorize.result.parse(await cli.call("merge_authorize", {
+      schemaVersion, workspace, taskId, action: "grant", targetBranch: "main",
+      integrationChecks: [{ name: "pause", command: process.execPath, args: ["-e", code, marker], timeoutMs: 10000 }],
+    }));
+    const pending = complete(true).catch(error => error);
+    try {
+      const deadline = Date.now() + 8000;
+      while (!fs.existsSync(marker) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+      expect(fs.existsSync(marker)).toBe(true);
+      expect(await cli.call("merge_authorize", { schemaVersion, action: "revoke", authorizationId: grant.authorization!.authorizationId }))
+        .toMatchObject({ revokedCount: 1 });
+    } finally {
+      fs.rmSync(marker, { force: true });
+    }
+    expect(await pending).toMatchObject({ completed: false, integrationStage: "AWAITING_AUTH", reason: "merge_authorization_revoked" });
+    expect(await host.call("merge_manage", { schemaVersion, taskId, action: "status" }))
+      .toMatchObject({ integrations: [{ stage: "AWAITING_AUTH", failureReason: "merge_authorization_revoked" }] });
+    expect(git(workspace, "rev-parse", "HEAD")).toBe(base);
+  }, 20000);
+
+  it("pins delivery to verified HEAD and rechecks merge authority before squash", async () => {
+    const { git, host, cli, args, zimoHome, workspace, wt, base, complete, schemaVersion, taskId } = await mergeFixture();
+    expect(await complete(true)).toMatchObject({ completed: false, integrationStage: "AWAITING_AUTH" });
+    const grant = { schemaVersion, workspace, taskId, action: "grant", targetBranch: "main",
+      integrationChecks: [{ name: "test", command: process.execPath, args: ["-e",
+        "const db = new (require('node:sqlite').DatabaseSync)(process.argv[1]); db.exec('BEGIN IMMEDIATE; ROLLBACK'); db.close()",
+        path.join(zimoHome, "state.sqlite")] }] };
+    expect(await host.callRaw("merge_authorize", grant)).toHaveProperty("error");
+    const auth = RPC_METHOD_SCHEMAS.merge_authorize.result.parse(await cli.call("merge_authorize", grant));
+    expect(await cli.call("merge_authorize", { schemaVersion, action: "revoke", authorizationId: auth.authorization!.authorizationId }))
+      .toMatchObject({ revokedCount: 1 });
+    expect(await complete(false)).toMatchObject({ completed: false, integrationStage: "AWAITING_AUTH" });
+    expect(git(workspace, "rev-parse", "HEAD")).toBe(base);
+    git(wt, "commit", "--allow-empty", "-qm", "new head");
+    await cli.call("merge_authorize", grant);
+    expect(await complete(false)).toMatchObject({ completed: false, acceptancePassed: false });
+    const done = await complete(true);
+    expect(done).toMatchObject({ completed: true, integrationStage: "MERGED" });
+    expect(git(workspace, "rev-parse", "HEAD")).toBe(done.mergedCommit);
+    expect(git(workspace, "rev-parse", "HEAD^")).toBe(base);
+    expect(fs.readFileSync(path.join(workspace, "a"), "utf8")).toBe("accepted");
+    expect(await complete(false)).toMatchObject({ completed: true, mergedCommit: done.mergedCommit });
+    const status = { schemaVersion, taskId, action: "status" };
+    const before = RPC_METHOD_SCHEMAS.merge_manage.result.parse(await host.call("merge_manage", status));
+    expect(before.integrations).toHaveLength(2);
+    const db = new DatabaseSync(path.join(zimoHome, "state.sqlite"));
+    try {
+      expect(db.prepare("UPDATE merge_queue SET stage='MERGING', merge_intent_phase='UPDATING_REF', merged_commit=NULL WHERE task_id=? AND stage='MERGED' AND merged_commit=?")
+        .run(taskId, done.mergedCommit!).changes).toBe(1);
+      db.prepare("UPDATE tasks SET status='REVIEW' WHERE task_id=?").run(taskId);
+    } finally {
+      db.close();
+    }
+    const restarted = new TestStdioClient(args);
+    clients.push(restarted);
+    expect(await restarted.call("merge_manage", status))
+      .toMatchObject({ integrations: [
+        before.integrations![0],
+        { stage: "MERGED", mergedCommit: done.mergedCommit },
+      ] });
+    expect(git(workspace, "rev-parse", "HEAD")).toBe(done.mergedCommit);
+  }, 20000);
 
   it.runIf(rustHost)("shares state across TS, Rust and TS without replaying a write", async () => {
     const { zimoHome, workspace } = createDirs();

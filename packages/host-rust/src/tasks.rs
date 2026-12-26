@@ -121,6 +121,13 @@ impl Host {
             }
             out["budgetUsage"] = self.budget(&task)?;
             out["task"] = task;
+            out["worktree"] = self.worktree(t)?;
+            out["baseline"] = out["worktree"]["baseline"].clone();
+            out["delivery"] = self.one(
+                "SELECT * FROM task_deliveries WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
+                [t],
+            )?;
+            out["integration"] = self.latest_merge(t)?;
             out["executions"] = json!(self.rows(
                 "SELECT * FROM executions WHERE task_id=? ORDER BY attempt",
                 [t]
@@ -224,9 +231,6 @@ impl Host {
         Ok(())
     }
     pub fn decide_approval(&self, p: &Value) -> Result<Value> {
-        if p["authorizeAutoMerge"] == true {
-            return Err(unsupported("Auto-merge unavailable"));
-        }
         let tx = self.begin()?;
         let key = text(p, "approvalId")?;
         let a = self.one("SELECT * FROM approvals WHERE approval_id=?", [key])?;
@@ -260,7 +264,22 @@ impl Host {
             params![decision, by, p["comment"].as_str(), at, key],
         )?;
         self.db.execute("UPDATE tasks SET status=?,version=version+1,updated_at=?,stop_reason=? WHERE task_id=?",params![status,at,(status=="BLOCKED").then_some("approval_rejected"),t])?;
-        let result = json!({"approvalId":key,"taskId":t,"planVersion":a["planVersion"],"status":decision,"taskStatus":status,"decidedBy":by,"decidedAt":at,"comment":p["comment"]});
+        let mut result = json!({"approvalId":key,"taskId":t,"planVersion":a["planVersion"],"status":decision,"taskStatus":status,"decidedBy":by,"decidedAt":at,"comment":p["comment"]});
+        if decision == "APPROVED" && p["authorizeAutoMerge"] == true {
+            let mut grant = json!({"workspace":task["workspace"],"runId":task["runId"],"approvalId":key,"authorizedBy":by,
+                "scope":p["mergeScope"].as_str().unwrap_or("task"),"taskIds":p.get("mergeTaskIds").cloned().unwrap_or(json!([t]))});
+            for k in ["targetBranch", "integrationChecks"] {
+                if let Some(v) = p.get(k) {
+                    grant[k] = v.clone()
+                }
+            }
+            result["mergeAuthorization"] = self.grant(&grant)?;
+            self.db.execute(
+                "UPDATE tasks SET target_branch=coalesce(target_branch,?) WHERE task_id=?",
+                params![result["mergeAuthorization"]["targetBranch"].as_str(), t],
+            )?;
+        }
+        self.reconcile(text(&task, "runId")?)?;
         self.remember(
             &task,
             "approval.decided",
