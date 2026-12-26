@@ -49,7 +49,7 @@ export function executionDelta(current: Usage, previous: Usage | null, base: Usa
   const delta: Usage = { ...current, usageScope: "execution_delta" };
   const reset: string[] = [];
   for (const key of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheCreationTokens",
-    "cacheTokens", "reasoningTokens", "costUsd"] as const) {
+    "normalizedTotalInputTokens", "uncachedInputTokens", "cacheTokens", "reasoningTokens", "costUsd"] as const) {
     // Worker-native values already describe the execution, even when the
     // optimizer also supplied a cumulative value for this field.
     if (base[key] != null) {

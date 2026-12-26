@@ -195,6 +195,15 @@ export function readTraceEvents(tracePath: string): TraceEvent[] {
   return events;
 }
 
+function workerExecutionInput(usage: Usage) {
+  if (usage.usageScope === "session_cumulative") return null;
+  if (usage.normalizedTotalInputTokens != null) return usage.normalizedTotalInputTokens;
+  // The general cache summary tolerates missing counters. C1 requires complete input.
+  if (usage.cacheCreationTokens == null ||
+      (usage.inputSemantics === "exclusive_of_cache" && usage.cacheReadTokens == null)) return null;
+  return normalizeUsageMetrics(usage).normalizedTotalInputTokens;
+}
+
 /**
  * Aggregates a Host `trace.jsonl` file into per-worker transport/latency/usage
  * metrics and honest token/cost coverage ratios.
@@ -210,6 +219,7 @@ export function summarizeTraceFile(
 ): TraceSummary {
   const samples = [...runner];
   const finished = new Set<string>();
+  const attempts = new Set<string>();
   let measured = 0;
   let workerInput = 0;
   const events = readTraceEvents(tracePath);
@@ -296,6 +306,8 @@ export function summarizeTraceFile(
     pushUnique(runIds, event.runId);
     pushUnique(taskIds, event.taskId);
     pushUnique(dispatchIds, event.dispatchId);
+    if (event.dispatchId && (event.eventType === "worker.started" || event.eventType === "error"))
+      attempts.add(event.dispatchId);
 
     const tsMs = Date.parse(event.timestamp);
     const payload = event.payload ?? {};
@@ -386,13 +398,10 @@ export function summarizeTraceFile(
       activeMs += execDuration;
 
       const usage = event.usage ?? createUnavailableUsage("usage_not_recorded_in_trace");
-      // Cumulative snapshots must be differenced by the Host before they can be charged.
-      if (event.dispatchId && usage.usageScope !== "session_cumulative") {
-        const input = normalizeUsageMetrics(usage).normalizedTotalInputTokens;
-        if (input != null) {
-          measured++;
-          workerInput += input;
-        }
+      const input = workerExecutionInput(usage);
+      if (event.dispatchId && input != null) {
+        measured++;
+        workerInput += input;
       }
       if (worker) samples.push({ usage, worker,
         sessionReused: typeof payload.sessionReused === "boolean" ? payload.sessionReused : undefined });
@@ -560,7 +569,7 @@ export function summarizeTraceFile(
   };
 
   let expected = totalExecutions;
-  for (const id of startedMetaByDispatch.keys()) if (!finished.has(id)) expected++;
+  for (const id of attempts) if (!finished.has(id)) expected++;
   return {
     tracePath,
     cacheMetrics: {
@@ -691,6 +700,7 @@ function workerInputPerSuccess(cases: readonly EvalCaseResult[]) {
   let total = 0;
   let successes = 0;
   for (const item of cases) {
+    if (item.mode !== cases[0]!.mode || item.comparisonGroup !== cases[0]!.comparisonGroup) return null;
     const input = item.cacheMetrics?.workerInput;
     if (!input?.expected || input.measured !== input.expected || input.normalizedTotalInputTokens == null)
       return null;

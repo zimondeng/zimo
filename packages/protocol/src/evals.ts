@@ -123,6 +123,7 @@ export const EvalCaseResultSchema = z.object({
   stability: StabilityMetricsSchema.optional(),
   caseId: z.string().min(1),
   suite: z.string().min(1),
+  comparisonGroup: z.string().min(1).optional(),
   layer: EvalLayerSchema,
   mode: EvalModeSchema,
   passed: z.boolean(),

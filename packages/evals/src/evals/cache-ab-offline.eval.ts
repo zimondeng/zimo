@@ -6,7 +6,10 @@ import { buildEvalReport, writeEvalReport } from "../report.js";
 it("A fresh vs B affinity vs C affinity and stable prefix", async () => {
   const cases = [];
   for (const group of ["A", "B", "C"] as const) cases.push(await cacheWorkflow(group));
-  writeEvalReport(buildEvalReport({ reportId: "cache-ab-offline", mode: "offline", cases }),
+  const report = buildEvalReport({ reportId: "cache-ab-offline", mode: "offline", cases });
+  expect(report.summary.workerInputPerSuccess).toBeNull();
+  for (const row of cases) expect(row.cacheMetrics?.workerInput?.normalizedTotalInputTokens).toBeGreaterThan(0);
+  writeEvalReport(report,
     resolveEvalReportsDir(), { notes: ["Simulated tokens and USD. Per million tokens input $1, read $0.10, output $3."] });
   console.table(cases.map(c => ({ group: c.caseId, passed: c.passed, violations: c.violationCount, ...c.cacheMetrics!.team })));
   for (const c of cases) expect(c, c.violations?.join(", ")).toMatchObject({ passed: true, violationCount: 0 });

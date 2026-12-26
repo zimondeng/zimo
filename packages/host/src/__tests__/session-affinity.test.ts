@@ -75,7 +75,7 @@ it("isolates sessions, serializes dispatch, deduplicates L0 and falls back once"
 it("conserves cumulative counters and never charges a reset or missing baseline", () => {
   const base = createUnavailableUsage("none");
   for (const key of ["inputTokens", "outputTokens", "cacheReadTokens", "cacheCreationTokens",
-    "cacheTokens", "reasoningTokens", "costUsd"] as const) {
+    "normalizedTotalInputTokens", "uncachedInputTokens", "cacheTokens", "reasoningTokens", "costUsd"] as const) {
     for (const previous of [null, 0, 1, 100]) {
       for (const current of [0, 1, 100]) {
         const now = { ...base, [key]: current };

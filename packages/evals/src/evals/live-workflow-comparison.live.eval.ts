@@ -202,6 +202,7 @@ describe("P0-F Live: single-agent baseline vs Zimo benchmark", () => {
               score: grade.passed && whitelist.passed ? 1 : 0,
               durationMs: zimoDurationMs,
               workersUsed: traceSummary?.workersUsed ?? [],
+              cacheMetrics: traceSummary?.cacheMetrics,
               baseline,
               assertions: [
                 { name: "zimo_grade", passed: grade.passed },

@@ -53,7 +53,9 @@ Host 对相同的显式提示与目标、相同的摘要与上下文、重复的
 
 [离线专项评测](../packages/evals/src/evals/worker-input.eval.ts) 的重复交接样例固定使用 mock Codex 和新会话。相同输入在修改前后经 `estimateTextTokens` 估算为 135 和 81。这个样例刻意包含重复数据，未验证真实模型成功率、首交通过率或 C1 的 30% 整体目标。
 
-报告中的 `cases[].cacheMetrics.workerInput` 包含已计量和预期派发数，以及完整覆盖时的归一化 Worker 输入。每个派发只计一次，包含失败与重试，排除主模型。仅有累计快照、缺少终态或输入不可归一化时，不给出完整总量。`summary.workerInputPerSuccess` 以成功案例数为分母，缺失覆盖或无成功案例时为 `null`。比较时须保证每个案例代表一个独立任务，A、B 各自出报告，不能用混合组汇总值推断收益。
+报告中的 `cases[].cacheMetrics.workerInput` 记录已计量和预期派发数。按派发 ID 去重，计入失败、重试及只有错误事件的派发，排除主模型。Host 对同会话累计计数求差，缺少复用基线或计数器重置时保留未知。报告只接受单次归一化输入或可完整换算的原始数据。换算需要缓存写入量，输入不含缓存时还需要读取量。零值有效，缺失不能按零补齐。
+
+`summary.workerInputPerSuccess` 以成功案例数为分母。缺失覆盖、无成功案例、混合离线与在线或混合 `comparisonGroup` 时为 `null`。A/B/C 报告保留各组案例用量。比较时须保证每个案例代表一个独立任务，各组单独汇总。
 
 ```powershell
 pnpm build

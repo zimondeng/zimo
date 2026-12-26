@@ -12,7 +12,7 @@ import { summarizeTraceFile, type CacheSample } from "../report.js";
 // Offline sensitivity model, not provider pricing. No simulated amounts enter live results.
 function simulated(total: number, read: number, output: number, source: Usage["source"]): Usage {
   return { inputTokens: total - read, outputTokens: output, cacheReadTokens: read,
-    cacheCreationTokens: null, cacheTokens: read, source, reason: "offline_simulation",
+    cacheCreationTokens: 0, cacheTokens: read, source, reason: "offline_simulation",
     inputSemantics: "exclusive_of_cache", usageScope: "execution_delta",
     costEstimated: true, costSource: "offline_simulation",
     costUsd: (total - read + 0.1 * read + 3 * output) / 1e6 };
@@ -138,7 +138,7 @@ export async function cacheWorkflow(group: "A" | "B" | "C", live?: LiveBudget): 
     await run("codex", "Fix upper bound", "Updated");
     await run("claude", "Verify fix", "accepted");
     const trace = summarizeTraceFile(path.join(zimoHome, "logs", runId, "trace.jsonl"), samples);
-    return { caseId: group, suite: "cache-ab", layer: 4, mode: live ? "live" : "offline",
+    return { caseId: group, comparisonGroup: group, suite: "cache-ab", layer: 4, mode: live ? "live" : "offline",
       passed: violations.length === 0, violations, violationCount: violations.length,
       workersUsed: trace.workersUsed, durationMs: Date.now() - started, assertions: [], artifacts: [],
       cacheMetrics: trace.cacheMetrics, rounds };
