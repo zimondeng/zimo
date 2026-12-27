@@ -175,7 +175,7 @@ export interface HostRpcClient {
 interface PendingRequest {
   method: RpcMethodName;
   resolve: (value: unknown) => void;
-  reject: (error: Error) => void;
+  reject: (error: Error, confirmed?: boolean) => void;
   timer: NodeJS.Timeout;
 }
 
@@ -247,6 +247,7 @@ export class HostClient implements HostRpcClient {
   private readonly significantStderrLines: string[] = [];
   private readonly pending = new Map<number | string, PendingRequest>();
   private readonly eventListeners = new Set<HostEventListener>();
+  private dispatchUncertain = false;
   private exitError: Error | null = null;
 
   constructor(options: HostClientOptions = {}) {
@@ -256,6 +257,7 @@ export class HostClient implements HostRpcClient {
   }
 
   start(): void {
+    if (this.exitError) throw this.exitError;
     if (this.child || this.closed) {
       return;
     }
@@ -355,6 +357,10 @@ export class HostClient implements HostRpcClient {
     if (this.closed) {
       throw new Error("HostClient is closed");
     }
+    const dispatch = method === "dispatch_task" || method === "message_worker";
+    if (dispatch && this.dispatchUncertain) {
+      throw new Error("Previous dispatch outcome unknown. Check task state, Worker ownership and idempotency key before restarting.");
+    }
     this.start();
     const child = this.child;
     if (!child || !child.stdin) {
@@ -379,9 +385,13 @@ export class HostClient implements HostRpcClient {
     const effectiveTimeoutMs = timeoutMs ?? this.requestTimeoutMs;
 
     return await new Promise<RpcResultByMethod[M]>((resolve, reject) => {
+      const fail = (error: Error, confirmed = false) => {
+        if (dispatch && !confirmed) this.dispatchUncertain = true;
+        reject(error);
+      };
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(
+        fail(
           new ZimoRpcError(
             "EXECUTION_TIMEOUT",
             `Host RPC "${method}" timed out after ${effectiveTimeoutMs}ms`,
@@ -393,7 +403,7 @@ export class HostClient implements HostRpcClient {
       this.pending.set(id, {
         method,
         resolve: (value) => resolve(value as RpcResultByMethod[M]),
-        reject,
+        reject: fail,
         timer,
       });
 
@@ -403,7 +413,7 @@ export class HostClient implements HostRpcClient {
           if (entry) {
             clearTimeout(entry.timer);
             this.pending.delete(id);
-            reject(
+            fail(
               new Error(`Failed writing RPC "${method}" to zimo-host stdin: ${err.message}`),
             );
           }
@@ -846,6 +856,7 @@ export class HostClient implements HostRpcClient {
               errObj.message,
               errObj.data.details,
             ),
+            true,
           );
         } else {
           pending.reject(

@@ -603,6 +603,27 @@ function makeFakeHostClientOptions(
 }
 
 describe("Runner tool security boundary", () => {
+  it.each(["exit", "timeout", "invalid"])("stops dispatch after an uncertain Host result (%s)", async failure => {
+    const workspace = createTempDir("zimo-unknown-");
+    const log = path.join(workspace, "requests");
+    const client = new HostClient({ hostCommand: process.execPath, hostArgs: ["-e", `
+      require("node:readline").createInterface({input:process.stdin}).on("line", line => {
+        const {id, method} = JSON.parse(line);
+        require("node:fs").appendFileSync(${JSON.stringify(log)}, method);
+        if ("${failure}" === "exit") process.exit(1);
+        if ("${failure}" === "invalid") console.log(JSON.stringify({id, jsonrpc:"2.0", result:{}}));
+      });`], requestTimeoutMs: 1000 });
+    const dispatch = () => client.dispatchTask({ taskId: "task1", workspace, worker: "agy",
+      role: "planner", prompt: "Plan", mode: "read-only", idempotencyKey: "once" });
+    try {
+      await expect(dispatch()).rejects.toThrow(/exited unexpectedly|timed out|schema-invalid/);
+      await expect(dispatch()).rejects.toThrow(/exited unexpectedly|outcome unknown/);
+      expect(fs.readFileSync(log, "utf8")).toBe("dispatch_task");
+    } finally {
+      await client.close();
+    }
+  });
+
   it("rejects relative Rust Host overrides before spawning", () => {
     const client = new HostClient({ env: { ZIMO_RUST_HOST: "./zimo-host" } });
     expect(() => client.start()).toThrow("ZIMO_RUST_HOST requires an absolute executable path");
