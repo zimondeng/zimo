@@ -18,6 +18,7 @@ type Source = keyof typeof sources;
 const hanPair = /^\p{Script=Han}{2}$/u;
 const han = /\p{Script=Han}/u;
 const segmenter = new Intl.Segmenter("zh", { granularity: "word" });
+const zhSegmenterId = "intl-zh-" + (process.versions.icu ?? "unknown");
 
 function segment(text: string) {
   return text.replace(/\p{Script=Han}+/gu, run =>
@@ -50,6 +51,10 @@ export function initializeSearch(db: DatabaseSync, table: Source) {
   const fields = columns.join(",");
   for (const suffix of ["u61", "tri", "zh"]) {
     const name = table + "_fts_" + suffix;
+    if (suffix === "zh" && exists(db, name)) {
+      db.exec(`CREATE TABLE IF NOT EXISTS ${name}_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+      continue;
+    }
     if (exists(db, name)) continue;
     db.exec("SAVEPOINT init_search");
     try {
@@ -58,6 +63,7 @@ export function initializeSearch(db: DatabaseSync, table: Source) {
         db.exec(`
           CREATE VIRTUAL TABLE ${name} USING fts5(words, content='', contentless_delete=1);
           CREATE TABLE ${name}_pending(id INTEGER PRIMARY KEY);
+          CREATE TABLE IF NOT EXISTS ${name}_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
           INSERT INTO ${name}_pending SELECT ${key} FROM ${table};
           CREATE TRIGGER trg_${name}_ai AFTER INSERT ON ${table} BEGIN
             INSERT INTO ${name}_pending VALUES(new.${key}) ON CONFLICT DO NOTHING;
@@ -96,16 +102,28 @@ export function initializeSearch(db: DatabaseSync, table: Source) {
 
 function refreshWords(db: DatabaseSync, table: Source) {
   const name = table + "_fts_zh";
-  if (!db.prepare(`SELECT 1 FROM ${name}_pending LIMIT 1`).get()) return;
+  const hasMeta = exists(db, name + "_meta");
+  const current = hasMeta
+    ? (db.prepare(`SELECT value FROM ${name}_meta WHERE key='segmenter'`).get() as { value?: string } | undefined)?.value
+    : zhSegmenterId;
+  const needsRebuild = hasMeta && current !== zhSegmenterId;
+  if (!needsRebuild && !db.prepare(`SELECT 1 FROM ${name}_pending LIMIT 1`).get()) return;
   const { key, columns } = sources[table];
   db.exec("SAVEPOINT refresh_words");
   try {
+    if (needsRebuild) {
+      db.exec(`INSERT OR IGNORE INTO ${name}_pending SELECT ${key} FROM ${table};`);
+    }
     db.exec(`
       DELETE FROM ${name} WHERE rowid IN (SELECT id FROM ${name}_pending);
       INSERT INTO ${name}(rowid,words)
         SELECT ${key},zimo_words(${columns.join(" || ' ' || ")}) FROM ${table}
         WHERE ${key} IN (SELECT id FROM ${name}_pending);
       DELETE FROM ${name}_pending;`);
+    if (hasMeta) {
+      db.prepare(`INSERT INTO ${name}_meta(key,value) VALUES('segmenter',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
+        .run(zhSegmenterId);
+    }
   } catch (error) {
     db.exec("ROLLBACK TO refresh_words");
     throw error;

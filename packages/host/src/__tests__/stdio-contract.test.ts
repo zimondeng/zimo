@@ -1585,4 +1585,260 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     const exitCode = await host.close();
     expect(exitCode).toBe(0);
   });
+
+  it("matches Chinese segmentation, bigrams, mixed queries, ranking, and legacy zh index recovery", async () => {
+    const { zimoHome, workspace } = createDirs();
+    const args = ["--zimo-home", zimoHome, "--allowed-workspace", workspace, "--mock-workers"];
+    const schemaVersion = SCHEMA_VERSION;
+    const client = new TestStdioClient(args);
+    clients.push(client);
+
+    // Seed L2 entries via create_task + manual notes (via memory_upsert_note manualSource).
+    const t1 = RPC_METHOD_SCHEMAS.create_task.result.parse(await client.call("create_task", {
+      schemaVersion, workspace, goal: "SQLite 登录连续失败，配置未更新",
+    }));
+    const t2 = RPC_METHOD_SCHEMAS.create_task.result.parse(await client.call("create_task", {
+      schemaVersion, workspace, goal: "English greeting 超级数据库系统 100%",
+    }));
+    const t3 = RPC_METHOD_SCHEMAS.create_task.result.parse(await client.call("create_task", {
+      schemaVersion, workspace, goal: "中文检索与排序一致性",
+    }));
+    const t4 = RPC_METHOD_SCHEMAS.create_task.result.parse(await client.call("create_task", {
+      schemaVersion, workspace, goal: "pure ascii config without han",
+    }));
+    const t5 = RPC_METHOD_SCHEMAS.create_task.result.parse(await client.call("create_task", {
+      schemaVersion, workspace, goal: "alpha 登录 超级数据库系统 beta",
+    }));
+
+    const search = async (c: TestStdioClient, query: string, extra: Record<string, unknown> = {}) =>
+      RPC_METHOD_SCHEMAS.memory_search.result.parse(await c.call("memory_search", {
+        schemaVersion, query, workspace, ...extra,
+      }));
+
+    // L2 segmented Chinese, bigrams, mixed English+Chinese, trigram fallback, LIKE escaping & short terms.
+    expect(await search(client, "登录失败", { layer: "l2" })).toMatchObject({
+      engine: "fts5_dual",
+      totalMatched: 1,
+      hits: [{ layer: "l2", taskId: t1.taskId, score: 3, matchSource: "fts_u61" }],
+    });
+    expect(await search(client, "SQLite 配置", { layer: "l2" })).toMatchObject({
+      engine: "fts5_dual",
+      totalMatched: 1,
+      hits: [{ layer: "l2", taskId: t1.taskId, score: 3, matchSource: "fts_u61" }],
+    });
+    expect(await search(client, "录连", { layer: "l2" })).toMatchObject({
+      engine: "fts5_dual",
+      totalMatched: 1,
+      hits: [{ layer: "l2", taskId: t1.taskId, score: 3, matchSource: "fts_u61" }],
+    });
+    expect(await search(client, "SQLite 登录", { layer: "l2" })).toMatchObject({
+      engine: "fts5_dual",
+      totalMatched: 1,
+      hits: [{ layer: "l2", taskId: t1.taskId, score: 3, matchSource: "fts_u61" }],
+    });
+    expect(await search(client, "检索一致性", { layer: "l2" })).toMatchObject({
+      engine: "fts5_dual",
+      totalMatched: 1,
+      hits: [{ layer: "l2", taskId: t3.taskId, score: 3, matchSource: "fts_u61" }],
+    });
+    expect(await search(client, "SQLite 部署", { layer: "l2" })).toMatchObject({
+      engine: "fts5_dual", totalMatched: 0, hits: [],
+    });
+    for (const [query, matchSource, score, expectedTask] of [
+      ["english", "fts_u61", 3, t2.taskId],
+      ["数据库", "fts_u61", 3, t5.taskId],
+      ["级数据", "fts_tri", 2, t5.taskId],
+      ["数据", "fts_u61", 3, t5.taskId],
+      ["%", "like", 1, t2.taskId],
+      ["", "like", 1, t5.taskId],
+      ["登", "like", 1, t5.taskId],
+      ["ab", "like", 1, null],
+      ["登录 a", "like", 1, t5.taskId],
+    ] as const) {
+      const res = await search(client, query, { layer: "l2" });
+      if (expectedTask === null) {
+        expect(res.hits, query).toEqual([]);
+      } else {
+        expect(res.hits[0], query).toMatchObject({ layer: "l2", taskId: expectedTask, matchSource, score });
+      }
+    }
+    // Mixed short Han + trigram-only term hits fts_tri (score 2) rather than fts_u61 or LIKE.
+    expect(await search(client, "登录 级数据", { layer: "l2" })).toMatchObject({
+      engine: "fts5_dual",
+      totalMatched: 1,
+      hits: [{ layer: "l2", taskId: t5.taskId, score: 2, matchSource: "fts_tri" }],
+    });
+    expect((await search(client, "_", { layer: "l2" })).totalMatched).toBe(0);
+    // Pure ASCII row must not falsely match Chinese query.
+    expect((await search(client, "config 登录", { layer: "l2" })).hits.some(h => h.taskId === t4.taskId)).toBe(false);
+
+    // L1 Chinese note search, tags, update invalidation, ranking (version DESC, updated_at DESC, seq DESC), and poisoned note exclusion.
+    const n1 = RPC_METHOD_SCHEMAS.memory_upsert_note.result.parse(await client.call("memory_upsert_note", {
+      schemaVersion, scopeType: "workspace", scopeId: workspace, slug: "zh-login", category: "rule",
+      title: "登录策略", body: "SQLite 登录连续失败时暂停重试", tags: ["数据库", "排查"],
+      manualSource: { title: "manual-zh", content: "source-zh" },
+    }));
+    const n2 = RPC_METHOD_SCHEMAS.memory_upsert_note.result.parse(await client.call("memory_upsert_note", {
+      schemaVersion, scopeType: "workspace", scopeId: workspace, slug: "zh-login-v2", category: "decision",
+      title: "配置变更", body: "SQLite 登录连续失败，配置未更新", tags: ["运维"],
+      sourceEntryIds: n1.note.sourceEntryIds,
+    }));
+    // Bump n2 to version 2 so it ranks ahead of n1 (version 1) for same-score Chinese queries.
+    await client.call("memory_upsert_note", {
+      schemaVersion, scopeType: "workspace", scopeId: workspace, slug: "zh-login-v2", category: "decision",
+      title: "配置变更", body: "SQLite 登录连续失败，配置未更新", tags: ["运维"],
+      sourceEntryIds: n1.note.sourceEntryIds,
+    });
+    expect(await search(client, "排查", { layer: "l1" })).toMatchObject({
+      engine: "fts5_dual", totalMatched: 1, hits: [{ layer: "l1", id: n1.note.noteId, score: 3, matchSource: "fts_u61" }],
+    });
+    const bothNotes = await search(client, "登录失败", { layer: "l1" });
+    expect(bothNotes.hits.map(h => h.id)).toEqual([n2.note.noteId, n1.note.noteId]);
+
+    // Update n1 body -> old Chinese phrase disappears from zh FTS, new term matches.
+    await client.call("memory_upsert_note", {
+      schemaVersion, scopeType: "workspace", scopeId: workspace, slug: "zh-login", category: "rule",
+      title: "登录策略", body: "改为人工核查缓存", tags: ["排查"],
+      sourceEntryIds: n1.note.sourceEntryIds,
+    });
+    expect((await search(client, "登录失败", { layer: "l1" })).hits.map(h => h.id)).toEqual([n2.note.noteId]);
+    expect((await search(client, "核查缓存", { layer: "l1" })).hits.map(h => h.id)).toEqual([n1.note.noteId]);
+
+    // Combined L1+L2 search orders L2 before L1 when scores tie.
+    const combined = await search(client, "登录失败");
+    expect(combined.hits.map(h => h.layer)).toEqual(["l2", "l1"]);
+    expect(combined.hits[1]!.id).toBe(n2.note.noteId);
+
+    // Drop zh FTS tables & pending queues to simulate a legacy database, then reopen and verify recovery.
+    await client.close();
+    const db = new DatabaseSync(path.join(zimoHome, "state.sqlite"));
+    try {
+      db.exec(`
+        DROP TRIGGER trg_memory_entries_fts_zh_ai;
+        DROP TRIGGER trg_memory_entries_fts_zh_au;
+        DROP TRIGGER trg_memory_entries_fts_zh_ad;
+        DROP TABLE memory_entries_fts_zh_pending;
+        DROP TABLE memory_entries_fts_zh;
+        DROP TRIGGER trg_memory_notes_fts_zh_ai;
+        DROP TRIGGER trg_memory_notes_fts_zh_au;
+        DROP TRIGGER trg_memory_notes_fts_zh_ad;
+        DROP TABLE memory_notes_fts_zh_pending;
+        DROP TABLE memory_notes_fts_zh;
+      `);
+      // Insert a poisoned active note referencing a missing source entry.
+      const ts = new Date().toISOString();
+      db.prepare(`INSERT INTO memory_notes(note_id,slug,scope_type,scope_id,category,title,body,tags_json,source_entry_ids_json,status,version,created_at,updated_at)
+        VALUES('note_zh_poison','zh-poison','workspace',?,'rule','中毒记录','登录连续失败','[]','["missing_src"]','active',99,?,?)`).run(workspace, ts, ts);
+    } finally {
+      db.close();
+    }
+    const reopened = new TestStdioClient(args);
+    clients.push(reopened);
+    const recovered = await search(reopened, "登录失败");
+    expect(recovered.engine).toBe("fts5_dual");
+    expect(recovered.hits.map(h => h.layer)).toEqual(["l2", "l1"]);
+    expect(recovered.hits.some(h => h.id === "note_zh_poison")).toBe(false);
+    expect(recovered.totalMatched).toBe(2);
+    // Deletion trigger cleans zh index cleanly.
+    await reopened.close();
+    const check = new DatabaseSync(path.join(zimoHome, "state.sqlite"));
+    try {
+      check.prepare("DELETE FROM memory_notes WHERE note_id=?").run(n2.note.noteId);
+      expect(check.prepare("SELECT rowid FROM memory_notes_fts_zh WHERE memory_notes_fts_zh MATCH '\"配置\"'").all()).toEqual([]);
+      expect(check.prepare("PRAGMA integrity_check").get()).toMatchObject({ integrity_check: "ok" });
+    } finally {
+      check.close();
+    }
+  });
+
+  it.runIf(rustHost)("produces identical Chinese search results across TS and Rust hosts on the same database", async () => {
+    const { zimoHome, workspace } = createDirs();
+    const args = ["--zimo-home", zimoHome, "--allowed-workspace", workspace, "--mock-workers"];
+    const schemaVersion = SCHEMA_VERSION;
+    const queries = [
+      { query: "登录失败" },
+      { query: "SQLite 登录" },
+      { query: "SQLite 配置" },
+      { query: "录连" },
+      { query: "数据库" },
+      { query: "级数据" },
+      { query: "登录 级数据" },
+      { query: "一致性" },
+      { query: "检索一致性" },
+      { query: "工作区隔离" },
+      { query: "中文工作区隔离" },
+      { query: "数据库 连接池" },
+      { query: "授权 合并" },
+      { query: "  登录失败  " },
+      { query: "登录 a" },
+      { query: "100%" },
+      { query: "%" },
+      { query: "_" },
+      { query: "" },
+    ];
+    const summarize = async (client: TestStdioClient) => {
+      const out = [];
+      for (const q of queries) {
+        const res = RPC_METHOD_SCHEMAS.memory_search.result.parse(
+          await client.call("memory_search", { schemaVersion, workspace, ...q }),
+        );
+        out.push({
+          query: res.query,
+          engine: res.engine,
+          totalMatched: res.totalMatched,
+          hits: res.hits.map(h => ({ layer: h.layer, id: h.id, score: h.score, matchSource: h.matchSource })),
+        });
+      }
+      return out;
+    };
+
+    // 1. TS creates Chinese records, Rust searches them (including pending rows queued by TS).
+    const tsWriter = new TestStdioClient(args, "");
+    clients.push(tsWriter);
+    const tsTask1 = RPC_METHOD_SCHEMAS.create_task.result.parse(await tsWriter.call("create_task", {
+      schemaVersion, workspace, goal: "SQLite 登录连续失败，配置未更新",
+    }));
+    await tsWriter.call("create_task", {
+      schemaVersion, workspace, goal: "English greeting 超级数据库系统 100%",
+    });
+    await tsWriter.call("create_task", {
+      schemaVersion, workspace, goal: "中文检索与排序一致性及工作区隔离",
+    });
+    const tsNote = RPC_METHOD_SCHEMAS.memory_upsert_note.result.parse(await tsWriter.call("memory_upsert_note", {
+      schemaVersion, scopeType: "workspace", scopeId: workspace, slug: "ts-zh", category: "decision",
+      title: "数据库连接池策略", body: "授权合并前确认 SQLite 登录连续失败", tags: ["授权", "连接池"],
+      taskId: tsTask1.taskId, manualSource: { title: "源", content: "确认" },
+    }));
+    await tsWriter.close();
+
+    // Rust reads the TS-written pending queue before TS ever searches it.
+    const rustReader = new TestStdioClient(args, rustHost);
+    clients.push(rustReader);
+    const rustFirst = await summarize(rustReader);
+    // Rust also writes a new Chinese task & note, leaving rows pending for TS.
+    await rustReader.call("create_task", {
+      schemaVersion, workspace, goal: "Rust 新增数据库连接池与授权合并检查",
+    });
+    await rustReader.call("memory_upsert_note", {
+      schemaVersion, scopeType: "workspace", scopeId: workspace, slug: "rust-zh", category: "rule",
+      title: "Rust 中文规则", body: "中文检索与排序一致性保持不变", tags: ["检索"],
+      sourceEntryIds: tsNote.note.sourceEntryIds,
+    });
+    const rustAfterWrite = await summarize(rustReader);
+    await rustReader.close();
+
+    // TS searches both TS-written and Rust-written rows.
+    const tsReader = new TestStdioClient(args, "");
+    clients.push(tsReader);
+    const tsAfterRust = await summarize(tsReader);
+    expect(rustAfterWrite).toEqual(tsAfterRust);
+
+    // Also verify the initial Rust read matches a fresh TS read on the pre-Rust state.
+    const tsCheck = await summarize(tsReader);
+    expect(tsCheck).toEqual(rustAfterWrite);
+    // Sanity check: TS-written pending rows were actually indexed by Rust.
+    expect(rustFirst.find(q => q.query === "登录失败")?.hits.length).toBeGreaterThanOrEqual(2);
+    expect(rustFirst.find(q => q.query === "数据库 连接池")?.hits.map(h => h.id)).toContain(tsNote.note.noteId);
+    expect(rustFirst.find(q => q.query === "授权 合并")?.hits.map(h => h.id)).toContain(tsNote.note.noteId);
+  });
 });

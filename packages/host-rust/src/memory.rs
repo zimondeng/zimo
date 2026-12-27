@@ -1,4 +1,6 @@
 use super::*;
+use icu_segmenter::{WordSegmenter, options::WordBreakInvariantOptions};
+use regex::Regex;
 use rusqlite::{
     OpenFlags,
     hooks::{AuthAction, AuthContext, Authorization},
@@ -6,7 +8,61 @@ use rusqlite::{
     params, params_from_iter,
     types::Value as Sql,
 };
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
+
+const ZH_SEGMENTER_ID: &str = "icu4x-2.4.0-dict";
+static HAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{Script=Han}").unwrap());
+static HAN_RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{Script=Han}+").unwrap());
+static HAN_PAIR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\p{Script=Han}{2}$").unwrap());
+static ZH_SEGMENTER: LazyLock<icu_segmenter::WordSegmenterBorrowed<'static>> =
+    LazyLock::new(|| WordSegmenter::new_dictionary(WordBreakInvariantOptions::default()));
+
+fn sanitize_fts_query(query: &str) -> String {
+    query
+        .split_whitespace()
+        .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+fn segment_zh(text: &str) -> String {
+    HAN_RUN
+        .replace_all(text, |caps: &regex::Captures<'_>| {
+            let run = &caps[0];
+            let mut parts = Vec::new();
+            let mut prev = 0;
+            for idx in ZH_SEGMENTER.segment_str(run) {
+                if idx > prev {
+                    parts.push(&run[prev..idx]);
+                }
+                prev = idx;
+            }
+            format!(" {} ", parts.join(" "))
+        })
+        .into_owned()
+}
+
+fn index_text(text: &str) -> String {
+    if !HAN.is_match(text) {
+        return String::new();
+    }
+    let mut seen = HashSet::new();
+    let mut pairs = Vec::new();
+    for m in HAN_RUN.find_iter(text) {
+        let chars: Vec<(usize, char)> = m.as_str().char_indices().collect();
+        for w in chars.windows(2) {
+            let end = w[1].0 + w[1].1.len_utf8();
+            let pair = &m.as_str()[w[0].0..end];
+            if seen.insert(pair) {
+                pairs.push(pair);
+            }
+        }
+    }
+    format!("{} {}", segment_zh(text), pairs.join(" "))
+}
 
 pub fn clip(s: &str, mut limit: usize) -> &str {
     if s.len() <= limit {
@@ -113,27 +169,106 @@ impl Host {
         stats["dbSizeBytes"] = json!(self.home.join("state.sqlite").metadata()?.len());
         Ok(stats)
     }
+    fn refresh_words(&self, table: &str, columns_expr: &str) -> Result<()> {
+        let name = format!("{table}_fts_zh");
+        let pending = format!("{name}_pending");
+        let meta = format!("{name}_meta");
+        if !self.db.table_exists(None, pending.as_str())? {
+            return Ok(());
+        }
+        let has_meta = self.db.table_exists(None, meta.as_str())?;
+        let needs_rebuild = |conn: &Connection| -> Result<bool> {
+            if !has_meta {
+                return Ok(false);
+            }
+            let current = match conn.query_row(
+                &format!("SELECT value FROM {meta} WHERE key='segmenter'"),
+                [],
+                |r| r.get::<_, String>(0),
+            ) {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e.into()),
+            };
+            Ok(current.as_deref() != Some(ZH_SEGMENTER_ID))
+        };
+        let has_pending: bool = self.db.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {pending} LIMIT 1)"),
+            [],
+            |r| r.get(0),
+        )?;
+        if !needs_rebuild(&self.db)? && !has_pending {
+            return Ok(());
+        }
+        let tx = self.begin()?;
+        let rebuild = needs_rebuild(&self.db)?;
+        if rebuild {
+            self.db.execute(
+                &format!("INSERT OR IGNORE INTO {pending} SELECT seq FROM {table}"),
+                [],
+            )?;
+        }
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = self.db.prepare(&format!(
+                "SELECT seq,{columns_expr} FROM {table} WHERE seq IN (SELECT id FROM {pending})"
+            ))?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        self.db.execute(
+            &format!("DELETE FROM {name} WHERE rowid IN (SELECT id FROM {pending})"),
+            [],
+        )?;
+        {
+            let mut insert = self
+                .db
+                .prepare(&format!("INSERT INTO {name}(rowid,words) VALUES(?,?)"))?;
+            for (seq, combined) in rows {
+                insert.execute(params![seq, index_text(&combined)])?;
+            }
+        }
+        self.db.execute(&format!("DELETE FROM {pending}"), [])?;
+        if has_meta {
+            self.db.execute(
+                &format!(
+                    "INSERT INTO {meta}(key,value) VALUES('segmenter',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+                ),
+                [ZH_SEGMENTER_ID],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn search(&self, p: &Value) -> Result<Value> {
         let query = p["query"]
             .as_str()
             .ok_or_else(|| invalid("Missing query"))?;
-        let terms = query.split_whitespace().collect::<Vec<_>>();
-        let limit = p["limit"].as_i64().unwrap_or(20);
+        let trimmed = query.trim();
+        let terms = trimmed.split_whitespace().collect::<Vec<_>>();
+        let limit = p["limit"].as_i64().unwrap_or(20).min(100);
         let mut hits = vec![];
         let mut total = 0;
         let mut engine = "like";
-        let fts = terms
-            .iter()
-            .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        let use_fts = !terms.is_empty()
-            && terms.iter().all(|s| s.chars().count() >= 3)
-            && !query.contains('\0');
+        let use_fts = !terms.is_empty() && !trimmed.contains('\0');
+        let opt_text = |v: &Value| match v.as_str() {
+            Some(s) => Sql::Text(s.to_owned()),
+            None => Sql::Null,
+        };
+        let opt_json = |v: Option<&Value>| match v {
+            Some(val) if !val.is_null() => Sql::Text(val.to_string()),
+            _ => Sql::Null,
+        };
         for fulltext in [use_fts, false] {
-            for (notes, table, body) in [
-                (false, "memory_entries", "content"),
-                (true, "memory_notes", "body"),
+            let mut used_fts = false;
+            for (notes, table, body, cols_expr) in [
+                (false, "memory_entries", "content", "title || ' ' || content"),
+                (
+                    true,
+                    "memory_notes",
+                    "body",
+                    "title || ' ' || body || ' ' || tags_json",
+                ),
             ] {
                 if (notes
                     && (p["layer"] == "l2"
@@ -146,78 +281,144 @@ impl Host {
                     continue;
                 }
                 let (fields, filters, order, layer) = if notes {
-                    ("note_id id,category,scope_type,scope_id,source_entry_ids_json",
-                    "status=?4 AND (?5 IS NULL OR category IN (SELECT value FROM json_each(?5)))
-                    AND (?3 IS NULL OR (scope_type='workspace' AND scope_id=?3)) AND (?6 IS NULL OR updated_at>=?6)
+                    (
+                        "note_id id,category,scope_type,scope_id,source_entry_ids_json",
+                        "status=? AND (? IS NULL OR category IN (SELECT value FROM json_each(?)))
+                    AND (? IS NULL OR (scope_type='workspace' AND scope_id=?)) AND (? IS NULL OR updated_at>=?)
                     AND (status!='active' OR EXISTS(SELECT 1 FROM json_each(source_entry_ids_json) JOIN memory_entries ON entry_id=value))",
-                    "version DESC,updated_at DESC,","l1")
+                        "version DESC,updated_at DESC,",
+                        "l1",
+                    )
                 } else {
-                    ("entry_id id,kind,workspace,worker",
-                    "(?4 IS NULL OR worker=?4) AND (?5 IS NULL OR kind IN (SELECT value FROM json_each(?5)))
-                    AND (?3 IS NULL OR workspace=?3) AND (?6 IS NULL OR created_at>=?6)","","l2")
+                    (
+                        "entry_id id,kind,workspace,worker",
+                        "(? IS NULL OR worker=?) AND (? IS NULL OR kind IN (SELECT value FROM json_each(?)))
+                    AND (? IS NULL OR workspace=?) AND (? IS NULL OR created_at>=?)",
+                        "",
+                        "l2",
+                    )
                 };
-                let (join, priority, pattern) = if fulltext
+                let has_u61 = fulltext
                     && self
                         .db
-                        .table_exists(None, format!("{table}_fts_u61").as_str())?
-                {
-                    engine = "fts5_u61";
-                    let mut branches = format!(
-                        "SELECT rowid rid,1 priority FROM {table}_fts_u61 WHERE {table}_fts_u61 MATCH ?7"
-                    );
-                    if self
+                        .table_exists(None, format!("{table}_fts_u61").as_str())?;
+                let has_zh = has_u61
+                    && HAN.is_match(trimmed)
+                    && self
                         .db
-                        .table_exists(None, format!("{table}_fts_tri").as_str())?
-                    {
-                        engine = "fts5_dual";
-                        branches += &format!(
-                            " UNION ALL SELECT rowid rid,2 priority FROM {table}_fts_tri WHERE {table}_fts_tri MATCH ?7"
+                        .table_exists(None, format!("{table}_fts_zh").as_str())?;
+                let (short, long): (Vec<&str>, Vec<&str>) =
+                    terms.iter().copied().partition(|t| t.chars().count() < 3);
+                let needs_like = short.iter().any(|t| !has_zh || !HAN_PAIR.is_match(t));
+                let mut args = Vec::new();
+                let (join, priority) = if has_u61 && !needs_like {
+                    used_fts = true;
+                    let has_tri = self
+                        .db
+                        .table_exists(None, format!("{table}_fts_tri").as_str())?;
+                    engine = if has_tri { "fts5_dual" } else { "fts5_u61" };
+                    if has_zh {
+                        self.refresh_words(table, cols_expr)?;
+                    }
+                    let mut branches = vec![format!(
+                        "SELECT rowid rid,1 priority FROM {table}_fts_u61 WHERE {table}_fts_u61 MATCH ?"
+                    )];
+                    args.push(Sql::Text(sanitize_fts_query(trimmed)));
+                    if has_tri && !long.is_empty() {
+                        let mut tri_branch = format!(
+                            "SELECT rowid rid,2 priority FROM {table}_fts_tri WHERE {table}_fts_tri MATCH ?"
                         );
+                        args.push(Sql::Text(sanitize_fts_query(&long.join(" "))));
+                        if !short.is_empty() {
+                            tri_branch += &format!(
+                                " AND rowid IN (SELECT rowid FROM {table}_fts_zh WHERE {table}_fts_zh MATCH ?)"
+                            );
+                            args.push(Sql::Text(sanitize_fts_query(&short.join(" "))));
+                        }
+                        branches.push(tri_branch);
+                    }
+                    if has_zh {
+                        let zh_text = terms
+                            .iter()
+                            .map(|t| {
+                                if HAN_PAIR.is_match(t) {
+                                    (*t).to_owned()
+                                } else {
+                                    segment_zh(t)
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        branches.push(format!(
+                            "SELECT rowid rid,1 priority FROM {table}_fts_zh WHERE {table}_fts_zh MATCH ?"
+                        ));
+                        args.push(Sql::Text(sanitize_fts_query(&zh_text)));
                     }
                     (
                         format!(
-                            "JOIN (SELECT rid,min(priority) priority FROM ({branches}) GROUP BY rid) ON seq=rid WHERE"
+                            "JOIN (SELECT rid,min(priority) priority FROM ({}) GROUP BY rid) ON seq=rid WHERE",
+                            branches.join(" UNION ALL ")
                         ),
                         "priority",
-                        fts.clone(),
                     )
                 } else {
+                    engine = "like";
                     let tags = if notes {
                         " AND instr(lower(tags_json),lower(value))=0"
                     } else {
                         ""
                     };
+                    args.push(Sql::Text(json!(terms).to_string()));
                     (
                         format!(
-                            "WHERE NOT EXISTS(SELECT 1 FROM json_each(?7) WHERE instr(lower(title),lower(value))=0 AND instr(lower({body}),lower(value))=0{tags}) AND"
+                            "WHERE NOT EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(title),lower(value))=0 AND instr(lower({body}),lower(value))=0{tags}) AND"
                         ),
                         "3",
-                        json!(terms).to_string(),
                     )
                 };
+                let run_id = opt_text(&p["runId"]);
+                let task_id = opt_text(&p["taskId"]);
+                let ws = opt_text(&p["workspace"]);
+                let since = opt_text(&p["since"]);
+                args.push(run_id.clone());
+                args.push(run_id);
+                args.push(task_id.clone());
+                args.push(task_id);
+                if notes {
+                    let cats = opt_json(p.get("categories"));
+                    args.push(Sql::Text(p["status"].as_str().unwrap_or("active").to_owned()));
+                    args.push(cats.clone());
+                    args.push(cats);
+                    args.push(ws.clone());
+                    args.push(ws);
+                    args.push(since.clone());
+                    args.push(since);
+                } else {
+                    let worker = opt_text(&p["worker"]);
+                    let kinds = opt_json(p.get("kinds"));
+                    args.push(worker.clone());
+                    args.push(worker);
+                    args.push(kinds.clone());
+                    args.push(kinds);
+                    args.push(ws.clone());
+                    args.push(ws);
+                    args.push(since.clone());
+                    args.push(since);
+                }
+                args.push(Sql::Integer(limit));
                 let sql = format!(
-                    "SELECT {fields},seq,title,substr({body},1,320) snippet,run_id,task_id,created_at,{priority} AS priority,count(*) OVER() total FROM {table} {join} (?1 IS NULL OR run_id=?1) AND (?2 IS NULL OR task_id=?2) AND {filters} ORDER BY priority,{order}seq DESC LIMIT ?8"
+                    "SELECT {fields},seq,title,substr({body},1,320) snippet,run_id,task_id,created_at,{priority} AS priority,count(*) OVER() total FROM {table} {join} (? IS NULL OR run_id=?) AND (? IS NULL OR task_id=?) AND {filters} ORDER BY priority,{order}seq DESC LIMIT ?"
                 );
-                let rows = self.rows(
-                    &sql,
-                    params![
-                        p["runId"].as_str(),
-                        p["taskId"].as_str(),
-                        p["workspace"].as_str(),
-                        if notes {
-                            Some(p["status"].as_str().unwrap_or("active"))
-                        } else {
-                            p["worker"].as_str()
-                        },
-                        p.get(if notes { "categories" } else { "kinds" }),
-                        p["since"].as_str(),
-                        pattern,
-                        limit
-                    ],
-                )?;
+                let mut stmt = self.db.prepare(&sql)?;
+                let rows = stmt
+                    .query_map(params_from_iter(args), |r| storage::row(r, false))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
                 total += rows.first().and_then(|r| r["total"].as_i64()).unwrap_or(0);
                 for mut hit in rows {
                     let priority = hit["priority"].as_i64().unwrap_or(3);
+                    if let Some(s) = hit["snippet"].as_str() {
+                        hit["snippet"] = json!(clip(s, 320));
+                    }
                     hit["matchSource"] = json!(match priority {
                         1 => "fts_u61",
                         2 => "fts_tri",
@@ -231,14 +432,15 @@ impl Host {
                 }
             }
             if !hits.is_empty()
-                || !fulltext
-                || !query
+                || !used_fts
+                || !trimmed
                     .chars()
                     .any(|c| !c.is_alphanumeric() && !c.is_whitespace())
             {
                 break;
             }
             engine = "like";
+            total = 0;
         }
         hits.sort_by_key(|h| std::cmp::Reverse(h["score"].as_i64()));
         hits.truncate(limit as usize);
