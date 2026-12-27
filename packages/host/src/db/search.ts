@@ -38,9 +38,15 @@ function exists(db: DatabaseSync, name: string) {
   return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
 }
 
+const registered = new WeakSet<DatabaseSync>();
+
 export function initializeSearch(db: DatabaseSync, table: Source) {
   const { key, columns } = sources[table];
-  db.function("zimo_words", indexText);
+  // Replacing a function during an FTS rebuild can fail with active statements.
+  if (!registered.has(db)) {
+    db.function("zimo_words", indexText);
+    registered.add(db);
+  }
   const fields = columns.join(",");
   for (const suffix of ["u61", "tri", "zh"]) {
     const name = table + "_fts_" + suffix;

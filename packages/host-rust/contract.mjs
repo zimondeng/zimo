@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createRequire } from "node:module";
 import { CLI_ONLY_RPC_METHODS, RPC_METHOD_SCHEMAS, RPC_ERROR_NUMERIC_CODES, SCHEMA_VERSION, ZimoConfigSchema } from "../protocol/dist/index.js";
-import { initializeHostSchema, HOST_SQLITE_PRAGMAS } from "../host/dist/db/schema.js";
+import { initializeHostSchema, HOST_SQLITE_PRAGMAS, HOST_COLUMN_ADDITIONS } from "../host/dist/db/schema.js";
 import { ALLOWED_MEMORY_SQL_TABLES } from "../host/dist/memory/sql-sandbox.js";
 import { createMockWorkerAdapters } from "../host/dist/adapters/mock-adapter.js";
 import { createDefaultWorkerAdapterList } from "../host/dist/adapters/registry.js";
@@ -48,10 +48,10 @@ writeFileSync(join(out, "contract.json"), JSON.stringify({
 // creates the shadow tables and implicit indices when replaying this schema.
 const db = new DatabaseSync(":memory:");
 initializeHostSchema(db);
-const ddl = db.prepare(`SELECT sql FROM sqlite_schema
+const ddl = db.prepare(`SELECT name, type, sql FROM sqlite_schema
   WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
   AND name NOT IN (SELECT name FROM pragma_table_list WHERE type='shadow')
-  ORDER BY rowid`).all().map(row => row.sql + ";").join("\n");
-writeFileSync(join(out, "schema.sql"), ddl);
+  ORDER BY type != 'table', rowid`).all();
+writeFileSync(join(out, "schema.json"), JSON.stringify({ objects: ddl, additions: HOST_COLUMN_ADDITIONS }));
 writeFileSync(join(out, "pragmas.sql"), HOST_SQLITE_PRAGMAS);
 db.close();

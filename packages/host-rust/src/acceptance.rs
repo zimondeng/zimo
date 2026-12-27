@@ -160,6 +160,10 @@ impl Host {
             json!({"completed":done,"missingCriteria":missing,"failedCriteria":failed}),
         )?;
         tx.commit()?;
+        if integration["stage"] == "NO_CHANGES" {
+            self.cleanup_done(t)?;
+            integration = self.latest_merge(t)?;
+        }
         if !integration.is_null() {
             self.emit(
                 &task,

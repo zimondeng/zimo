@@ -5,18 +5,69 @@ use sha2::{Digest, Sha256};
 
 pub fn open(home: &Path) -> Result<Connection> {
     let mut db = Connection::open(home.join("state.sqlite"))?;
-    db.execute_batch(include_str!(concat!(env!("OUT_DIR"), "/pragmas.sql")))?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // Read the transaction snapshot, not connection-local table metadata from before the lock.
-    if !tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runs')",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? {
-        tx.execute_batch(include_str!(concat!(env!("OUT_DIR"), "/schema.sql")))?;
+    // Switching a newly created database to WAL can return BUSY without invoking the busy handler.
+    for attempt in 1..=6 {
+        match db.execute_batch(include_str!(concat!(env!("OUT_DIR"), "/pragmas.sql"))) {
+            Err(err)
+                if attempt < 6
+                    && err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(25 * attempt));
+            }
+            result => {
+                result?;
+                break;
+            }
+        }
     }
-    tx.prepare("SELECT original_prompt,integration_checks_json FROM tasks LIMIT 0")
-        .map_err(|_| unsupported("Open this older database with the TS Host first"))?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Use the transaction snapshot and only SQL exported from the build-time schema.
+    let schema: Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/schema.json")))?;
+    let existing = tx
+        .prepare("SELECT name FROM sqlite_schema")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    let missing = schema["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|obj| !existing.contains(obj["name"].as_str().unwrap()));
+    for obj in missing.clone().filter(|obj| obj["type"] == "table") {
+        tx.execute_batch(obj["sql"].as_str().unwrap())?;
+    }
+    for (table, columns) in schema["additions"].as_object().unwrap() {
+        let names = tx
+            .prepare(&format!("PRAGMA table_info({table})"))?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for col in columns.as_array().unwrap() {
+            let definition = col.as_str().unwrap();
+            if !names
+                .iter()
+                .any(|n| n == definition.split_whitespace().next().unwrap())
+            {
+                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {definition}"))?;
+            }
+        }
+    }
+    for obj in missing.filter(|obj| obj["type"] != "table") {
+        tx.execute_batch(obj["sql"].as_str().unwrap())?;
+    }
+    for source in ["memory_entries", "memory_notes"] {
+        for suffix in ["u61", "tri", "zh"] {
+            let name = format!("{source}_fts_{suffix}");
+            if !existing.contains(&name) && tx.table_exists(None, name.as_str())? {
+                if suffix == "zh" {
+                    tx.execute_batch(&format!(
+                        "INSERT OR IGNORE INTO {name}_pending SELECT seq FROM {source}"
+                    ))?;
+                } else {
+                    tx.execute_batch(&format!("INSERT INTO {name}({name}) VALUES('rebuild')"))?;
+                }
+            }
+        }
+    }
     tx.commit()?;
     Ok(db)
 }

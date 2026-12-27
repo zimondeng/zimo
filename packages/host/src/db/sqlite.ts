@@ -537,7 +537,13 @@ export class HostDatabase {
       enableForeignKeyConstraints: true,
       timeout: 15_000,
     });
-    initializeHostSchema(this.db);
+    // Two first launches can race while SQLite switches to WAL despite busy_timeout.
+    try {
+      withSqliteBusyRetry(() => initializeHostSchema(this.db));
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
     this.sessionsByTask = this.db.prepare(
       "SELECT * FROM sessions WHERE task_id=? ORDER BY last_used_at DESC, rowid DESC",
     );

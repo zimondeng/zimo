@@ -297,6 +297,16 @@ CREATE INDEX IF NOT EXISTS idx_memory_notes_status ON memory_notes(status, categ
 CREATE INDEX IF NOT EXISTS idx_memory_profiles_expires_at ON memory_profiles(expires_at);
 `;
 
+export const HOST_COLUMN_ADDITIONS = {
+  sessions: ["target_json TEXT", "workspace TEXT", "role TEXT", "mode TEXT", "model TEXT", "transport TEXT",
+    "memory_watermark TEXT", "last_used_at TEXT", "reuse_count INTEGER NOT NULL DEFAULT 0",
+    "last_usage_snapshot_json TEXT"],
+  executions: ["session_reused INTEGER", "session_reuse_reason TEXT",
+    "transport TEXT NOT NULL DEFAULT 'native-cli'", "host_pid INTEGER", "workspace TEXT"],
+  tasks: ["original_prompt TEXT", "budget_json TEXT", "stop_reason TEXT", "target_branch TEXT", "integration_checks_json TEXT"],
+  task_acceptance: ["head_commit TEXT"],
+};
+
 export function initializeHostSchema(db: DatabaseSync): void {
   db.exec("PRAGMA busy_timeout = 15000;");
   db.exec("PRAGMA foreign_keys = ON;");
@@ -309,21 +319,25 @@ export function initializeHostSchema(db: DatabaseSync): void {
   }
   db.exec("PRAGMA synchronous = NORMAL;");
 
+  // Hold the writer lock from schema inspection through ALTER TABLE.
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    migrateHostSchema(db);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+function migrateHostSchema(db: DatabaseSync): void {
   db.exec(HOST_SQLITE_DDL);
   db.exec(HOST_MEMORY_SQLITE_DDL);
   initializeSearch(db, "memory_entries");
   initializeSearch(db, "memory_notes");
 
   // Forward-compatible migrations for existing state.sqlite files.
-  for (const [table, additions] of Object.entries({
-    sessions: ["target_json TEXT", "workspace TEXT", "role TEXT", "mode TEXT", "model TEXT", "transport TEXT",
-      "memory_watermark TEXT", "last_used_at TEXT", "reuse_count INTEGER NOT NULL DEFAULT 0",
-      "last_usage_snapshot_json TEXT"],
-    executions: ["session_reused INTEGER", "session_reuse_reason TEXT",
-      "transport TEXT NOT NULL DEFAULT 'native-cli'", "host_pid INTEGER", "workspace TEXT"],
-    tasks: ["original_prompt TEXT", "budget_json TEXT", "stop_reason TEXT", "target_branch TEXT", "integration_checks_json TEXT"],
-    task_acceptance: ["head_commit TEXT"],
-  })) {
+  for (const [table, additions] of Object.entries(HOST_COLUMN_ADDITIONS)) {
     const existing = db.prepare(`PRAGMA table_info(${table})`).all();
     for (const column of additions) {
       if (!existing.some(row => row.name === column.split(" ")[0]))

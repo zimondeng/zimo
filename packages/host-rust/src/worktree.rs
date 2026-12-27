@@ -438,6 +438,29 @@ impl Host {
         self.worktree(t)
     }
 
+    pub fn cleanup_done(&self, t: &str) -> Result<Value> {
+        let item = self.latest_merge(t)?;
+        if self.task(t)?["status"] != "DONE"
+            || !matches!(item["stage"].as_str(), Some("MERGED" | "NO_CHANGES"))
+        {
+            return Err(state());
+        }
+        if item["cleanupStatus"] == "CLEANED" {
+            return Ok(json!({"removed":false,"reason":"already_cleaned"}));
+        }
+        let result=self.manage(&json!({"action":"remove","taskId":t})).unwrap_or_else(|Failure(_,message)|json!({"removed":false,"reason":"cleanup_failed","message":message}));
+        if result["removed"] != true {
+            let tx = self.begin()?;
+            let at = now();
+            let error = result["message"].as_str().or(result["reason"].as_str());
+            self.db.execute("UPDATE task_worktrees SET cleanup_status='FAILED',cleanup_error=?,updated_at=? WHERE task_id=? AND cleanup_status!='CLEANED'",params![error,at,t])?;
+            self.db.execute("UPDATE merge_queue SET cleanup_status='FAILED',cleanup_error=?,next_action=?,updated_at=? WHERE queue_id=? AND cleanup_status!='CLEANED'",
+                params![error,format!("Retry worktree cleanup: zimo worktree remove {t}"),at,text(&item,"queueId")?])?;
+            tx.commit()?;
+        }
+        Ok(result)
+    }
+
     pub fn manage(&self, p: &Value) -> Result<Value> {
         let tx = self.begin()?;
         let (registry, mut entries) = self.registry()?;
@@ -452,6 +475,12 @@ impl Host {
         }
         self.ownership(&wt)?;
         let path = text(&wt, "path")?;
+        let item = self.latest_merge(t)?;
+        if matches!(item["stage"].as_str(), Some("MERGED" | "NO_CHANGES"))
+            && git(Path::new(path), &["rev-parse", "HEAD"])? != item["headCommit"]
+        {
+            return Ok(json!({"removed":false,"reason":"worktree_head_changed"}));
+        }
         let status = dirty(Path::new(path), true)?;
         if status["hasLocalChanges"] == true {
             let mut paths = vec![];

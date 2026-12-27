@@ -330,7 +330,7 @@ impl Host {
         self.reconcile(text(&task, "runId")?)?;
         tx.commit()?;
         if success {
-            let _ = self.manage(&json!({"action":"remove","taskId":t}));
+            self.cleanup_done(t)?;
         }
         let updated = self.latest_merge(t)?;
         self.emit(&task, "integration.updated", stage, updated.clone())?;
@@ -361,12 +361,25 @@ impl Host {
             return Ok(json!({"cancelled":false,"reason":"no_integration_found"}));
         };
         if matches!(item["stage"].as_str(), Some("MERGED" | "NO_CHANGES")) {
-            if action == "retry" && p["retryCleanup"] == true {
-                return Ok(json!({"cleanup":self.manage(&json!({"action":"remove","taskId":t}))?}));
+            if action == "retry" {
+                let cleanup = self.cleanup_done(t)?;
+                let updated = self.latest_merge(t)?;
+                self.emit(
+                    &self.task(t)?,
+                    "integration.updated",
+                    text(&updated, "stage")?,
+                    updated.clone(),
+                )?;
+                return Ok(
+                    json!({"cleanup":cleanup,"integrations":[updated],"mergedCommit":item["mergedCommit"]}),
+                );
             }
             return Ok(
                 json!({"cancelled":false,"reason":"already_merged_no_rollback","mergedCommit":item["mergedCommit"]}),
             );
+        }
+        if action == "retry" && p["retryCleanup"] == true {
+            return Err(state());
         }
         let tx = self.begin()?;
         self.idle(t)?;

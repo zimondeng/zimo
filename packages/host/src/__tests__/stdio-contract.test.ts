@@ -584,7 +584,41 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     expect(fs.readFileSync(source, "utf8")).toBe("draft");
   }, 15000);
 
-  it.runIf(rustHost)("opens a fresh database concurrently across hosts", async () => {
+  it("upgrades missing legacy columns and rebuilds the search index without losing tasks", async () => {
+    const { zimoHome, workspace } = createDirs();
+    const args = ["--zimo-home", zimoHome, "--mock-workers", "--allowed-workspace", workspace];
+    const first = new TestStdioClient(args, "");
+    clients.push(first);
+    const schemaVersion = SCHEMA_VERSION;
+    const { taskId } = RPC_METHOD_SCHEMAS.create_task.result.parse(await first.call("create_task",
+      { schemaVersion, workspace, goal: "LegacyMigrationFixture" }));
+    await first.close();
+    const db = new DatabaseSync(path.join(zimoHome, "state.sqlite"));
+    try {
+      db.exec("ALTER TABLE executions DROP COLUMN workspace; ALTER TABLE tasks DROP COLUMN original_prompt;");
+      db.exec("DROP INDEX idx_sessions_task_used; ALTER TABLE sessions DROP COLUMN last_used_at;");
+      db.exec("DROP TRIGGER trg_memory_entries_fts_tri_ai; DROP TRIGGER trg_memory_entries_fts_tri_au; DROP TRIGGER trg_memory_entries_fts_tri_ad; DROP TABLE memory_entries_fts_tri");
+    } finally {
+      db.close();
+    }
+    const upgraded = new TestStdioClient(args);
+    clients.push(upgraded);
+    expect(await upgraded.call("query_task", { schemaVersion, taskId })).toMatchObject({
+      task: { taskId, goal: "LegacyMigrationFixture" },
+    });
+    const check = new DatabaseSync(path.join(zimoHome, "state.sqlite"), { readOnly: true });
+    try {
+      expect(check.prepare("SELECT original_prompt FROM tasks WHERE task_id=?").get(taskId)).toBeDefined();
+      check.prepare("SELECT workspace FROM executions LIMIT 0").all();
+      check.prepare("SELECT last_used_at FROM sessions INDEXED BY idx_sessions_task_used LIMIT 0").all();
+      expect(check.prepare("SELECT rowid FROM memory_entries_fts_tri WHERE memory_entries_fts_tri MATCH 'MigrationFixture'").all()).toHaveLength(1);
+      expect(check.prepare("PRAGMA integrity_check").get()).toMatchObject({ integrity_check: "ok" });
+    } finally {
+      check.close();
+    }
+  });
+
+  it("opens a fresh database concurrently across hosts", async () => {
     const { zimoHome, workspace } = createDirs();
     const hosts = Array.from({ length: 4 }, () => new TestStdioClient(["--zimo-home", zimoHome, "--mock-workers", "--allowed-workspace", workspace]));
     clients.push(...hosts);
@@ -616,8 +650,8 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     const dispatch = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(await host.call("dispatch_task", request));
     await host.waitForEvent(e => e.dispatchId === dispatch.dispatchId && e.eventType === "worker.finished");
     const wt = dispatch.worktreePath!;
-    const complete = async (verify: boolean) => RPC_METHOD_SCHEMAS.complete_task.result.parse(await host.call("complete_task", {
-      schemaVersion, taskId, checks: verify ? [{ criterion: "unit", passed: true, dispatchId: dispatch.dispatchId }] : [],
+    const complete = async (verify: boolean, noChangesReason?: string) => RPC_METHOD_SCHEMAS.complete_task.result.parse(await host.call("complete_task", {
+      schemaVersion, taskId, noChangesReason, checks: verify ? [{ criterion: "unit", passed: true, dispatchId: dispatch.dispatchId }] : [],
     }));
     fs.writeFileSync(path.join(wt, "a"), "accepted");
     expect(await complete(true)).toMatchObject({ completed: false });
@@ -647,6 +681,39 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
       .toMatchObject({ task: { status: "BLOCKED", stopReason: "rework_budget_exhausted" } });
     expect(git(workspace, "rev-parse", "HEAD")).toBe(target);
     expect(fs.readFileSync(path.join(workspace, "a"), "utf8")).toBe("local");
+  }, 20000);
+
+  it("cleans an accepted no-change delivery without advancing the target", async () => {
+    const { git, workspace, wt, base, complete } = await mergeFixture();
+    git(wt, "revert", "--no-edit", "HEAD");
+    expect(await complete(true, "No change needed")).toMatchObject({ completed: true,
+      integrationStage: "NO_CHANGES", integration: { cleanupStatus: "CLEANED" } });
+    expect(fs.existsSync(wt)).toBe(false);
+    expect(git(workspace, "rev-parse", "HEAD")).toBe(base);
+  }, 20000);
+
+  it("retries locked worktree cleanup without replaying a completed merge", async () => {
+    const { git, host, cli, workspace, wt, complete, schemaVersion, taskId } = await mergeFixture();
+    git(workspace, "worktree", "lock", "--reason", "fixture hold", wt);
+    await cli.call("merge_authorize", { schemaVersion, workspace, taskId, action: "grant", targetBranch: "main" });
+    const done = await complete(true);
+    expect(done).toMatchObject({ completed: true, integrationStage: "MERGED", integration: { cleanupStatus: "FAILED" } });
+    const retry = { schemaVersion, taskId, action: "retry", retryCleanup: true };
+    git(workspace, "worktree", "unlock", wt);
+    const draft = path.join(wt, "draft.txt");
+    fs.writeFileSync(draft, "keep me");
+    expect(await cli.call("merge_manage", retry)).toMatchObject({ cleanup: { removed: false },
+      mergedCommit: done.mergedCommit, integrations: [{ cleanupStatus: "FAILED" }] });
+    expect(fs.readFileSync(draft, "utf8")).toBe("keep me");
+    fs.unlinkSync(draft);
+    expect(await cli.call("merge_manage", retry)).toMatchObject({ cleanup: { removed: true },
+      mergedCommit: done.mergedCommit, integrations: [{ cleanupStatus: "CLEANED", cleanupError: null }] });
+    expect(fs.existsSync(wt)).toBe(false);
+    expect(await host.call("query_task", { schemaVersion, taskId })).toMatchObject({
+      task: { status: "DONE" }, worktree: { cleanupStatus: "CLEANED" },
+    });
+    expect(await complete(false)).toMatchObject({ completed: true, mergedCommit: done.mergedCommit });
+    expect(git(workspace, "rev-parse", "HEAD")).toBe(done.mergedCommit);
   }, 20000);
 
   it.runIf(rustHost).each(["conflict", "failed check", "target advanced"])(
