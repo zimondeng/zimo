@@ -2,6 +2,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import {
   acquireUpdateLock,
   detectInstallContext,
@@ -297,38 +298,13 @@ async function downloadToFileWithSha256(
 
     const hash = crypto.createHash("sha256");
     let size = 0;
-    const out = fs.createWriteStream(destPath);
-    try {
-      const reader = res.body.getReader();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          break;
-        }
-        if (value && value.byteLength > 0) {
-          hash.update(value);
-          size += value.byteLength;
-          if (!out.write(value)) {
-            await new Promise<void>((resolve, reject) => {
-              out.once("drain", resolve);
-              out.once("error", reject);
-            });
-          }
-        }
+    await pipeline(res.body, async function* (chunks) {
+      for await (const chunk of chunks) {
+        hash.update(chunk);
+        size += chunk.byteLength;
+        yield chunk;
       }
-      await new Promise<void>((resolve, reject) => {
-        out.end((err?: Error | null) => {
-          if (err) {
-            reject(err);
-          } else {
-            resolve();
-          }
-        });
-      });
-    } catch (err) {
-      out.destroy();
-      throw err;
-    }
+    }, fs.createWriteStream(destPath));
     return { sha256: hash.digest("hex"), size };
   } catch (err) {
     try {
