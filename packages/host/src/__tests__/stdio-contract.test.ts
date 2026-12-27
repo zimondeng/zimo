@@ -732,7 +732,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
 
   it.runIf(rustHost).each(["conflict", "failed check", "target advanced"])(
     "preserves the target after %s", async scenario => {
-      const { git, cli, workspace, complete, schemaVersion, taskId } = await mergeFixture();
+      const { git, cli, zimoHome, workspace, complete, schemaVersion, taskId } = await mergeFixture();
       if (scenario === "conflict") {
         fs.writeFileSync(path.join(workspace, "a"), "local");
         git(workspace, "add", "a");
@@ -741,7 +741,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
       const previous = git(workspace, "rev-parse", "HEAD");
       const code = scenario === "target advanced"
         ? "require('node:child_process').execFileSync('git',['commit','--allow-empty','-qm','advanced'],{cwd:process.argv[1]})"
-        : "process.exit(1)";
+        : "console.log('unit failure'); console.log(['-----BEGIN ' + 'PRIVATE KEY-----', 'private-' + 'fixture', '-----END ' + 'PRIVATE KEY-----'].join('\\n')); console.error('TOKEN=fixture-private'); process.exitCode=1";
       await cli.call("merge_authorize", { schemaVersion, workspace, taskId, action: "grant", targetBranch: "main",
         integrationChecks: [{ name: "test", command: process.execPath, args: ["-e", code, workspace] }] });
       const result = await complete(true);
@@ -753,6 +753,24 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
         expect(result).toMatchObject({ completed: false, integrationStage: "REWORK",
           integration: { conflictFiles: scenario === "conflict" ? ["a"] : [] },
           reason: scenario === "conflict" ? "merge_conflict" : "integration_check_failed" });
+        if (scenario === "failed check") {
+          const failed = result.integration!.failedChecks[0]!;
+          expect(failed).toMatchObject({ passed: false, exitCode: 1, summary: "[REDACTED]" });
+          expect(failed.artifactId).toBeTruthy();
+          expect(JSON.stringify(failed)).not.toContain("fixture-private");
+          const db = new DatabaseSync(path.join(zimoHome, "state.sqlite"), { readOnly: true });
+          try {
+            const art = db.prepare("SELECT kind, producer, locator FROM artifacts WHERE task_id=? AND artifact_id=?")
+              .get(taskId, failed.artifactId!);
+            expect(art).toMatchObject({ kind: "test_result", producer: "host:integration:test" });
+            const body = fs.readFileSync(String(art!.locator), "utf8");
+            expect(body).toContain("## stdout\nunit failure");
+            expect(body).toContain("## stderr\n[REDACTED]");
+            expect(body).not.toContain("fixture-private");
+            expect(body).not.toContain("private-fixture");
+            expect(body).toContain("unit failure\n[REDACTED]");
+          } finally { db.close(); }
+        }
         expect(git(workspace, "rev-parse", "HEAD")).toBe(previous);
       }
     }, 20000);
@@ -799,12 +817,20 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     expect(await complete(false)).toMatchObject({ completed: false, integrationStage: "AWAITING_AUTH" });
     expect(git(workspace, "rev-parse", "HEAD")).toBe(base);
     git(wt, "commit", "--allow-empty", "-qm", "new head");
+    const head = git(wt, "rev-parse", "HEAD");
     await cli.call("merge_authorize", grant);
     expect(await complete(false)).toMatchObject({ completed: false, acceptancePassed: false });
     const done = await complete(true);
     expect(done).toMatchObject({ completed: true, integrationStage: "MERGED" });
     expect(git(workspace, "rev-parse", "HEAD")).toBe(done.mergedCommit);
     expect(git(workspace, "rev-parse", "HEAD^")).toBe(base);
+    const message = git(workspace, "log", "-1", "--format=%B");
+    expect(message).toContain("zimo(" + taskId + "): merge");
+    for (const trailer of ["Task: " + taskId, "Run: " + done.integration!.runId,
+      "Delivery: " + done.integration!.deliveryId, "Plan-Version: v" + done.integration!.planVersion,
+      "Base-Commit: " + base, "Head-Commit: " + head, "Target-Branch: main"]) {
+      expect(message).toContain("Zimo-" + trailer);
+    }
     expect(fs.readFileSync(path.join(workspace, "a"), "utf8")).toBe("accepted");
     expect(await complete(false)).toMatchObject({ completed: true, mergedCommit: done.mergedCommit });
     const status = { schemaVersion, taskId, action: "status" };

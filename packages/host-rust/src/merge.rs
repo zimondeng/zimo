@@ -7,7 +7,42 @@ use std::{
 use tasks::state;
 use worktree::{branch, dirty, git};
 
-fn check_command(path: &Path, check: &Value) -> Result<Value> {
+fn commit_message(task: &Value, delivery: &Value) -> Result<String> {
+    let goal = storage::redact_text(text(task, "goal")?)
+        .split(['\r', '\n'])
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let goal = goal.trim().chars().take(72).collect::<String>();
+    let title = if goal.is_empty() {
+        "task delivery"
+    } else {
+        &goal
+    };
+    let t = text(task, "taskId")?;
+    let mut message = format!(
+        "zimo({t}): {title}\n\nZimo-Task: {t}\nZimo-Run: {}\nZimo-Delivery: {}\nZimo-Plan-Version: v{}\nZimo-Base-Commit: {}\nZimo-Head-Commit: {}\nZimo-Target-Branch: {}",
+        text(task, "runId")?,
+        text(delivery, "deliveryId")?,
+        delivery["planVersion"],
+        text(delivery, "baseCommit")?,
+        text(delivery, "headCommit")?,
+        text(delivery, "targetBranch")?
+    );
+    let ids = delivery["evidenceArtifactIds"]
+        .as_array()
+        .ok_or_else(state)?;
+    if !ids.is_empty() {
+        let evidence = ids
+            .iter()
+            .map(|id| id.as_str().ok_or_else(state))
+            .collect::<Result<Vec<_>>>()?;
+        message.push_str(&format!("\nZimo-Evidence: {}", evidence.join(",")));
+    }
+    Ok(message)
+}
+
+fn check_command(host: &Host, task: &Value, path: &Path, check: &Value) -> Result<Value> {
     let name = text(check, "name")?;
     let command = text(check, "command")?;
     let args = check["args"]
@@ -17,34 +52,54 @@ fn check_command(path: &Path, check: &Value) -> Result<Value> {
         .filter_map(Value::as_str)
         .collect::<Vec<_>>();
     let mut cmd = process::child_command(command);
-    cmd.current_dir(path)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.current_dir(path).args(&args).stderr(Stdio::piped());
     let start = Instant::now();
     let timeout = Duration::from_millis(check["timeoutMs"].as_u64().unwrap_or(120000));
-    let mut code = None;
-    let mut summary = "launch_failed";
-    if let Ok(mut child) = process::spawn_group(&mut cmd) {
-        loop {
-            if let Some(exit) = child.try_wait()? {
-                code = exit.code();
-                summary = if exit.success() { "passed" } else { "failed" };
-                break;
-            }
-            if start.elapsed() >= timeout {
-                child.kill()?;
-                child.wait()?;
-                summary = "timeout";
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-    Ok(
-        json!({"name":name,"command":command,"exitCode":code,"passed":code==Some(0),"durationMs":start.elapsed().as_millis(),"artifactId":null,"summary":summary}),
-    )
+    let (code, stdout, stderr) = match worktree::bounded_output(&mut cmd, timeout, 16 * 1024 * 1024)
+    {
+        Ok(out) => (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ),
+        Err(err) => (None, String::new(), err.1),
+    };
+    let duration = start.elapsed().as_millis();
+    let command = std::iter::once(command)
+        .chain(args)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let log = storage::redact_text(&format!(
+        "# Integration check: {name}\ncommand: {command}\nexitCode: {}\n\n## stdout\n{stdout}\n\n## stderr\n{stderr}",
+        json!(code)
+    ));
+    let art = host.artifact(
+        task,
+        "test_result",
+        task["planVersion"].as_i64().unwrap_or(1).max(1),
+        &format!("{}.log", id("check")),
+        &log,
+        &format!("host:integration:{}", storage::redact_text(name)),
+    )?;
+    let summary = if !stderr.trim().is_empty() {
+        stderr.trim()
+    } else if !stdout.trim().is_empty() {
+        stdout.trim()
+    } else if code == Some(0) {
+        "passed"
+    } else {
+        "failed"
+    };
+    let summary = storage::redact_text(summary)
+        .replace(['\r', '\n'], " ")
+        .chars()
+        .take(240)
+        .collect::<String>();
+    Ok(json!({
+        "name":storage::redact_text(name), "command":storage::redact_text(&command),
+        "exitCode":code,"passed":code==Some(0),"durationMs":duration,
+        "artifactId":art["artifactId"],"summary":summary
+    }))
 }
 
 impl Host {
@@ -71,7 +126,7 @@ impl Host {
         }
     }
 
-    fn merge_gate(&self, item: &Value) -> Result<(Value, Value, Value)> {
+    fn merge_gate(&self, item: &Value) -> Result<(Value, Value, Value, Value)> {
         let t = text(item, "taskId")?;
         let task = self.task(t)?;
         self.idle(t)?;
@@ -134,7 +189,7 @@ impl Host {
             }
             if let Some(d)=c["dispatchId"].as_str()&&self.one("SELECT 1 FROM executions WHERE task_id=? AND dispatch_id=? AND status='SUCCEEDED' AND coalesce(plan_version,0)=?",params![t,d,task["planVersion"].as_i64()])?.is_null(){return Err(state())}
         }
-        Ok((task, wt, grant))
+        Ok((task, wt, grant, delivery))
     }
 
     pub fn process_merge(&self, item: &Value) -> Result<Value> {
@@ -144,7 +199,7 @@ impl Host {
         if item["stage"] != "MERGE_PENDING" {
             return Err(state());
         }
-        let (task, wt, grant) = self.merge_gate(item)?;
+        let (task, wt, grant, delivery) = self.merge_gate(item)?;
         if !self.one("SELECT 1 FROM merge_queue WHERE repo_common_dir=? AND target_branch=? AND stage='MERGING'",params![text(item,"repoCommonDir")?,text(item,"targetBranch")?])?.is_null(){return Err(state())}
         let root = Path::new(text(&wt, "repoRoot")?);
         let target = text(item, "targetBranch")?;
@@ -177,7 +232,7 @@ impl Host {
                     "-p",
                     &base,
                     "-m",
-                    &format!("Zimo delivery {t}"),
+                    &commit_message(&task, &delivery)?,
                 ],
             )?;
             let checks = grant["integrationChecks"].as_array().ok_or_else(state)?;
@@ -192,7 +247,13 @@ impl Host {
                 let s = path.to_str().ok_or_else(state)?;
                 git(root, &["worktree", "add", "--detach", s, &commit])?;
                 for check in checks {
-                    let result = check_command(&path, check)?;
+                    let result = match check_command(self, &task, &path, check) {
+                        Ok(result) => result,
+                        Err(_) => {
+                            failure = Some("integration_evidence_failed");
+                            break;
+                        }
+                    };
                     if result["passed"] != true {
                         failure = Some("integration_check_failed")
                     }

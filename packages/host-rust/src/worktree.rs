@@ -53,41 +53,57 @@ impl Drop for PendingWorktree<'_> {
     }
 }
 
-fn bounded_output(
+pub fn bounded_output(
     cmd: &mut Command,
     timeout: Duration,
     limit: u64,
-) -> Result<(ExitStatus, Vec<u8>)> {
+) -> Result<std::process::Output> {
     let start = Instant::now();
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped());
     let mut child = process::spawn_group(cmd)?;
-    let timed_out = || Failure("EXECUTION_TIMEOUT", "Git command timed out".into());
+    let timed_out = || Failure("EXECUTION_TIMEOUT", "Command timed out".into());
     let result = (|| {
-        // Bound both a descendant holding stdout open and a leader that closes stdout early.
-        let pipe = child.inner().stdout.take().ok_or_else(state)?;
+        // Drain both pipes concurrently, including inherited handles held by descendants.
         let (tx, rx) = mpsc::channel();
-        thread::Builder::new().spawn(move || {
-            let mut bytes = Vec::new();
-            let read = pipe.take(limit + 1).read_to_end(&mut bytes);
-            let _ = tx.send(read.map(|_| bytes));
-        })?;
-        let stdout = rx
-            .recv_timeout(timeout.saturating_sub(start.elapsed()))
-            .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => timed_out(),
-                mpsc::RecvTimeoutError::Disconnected => state(),
-            })??;
-        if stdout.len() as u64 > limit {
-            return Err(Failure(
-                "INVALID_STATE_TRANSITION",
-                "Git output exceeds limit".into(),
-            ));
+        let read = |mut pipe: Box<dyn Read + Send>, index: usize| {
+            let tx = tx.clone();
+            thread::Builder::new().spawn(move || {
+                let mut bytes = Vec::new();
+                let read = pipe.by_ref().take(limit + 1).read_to_end(&mut bytes);
+                let _ = tx.send(read.map(|_| (index, bytes)));
+            })
+        };
+        read(Box::new(child.inner().stdout.take().ok_or_else(state)?), 0)?;
+        let mut pipes = 1;
+        if let Some(stderr) = child.inner().stderr.take() {
+            read(Box::new(stderr), 1)?;
+            pipes += 1;
         }
+        drop(tx);
+        let mut output = [vec![], vec![]];
+        for _ in 0..pipes {
+            let (index, bytes) = rx
+                .recv_timeout(timeout.saturating_sub(start.elapsed()))
+                .map_err(|error| match error {
+                    mpsc::RecvTimeoutError::Timeout => timed_out(),
+                    mpsc::RecvTimeoutError::Disconnected => state(),
+                })??;
+            if bytes.len() as u64 > limit {
+                return Err(Failure(
+                    "INVALID_STATE_TRANSITION",
+                    "Command output exceeds limit".into(),
+                ));
+            }
+            output[index] = bytes;
+        }
+        let [stdout, stderr] = output;
         loop {
             if let Some(status) = child.inner().try_wait()? {
-                return Ok((status, stdout));
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
             }
             if start.elapsed() >= timeout {
                 return Err(timed_out());
@@ -128,7 +144,9 @@ pub fn git_output(ws: &Path, args: &[&str]) -> Result<(ExitStatus, Vec<u8>)> {
     } else {
         (15, 16 * 1024 * 1024)
     };
-    bounded_output(&mut cmd, Duration::from_secs(seconds), limit)
+    cmd.stderr(Stdio::null());
+    let output = bounded_output(&mut cmd, Duration::from_secs(seconds), limit)?;
+    Ok((output.status, output.stdout))
 }
 
 pub fn git(ws: &Path, args: &[&str]) -> Result<String> {
@@ -510,11 +528,15 @@ mod tests {
     #[test]
     fn bounded_git_output_preserves_exit_and_rejects_truncation() {
         let mut cmd = node("process.stdout.write('a\\0b'); process.exitCode=1");
-        let (status, bytes) = bounded_output(&mut cmd, Duration::from_secs(5), 3).unwrap();
-        assert_eq!(status.code(), Some(1));
-        assert_eq!(bytes, b"a\0b");
+        let output = bounded_output(&mut cmd, Duration::from_secs(5), 3).unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, b"a\0b");
         let err = bounded_output(&mut cmd, Duration::from_secs(5), 2).unwrap_err();
-        assert_eq!(err.1, "Git output exceeds limit");
+        assert_eq!(err.1, "Command output exceeds limit");
+        let mut cmd = node("process.stderr.write('abcd'); setTimeout(()=>{}, 10000)");
+        cmd.stderr(Stdio::piped());
+        let err = bounded_output(&mut cmd, Duration::from_secs(5), 3).unwrap_err();
+        assert_eq!(err.1, "Command output exceeds limit");
     }
 
     #[test]

@@ -157,19 +157,23 @@ pub fn directory(home: &Path, parts: &[&str]) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub fn redact_text(text: &str) -> String {
+    static SECRET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?s:.*?)(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)|\bAKIA[0-9A-Z]{16}\b|\bBearer\s+[a-z0-9._~+/=-]{8,}|\bsk-[a-z0-9_-]{16,}|\bgh[pousr]_[a-z0-9]{20,}|\bxox[baprs]-[a-z0-9-]{10,}|\bAIza[a-z0-9_-]{20,}|(?:API_KEY|SECRET|TOKEN|PASSWORD)\s*=\s*[^\s"'\x60]+"#).unwrap()
+    });
+    SECRET.replace_all(text, "[REDACTED]").into_owned()
+}
+
 pub fn redact(v: &mut Value, depth: u8) {
     static KEY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new("(?i)api[_-]?key|secret|token|password|passwd|authorization|cookie|credential|private[_-]?key").unwrap()
-    });
-    static SECRET: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\bBearer\s+[a-z0-9._~+/=-]{8,}|\bsk-[a-z0-9_-]{16,}|\bgh[pousr]_[a-z0-9]{20,}|\bxox[baprs]-[a-z0-9-]{10,}|\bAIza[a-z0-9_-]{20,}|(?:API_KEY|SECRET|TOKEN|PASSWORD)\s*=\s*[^\s"'\x60]+"#).unwrap()
     });
     if depth > 8 {
         *v = json!("[TRUNCATED]");
         return;
     }
     match v {
-        Value::String(s) => *s = SECRET.replace_all(s.as_str(), "[REDACTED]").into_owned(),
+        Value::String(s) => *s = redact_text(s),
         Value::Array(a) => {
             for item in a {
                 redact(item, depth + 1)
@@ -233,7 +237,9 @@ impl Host {
     ) -> Result<Value> {
         let (run, t) = (text(task, "runId")?, text(task, "taskId")?);
         let mut parts = vec!["artifacts", run, t];
-        if let Some((_, dispatch)) = producer.split_once(':') {
+        if producer.starts_with("host:integration:") {
+            parts.push("integration");
+        } else if let Some((_, dispatch)) = producer.split_once(':') {
             parts.push(dispatch)
         }
         let path = directory(&self.home, &parts)?.join(safe(name)?);
@@ -277,7 +283,16 @@ impl Host {
     fn artifact_file(&self, art: &Value) -> Result<fs::File> {
         let path = Path::new(text(art, "locator")?);
         let mut parts = vec!["artifacts", text(art, "runId")?, text(art, "taskId")?];
-        if let Some((_, dispatch)) = text(art, "producer")?.split_once(':') {
+        let producer = text(art, "producer")?;
+        if producer.starts_with("host:integration:") {
+            let subdir = path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .filter(|name| *name == "integration" || name.starts_with("integration-"))
+                .ok_or_else(|| invalid("Invalid integration artifact path"))?;
+            parts.push(subdir);
+        } else if let Some((_, dispatch)) = producer.split_once(':') {
             parts.push(dispatch)
         }
         let dir = directory(&self.home, &parts)?;
