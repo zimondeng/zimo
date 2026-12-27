@@ -389,7 +389,10 @@ async function main() {
     const artifact = lines.trim().split("\n").map(line => JSON.parse(line))
       .find(row => row.target?.name === "zimo-host" && row.executable);
     if (!artifact) throw new Error("Missing Rust Host build artifact");
-    rustHost = { binary: artifact.executable, revision, packageId: artifact.package_id.split("#").pop() };
+    const packageId = artifact.package_id.split("#").pop();
+    if (packageId !== "zimo-host@" + version)
+      throw new Error(`Rust Host ${packageId} does not match Runner ${version}. Run scripts/bump-version.mjs first.`);
+    rustHost = { binary: artifact.executable, revision, packageId };
   }
 
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-release-build-"));

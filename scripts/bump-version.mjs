@@ -26,6 +26,17 @@ const packageJsonPaths = [
   "packages/evals/package.json",
 ];
 
+// Keep --locked builds usable without requiring Cargo on the release coordinator.
+for (const [file, section] of [
+  ["Cargo.toml", /(^\[package\]\r?\nname = "zimo-host"\r?\nversion = ")[^"]+"/m],
+  ["Cargo.lock", /(^\[\[package\]\]\r?\nname = "zimo-host"\r?\nversion = ")[^"]+"/m],
+]) {
+  const target = path.join(repoRoot, "packages/host-rust", file);
+  const raw = fs.readFileSync(target, "utf8");
+  if (!section.test(raw)) throw new Error(`Missing zimo-host version in ${file}`);
+  fs.writeFileSync(target, raw.replace(section, (_, prefix) => prefix + nextVersion + '"'));
+}
+
 for (const rel of packageJsonPaths) {
   const fullPath = path.join(repoRoot, rel);
   if (!fs.existsSync(fullPath)) {
