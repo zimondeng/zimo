@@ -10,6 +10,7 @@ mod notes;
 mod process;
 mod queue;
 mod recovery;
+mod schema;
 mod storage;
 mod tasks;
 mod usage;
@@ -98,7 +99,6 @@ struct Host {
     roots: Vec<PathBuf>,
     privileged: bool,
     mock: bool,
-    validators: HashMap<String, jsonschema::Validator>,
 }
 
 impl Host {
@@ -174,7 +174,6 @@ impl Host {
             roots,
             privileged,
             mock,
-            validators: HashMap::new(),
             pending: None,
             queued: Vec::new(),
             active: HashMap::new(),
@@ -218,11 +217,7 @@ impl Host {
                 format!("{method} is restricted to privileged CLI sessions"),
             ));
         }
-        let validator = self
-            .validators
-            .entry(method.into())
-            .or_insert_with(|| jsonschema::validator_for(schema).expect("generated Zimo schema"));
-        if !validator.is_valid(p) {
+        if !schema::validate(schema, p) {
             return Err(invalid("Parameter validation failed"));
         }
         match method {
@@ -469,15 +464,7 @@ fn main() -> Result<()> {
 }
 
 fn valid_config(config: &Value) -> bool {
-    // Compile only present config sections. Keep required keys and unknown-key rejection.
-    let mut schema = CONTRACT["config"].clone();
-    schema["properties"]
-        .as_object_mut()
-        .unwrap()
-        .retain(|key, _| config.get(key).is_some());
-    jsonschema::validator_for(&schema)
-        .expect("generated config schema")
-        .is_valid(config)
+    schema::validate(&CONTRACT["config"], config)
 }
 
 #[test]
