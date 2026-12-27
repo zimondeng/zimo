@@ -110,7 +110,7 @@ pub fn branch(ws: &Path, requested: Option<&str>) -> Result<(String, String)> {
     Ok((target, commit))
 }
 
-pub fn dirty(ws: &Path, ignored: bool) -> Result<Value> {
+fn status(ws: &Path, ignored: bool, scoped: bool) -> Result<String> {
     let mut args = vec![
         "status",
         "--porcelain=v1",
@@ -121,7 +121,82 @@ pub fn dirty(ws: &Path, ignored: bool) -> Result<Value> {
     if ignored {
         args.push("--ignored")
     }
-    let status = git(ws, &args)?;
+    if scoped {
+        args.extend(["--", "."]);
+    }
+    git(ws, &args)
+}
+
+type Snapshot = std::collections::BTreeMap<String, (String, Option<String>)>;
+
+pub struct Baseline {
+    workspace: PathBuf,
+    before: Snapshot,
+}
+
+impl Baseline {
+    fn snapshot(ws: &Path, before: Option<&Snapshot>) -> Result<Snapshot> {
+        let mut files = Snapshot::new();
+        let status = status(ws, false, true)?;
+        if status.is_empty() {
+            return Ok(files);
+        }
+        let prefix = git(ws, &["rev-parse", "--show-prefix"])?;
+        for line in status.split_terminator('\0') {
+            let name = line
+                .get(3..)
+                .and_then(|p| p.strip_prefix(&prefix))
+                .ok_or_else(state)?;
+            let path = ws.join(name);
+            // Newly dirty paths already count as changes regardless of content.
+            let digest = if before.is_some_and(|files| !files.contains_key(name)) {
+                None
+            } else if line[..2].contains('D') && !path.try_exists().unwrap_or(true) {
+                Some(String::from("deleted"))
+            } else {
+                Host::capture_optional(path).map(|file| file.sha)
+            };
+            files.insert(name.to_owned(), (line[..2].to_owned(), digest));
+        }
+        Ok(files)
+    }
+    pub fn capture(ws: &Path) -> Option<Self> {
+        let before = Self::snapshot(ws, None).ok()?;
+        Some(Self {
+            workspace: ws.to_owned(),
+            before,
+        })
+    }
+    pub fn verify(self) -> Option<Value> {
+        let after = Self::snapshot(&self.workspace, Some(&self.before)).ok()?;
+        let mut changed = vec![];
+        let mut untracked = vec![];
+        let mut delta = std::collections::BTreeSet::new();
+        for (name, entry) in &after {
+            if entry.0 == "??" {
+                untracked.push(name)
+            } else {
+                changed.push(name)
+            }
+            if entry.1.is_none() || self.before.get(name) != Some(entry) {
+                delta.insert(name);
+            }
+        }
+        // A restored tracked file or removed draft disappears from git status.
+        for name in self.before.keys() {
+            if !after.contains_key(name) {
+                delta.insert(name);
+            }
+        }
+        Some(
+            json!({"gitChecked":true,"changedFiles":changed,"untrackedFiles":untracked,
+            "preExistingFiles":self.before.keys().collect::<Vec<_>>(),"baselineDeltaFiles":delta}),
+        )
+    }
+}
+
+pub fn dirty(ws: &Path, ignored: bool) -> Result<Value> {
+    let status = status(ws, ignored, false)?;
     let (mut staged, mut unstaged, mut untracked) = (vec![], vec![], vec![]);
     for line in status.split_terminator('\0') {
         let name = line.get(3..).ok_or_else(state)?;

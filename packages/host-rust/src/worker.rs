@@ -531,10 +531,11 @@ Workspace: {}
         }
         // Release a pending resume handshake before waiting on the reader thread.
         drop(a.progress);
-        let result = a.handle.join().unwrap_or_else(|_| process::Outcome {
+        let mut result = a.handle.join().unwrap_or_else(|_| process::Outcome {
             error: Some("Worker supervisor failed".into()),
             ..Default::default()
         });
+        result.verification = a.baseline.and_then(worktree::Baseline::verify);
         let cancelled = (result.cancelled, result.forced);
         self.finish(a.ctx, result)?;
         Ok(cancelled)
@@ -674,7 +675,13 @@ Workspace: {}
         for art in &artifacts {
             events.push(self.record_event(&ctx,"artifact.registered",status,json!({"artifactRef":art["artifactId"],"kind":art["kind"],"locator":art["locator"],"sha256":art["sha256"],"sizeBytes":art["sizeBytes"]}))?);
         }
-        let payload = json!({"worker":worker,"role":ctx["role"],"mode":ctx["mode"],"exitCode":result.code,"errorMessage":result.error,"outputArtifactId":out,"artifactRef":out,"taskStatus":task_status,"cancelled":result.cancelled,"timedOut":result.error.as_deref()==Some("EXECUTION_TIMEOUT"),"transport":ctx["transport"],"sessionReused":ctx["sessionReused"],"sessionReuseReason":ctx["sessionReuseReason"],"nativeSessionId":result.session});
+        let mut verification = result
+            .verification
+            .unwrap_or_else(|| json!({"gitChecked":false}));
+        verification["emptyOutput"] = json!(result.output.trim().is_empty());
+        verification["timedOut"] = json!(result.error.as_deref() == Some("EXECUTION_TIMEOUT"));
+        verification["cancelled"] = json!(result.cancelled);
+        let payload = json!({"verification":verification,"worker":worker,"role":ctx["role"],"mode":ctx["mode"],"exitCode":result.code,"errorMessage":result.error,"outputArtifactId":out,"artifactRef":out,"taskStatus":task_status,"cancelled":result.cancelled,"timedOut":result.error.as_deref()==Some("EXECUTION_TIMEOUT"),"transport":ctx["transport"],"sessionReused":ctx["sessionReused"],"sessionReuseReason":ctx["sessionReuseReason"],"nativeSessionId":result.session});
         ctx["usage"] = usage;
         ctx["durationMs"] = json!(result.duration_ms);
         events.push(self.record_event(&ctx, "worker.finished", status, payload)?);

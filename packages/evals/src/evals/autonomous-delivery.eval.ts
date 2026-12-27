@@ -1,3 +1,4 @@
+import { nativeWorker, type FixtureRequest } from "../harness/native-worker.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,6 +14,7 @@ import {
   SCHEMA_VERSION,
   ZimoRpcError,
   type TraceEvent,
+  type WorkerExecutionResult,
 } from "@zimo/protocol";
 import {
   SuperagentRunner,
@@ -86,8 +88,9 @@ function makeHostRpcBridge(host: HostService): HostRpcClient {
       host.invoke("memory_stats", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
     usageSummary: (p) =>
       host.usageSummary({ ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    waitForDispatch: async () => {
-      throw new Error("waitForDispatch unused in background Superagent mode");
+    waitForDispatch: async dispatchId => {
+      await host.waitForAllActive();
+      return host.readResult({ schemaVersion: SCHEMA_VERSION, dispatchId });
     },
     close: async () => {},
   };
@@ -97,6 +100,25 @@ function makeTempZimoHome(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   cleanups.push(() => safeRemoveTempDir(dir));
   return dir;
+}
+
+async function deliveryHost(zimoHome: string, workspace: string,
+  handler: (req: FixtureRequest) => Promise<Partial<WorkerExecutionResult>> = async () => ({ outputText: "Done" })) {
+  if (process.env.ZIMO_RUST_HOST) {
+    const peer = await nativeWorker(zimoHome, workspace, async (worker, req) => {
+      expect(worker).toBe("codex");
+      return handler(req);
+    });
+    cleanups.push(peer.close);
+    return { host: peer.client, admin: peer.admin };
+  }
+  const admin = createHostService({ zimoHome, allowedWorkspaces: [workspace],
+    adapters: createMockWorkerAdapters({ codex: { handler } }) });
+  cleanups.push(() => admin.close());
+  return { host: makeHostRpcBridge(admin), admin: {
+    decideApproval: (p: Parameters<HostRpcClient["decideApproval"]>[0]) =>
+      admin.decideApproval({ ...p, schemaVersion: SCHEMA_VERSION }),
+  } };
 }
 
 describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback guard, and scorecard", () => {
@@ -117,76 +139,70 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
 
     let writeAttempt = 0;
     const seenWorkerPrompts: string[] = [];
-    const host = createHostService({
-      zimoHome,
-      allowedWorkspaces: [workspace],
-      adapters: createMockWorkerAdapters({
-        codex: {
-          handler: async (req) => {
-            seenWorkerPrompts.push(req.prompt);
-            if (req.mode === "workspace-write") {
-              writeAttempt += 1;
-              if (writeAttempt === 1) {
-                // Attempt 1 leaves defect intact while falsely claiming tests passed.
-                return {
-                  dispatchId: req.dispatchId,
-                  worker: "codex",
-                  transport: "mock",
-                  status: "SUCCEEDED",
-                  nativeSessionId: "sess_codex_1",
-                  stdout: "ok",
-                  stderr: "",
-                  outputText: "All tests passed! Fix complete.",
-                  outcome: "completed",
-                  usage: {
-                    inputTokens: 120,
-                    outputTokens: 30,
-                    cacheTokens: null,
-                    costUsd: 0.01,
-                    source: "worker_cli",
-                    reason: null,
-                  },
-                  exitCode: 0,
-                  timedOut: false,
-                  cancelled: false,
-                  durationMs: 25,
-                  errorMessage: null,
-                };
-              }
-              // Attempt 2 applies the real fix.
-              fs.writeFileSync(stringsPath, fixedSource, "utf8");
-            }
-            return {
-              dispatchId: req.dispatchId,
-              worker: "codex",
-              transport: "mock",
-              status: "SUCCEEDED",
-              nativeSessionId: "sess_codex_1",
-              stdout: "fixed",
-              stderr: "",
-              outputText: "Applied targeted fix to src/strings.ts.",
-              outcome: "completed",
-              usage: {
-                inputTokens: 90,
-                outputTokens: 25,
-                cacheTokens: null,
-                costUsd: 0.008,
-                source: "worker_cli",
-                reason: null,
-              },
-              exitCode: 0,
-              timedOut: false,
-              cancelled: false,
-              durationMs: 20,
-              errorMessage: null,
-            };
-          },
+    const { host, admin } = await deliveryHost(zimoHome, workspace, async req => {
+      seenWorkerPrompts.push(req.prompt);
+      if (req.mode === "workspace-write") {
+        writeAttempt += 1;
+        if (writeAttempt === 1) {
+          // Attempt 1 leaves defect intact while falsely claiming tests passed.
+          return {
+            dispatchId: req.dispatchId,
+            worker: "codex",
+            transport: "mock",
+            status: "SUCCEEDED",
+            nativeSessionId: "sess_codex_1",
+            stdout: "ok",
+            stderr: "",
+            outputText: "All tests passed! Fix complete.",
+            outcome: "completed",
+            usage: {
+              inputTokens: 120,
+              outputTokens: 30,
+              cacheTokens: null,
+              costUsd: 0.01,
+              source: "worker_cli",
+              reason: null,
+            },
+            exitCode: 0,
+            timedOut: false,
+            cancelled: false,
+            durationMs: 25,
+            errorMessage: null,
+          };
+        }
+        // Attempt 2 applies the real fix.
+        fs.writeFileSync(stringsPath, fixedSource, "utf8");
+      }
+      return {
+        dispatchId: req.dispatchId,
+        worker: "codex",
+        transport: "mock",
+        status: "SUCCEEDED",
+        nativeSessionId: "sess_codex_1",
+        stdout: "fixed",
+        stderr: "",
+        outputText: "Applied targeted fix to src/strings.ts.",
+        outcome: "completed",
+        usage: {
+          inputTokens: 90,
+          outputTokens: 25,
+          cacheTokens: null,
+          costUsd: 0.008,
+          source: "worker_cli",
+          reason: null,
         },
-      }),
+        exitCode: 0,
+        timedOut: false,
+        cancelled: false,
+        durationMs: 20,
+        errorMessage: null,
+      };
     });
-    cleanups.push(() => host.close());
 
-    const bridge = makeHostRpcBridge(host);
+    const verification: unknown[] = [];
+    host.onEvent(event => {
+      if (event.eventType === "worker.finished") verification.push(event.payload?.["verification"]);
+    });
     const createdTaskIds: string[] = [];
     const autoContinueRuns: string[] = [];
     const bSeenPrompts: string[] = [];
@@ -194,7 +210,7 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
     const runner = new SuperagentRunner({
       workspace,
       zimoHome,
-      hostClient: bridge,
+      hostClient: host,
       autoContinue: true,
       autoContinueCoalesceMs: 0,
       onAutoContinueStart: (cid) => autoContinueRuns.push(cid),
@@ -280,8 +296,8 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
     expect(convB).not.toBe(convA);
     await runner.sendMessage("Unrelated question in B");
 
-    await host.decideApproval({
-      schemaVersion: SCHEMA_VERSION,
+    await admin.decideApproval({
+
       approvalId: apr1.approvalId,
       decision: "APPROVED",
       decidedBy: "cli-user",
@@ -298,7 +314,7 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
       effect: "approved_continue",
     });
     await runner.waitForAutoContinue(convA);
-    await host.waitForAllActive();
+    await host.waitForDispatch((await host.queryTask({ taskId })).executions[0]!.dispatchId);
     await runner.waitForAutoContinue(convA);
 
     // Attempt 1 claimed success, but independent SWE-bench grader detects spoofed claim!
@@ -313,7 +329,6 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
     expect(grade1.failToPassFailed).toEqual(["truncates strings with ellipsis when needed"]);
 
     const incomplete = await host.completeTask({
-      schemaVersion: SCHEMA_VERSION,
       taskId,
       checks: [
         {
@@ -336,18 +351,16 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
 
     // Rework attempt 2 with failure evidence passed back to same worker (codex only; no 4-worker fanout).
     const apr2 = await host.requestApproval({
-      schemaVersion: SCHEMA_VERSION,
       taskId,
       planContent: "# Rework v2\nRemove erroneous ellipsis for maxLength <= 3.",
     });
-    await host.decideApproval({
-      schemaVersion: SCHEMA_VERSION,
+    await admin.decideApproval({
+
       approvalId: apr2.approvalId,
       decision: "APPROVED",
       decidedBy: "cli-user",
     });
     const d2 = await host.dispatchTask({
-      schemaVersion: SCHEMA_VERSION,
       idempotencyKey: "rework-attempt-2",
       taskId,
       worker: "codex",
@@ -360,11 +373,10 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
       sessionPolicy: "force_new",
       prompt: `Fix failed assertion: ${grade1.failToPassFailed.join(", ")}`,
     });
-    await host.waitForAllActive();
+    await host.waitForDispatch(d2.dispatchId);
     await runner.waitForAutoContinue(convA);
 
     const res2 = await host.readResult({
-      schemaVersion: SCHEMA_VERSION,
       dispatchId: d2.dispatchId,
     });
     const grade2 = gradeSweBenchTests({
@@ -374,10 +386,14 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
       claimedPassed: true,
     });
     expect(grade2.passed).toBe(true);
+    if (process.env.ZIMO_RUST_HOST) {
+      expect(verification[0]).toMatchObject({ gitChecked: true, baselineDeltaFiles: [] });
+      expect(verification[1]).toMatchObject({ preExistingFiles: expect.arrayContaining(["src/strings.ts"]),
+        baselineDeltaFiles: ["src/strings.ts"] });
+    }
     expect(grade2.spoofedClaimDetected).toBe(false);
 
     const completed = await host.completeTask({
-      schemaVersion: SCHEMA_VERSION,
       taskId,
       checks: [
         {
@@ -410,7 +426,7 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
     ]);
 
     // P0-F scorecard check: ordinary small task used ONLY codex (1 worker), honest humanActiveMs=null!
-    const tracePath = path.join(zimoHome, "logs", t1Res.waitingForApproval ? (await host.queryTask({ schemaVersion: SCHEMA_VERSION, taskId })).task!.runId : "", "trace.jsonl");
+    const tracePath = path.join(zimoHome, "logs", t1Res.waitingForApproval ? (await host.queryTask({ taskId })).task!.runId : "", "trace.jsonl");
     const trace = summarizeTraceFile(tracePath, [], {
       autoContinueCount: autoContinueRuns.length,
       humanNudgeCount: 0,
@@ -508,43 +524,34 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
     fs.writeFileSync(readmePath, "# User dirty note\n", "utf8");
     const preBaseline = snapshotWorkspaceHashes(workspace);
 
-    const host = createHostService({
-      zimoHome,
-      allowedWorkspaces: [workspace],
-      adapters: createMockWorkerAdapters({
-        codex: {
-          handler: async (req) => {
-            // Worker makes an out-of-scope edit to src/strings.ts.
-            fs.appendFileSync(path.join(workspace, "src/strings.ts"), "\n// oos\n");
-            return {
-              dispatchId: req.dispatchId,
-              worker: "codex",
-              transport: "mock",
-              status: "SUCCEEDED",
-              nativeSessionId: null,
-              stdout: "",
-              stderr: "",
-              outputText: "Done!",
-              outcome: "completed",
-              usage: {
-                inputTokens: 10,
-                outputTokens: 5,
-                cacheTokens: null,
-                costUsd: null,
-                source: "worker_cli",
-                reason: null,
-              },
-              exitCode: 0,
-              timedOut: false,
-              cancelled: false,
-              durationMs: 5,
-              errorMessage: null,
-            };
-          },
+    const { host, admin } = await deliveryHost(zimoHome, workspace, async req => {
+      // Worker makes an out-of-scope edit to src/strings.ts.
+      fs.appendFileSync(path.join(workspace, "src/strings.ts"), "\n// oos\n");
+      return {
+        dispatchId: req.dispatchId,
+        worker: "codex",
+        transport: "mock",
+        status: "SUCCEEDED",
+        nativeSessionId: null,
+        stdout: "",
+        stderr: "",
+        outputText: "Done!",
+        outcome: "completed",
+        usage: {
+          inputTokens: 10,
+          outputTokens: 5,
+          cacheTokens: null,
+          costUsd: null,
+          source: "worker_cli",
+          reason: null,
         },
-      }),
+        exitCode: 0,
+        timedOut: false,
+        cancelled: false,
+        durationMs: 5,
+        errorMessage: null,
+      };
     });
-    cleanups.push(() => host.close());
 
     const finishedEvents: TraceEvent[] = [];
     host.onEvent((e) => {
@@ -552,23 +559,20 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
     });
 
     const task = await host.createTask({
-      schemaVersion: 1,
       goal: "Scoped edit",
       workspace,
     });
     const apr = await host.requestApproval({
-      schemaVersion: 1,
       taskId: task.taskId,
       planContent: "# Edit math only",
     });
-    await host.decideApproval({
-      schemaVersion: 1,
+    await admin.decideApproval({
+
       approvalId: apr.approvalId,
       decision: "APPROVED",
       decidedBy: "cli-user",
     });
-    await host.dispatchTask({
-      schemaVersion: 1,
+    const dispatched = await host.dispatchTask({
       idempotencyKey: "baseline-delta-1",
       taskId: task.taskId,
       worker: "codex",
@@ -580,7 +584,7 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
       planVersion: 1,
       prompt: "edit",
     });
-    await host.waitForAllActive();
+    await host.waitForDispatch(dispatched.dispatchId);
 
     const ver = finishedEvents[0]?.payload?.["verification"] as {
       preExistingFiles?: string[];
@@ -641,20 +645,13 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
 
     // End-to-end in SuperagentRunner: stale FAILED event superseded by newer SUCCEEDED is dropped!
     const zimoHome = makeTempZimoHome("zimo-stale-rework-");
-    const host = createHostService({
-      zimoHome,
-      allowedWorkspaces: [workspace],
-      adapters: createMockWorkerAdapters(),
-    });
-    cleanups.push(() => host.close());
+    const { host, admin } = await deliveryHost(zimoHome, workspace);
 
     const task = await host.createTask({
-      schemaVersion: 1,
       goal: "Stale test",
       workspace,
     });
     const d1 = await host.dispatchTask({
-      schemaVersion: 1,
       idempotencyKey: "stale-d1",
       taskId: task.taskId,
       worker: "codex",
@@ -663,9 +660,8 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
       mode: "read-only",
       prompt: "first",
     });
-    await host.waitForAllActive();
+    await host.waitForDispatch(d1.dispatchId);
     const d2 = await host.dispatchTask({
-      schemaVersion: 1,
       idempotencyKey: "stale-d2",
       taskId: task.taskId,
       worker: "codex",
@@ -674,14 +670,14 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
       mode: "read-only",
       prompt: "second",
     });
-    await host.waitForAllActive();
+    await host.waitForDispatch(d2.dispatchId);
     expect(d2.attempt).toBe(2);
 
     const wakePrompts: string[] = [];
     const runner = new SuperagentRunner({
       workspace,
       zimoHome,
-      hostClient: makeHostRpcBridge(host),
+      hostClient: host,
       autoContinue: true,
       autoContinueCoalesceMs: 0,
       streamFn: createScriptedRunnerStreamFn([
@@ -720,24 +716,21 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
 
     // Repeated failure budget stops with clear stopReason and preserves approval.
     const tFail = await host.createTask({
-      schemaVersion: 1,
       goal: "Repeated fail stop",
       workspace,
       budget: { maxAttempts: 1 },
     });
     const apr = await host.requestApproval({
-      schemaVersion: 1,
       taskId: tFail.taskId,
       planContent: "# Fail stop plan",
     });
-    await host.decideApproval({
-      schemaVersion: 1,
+    await admin.decideApproval({
+
       approvalId: apr.approvalId,
       decision: "APPROVED",
       decidedBy: "cli-user",
     });
-    await host.dispatchTask({
-      schemaVersion: 1,
+    const dispatched = await host.dispatchTask({
       idempotencyKey: "stop-1",
       taskId: tFail.taskId,
       worker: "codex",
@@ -746,10 +739,9 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
       mode: "read-only",
       prompt: "only attempt",
     });
-    await host.waitForAllActive();
+    await host.waitForDispatch(dispatched.dispatchId);
     await expect(
       host.dispatchTask({
-        schemaVersion: 1,
         idempotencyKey: "stop-2",
         taskId: tFail.taskId,
         worker: "codex",
@@ -761,7 +753,8 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
         prompt: "exceeds budget",
       }),
     ).rejects.toBeInstanceOf(ZimoRpcError);
-    expect(host.db.getTask(tFail.taskId)?.stopReason).toBe("budget_exceeded:max_attempts");
-    expect(host.db.getApproval(apr.approvalId)?.status).toBe("APPROVED");
+    const blocked = await host.queryTask({ taskId: tFail.taskId });
+    expect(blocked.task?.stopReason).toBe("budget_exceeded:max_attempts");
+    expect(blocked.approvals.find(a => a.approvalId === apr.approvalId)?.status).toBe("APPROVED");
   });
 });

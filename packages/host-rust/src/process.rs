@@ -12,6 +12,7 @@ use storage::Capture;
 
 #[derive(Default)]
 pub struct Outcome {
+    pub verification: Option<Value>,
     pub forced: bool,
     pub permissions: Vec<Value>,
     pub stop_reason: Option<String>,
@@ -83,6 +84,7 @@ pub enum Progress {
     ResumeFailed(mpsc::Sender<String>),
 }
 pub struct Active {
+    pub baseline: Option<worktree::Baseline>,
     pub fallback: Option<Value>,
     pub ctx: Value,
     pub progress: mpsc::Receiver<Progress>,
@@ -329,6 +331,11 @@ pub fn start(
     prompt: String,
     timeout: Duration,
 ) -> io::Result<(u32, Active)> {
+    let baseline = if ctx["mode"] == "workspace-write" {
+        cmd.get_current_dir().and_then(worktree::Baseline::capture)
+    } else {
+        None
+    };
     let mut group = cmd.group();
     #[cfg(windows)]
     group.kill_on_drop(true).creation_flags(0x08000000);
@@ -460,6 +467,7 @@ pub fn start(
     Ok((
         pid,
         Active {
+            baseline,
             fallback: None,
             ctx,
             progress,

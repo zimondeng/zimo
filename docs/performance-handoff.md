@@ -309,6 +309,8 @@ Rust 管理 ACP 子进程及会话。Runner 从 Host 包解析 Codex 和 Claude 
 
 `pnpm test:rust` 通过本地 ACP 子进程运行 worker-scenarios 的 A/B/C 组、证据缺失与恢复反例、三轮日志与摘要对照。普通 Host 执行任务，独立特权 Host 处理审批。自动模式下仅在发送提示词前收到匹配的加载或恢复错误时尝试新会话，重新校验冻结计划，保留派发 ID 和原审批。以 query_task 的最终执行记录和 worker.finished 为准，初始 dispatch_task 返回时握手可能尚未完成。强制恢复、模型不匹配和提示词发送后的错误不会触发降级。离线 Worker 的用量为模拟值。
 
+autonomous-delivery 已通过 Rust Host 和本地 ACP 子进程验证虚假成功、独立验收、定向返工、会话隔离、过期反馈和预算保护。实际写任务在启动前后按工作区范围比较 Git 状态，对派发前已有的修改核对内容摘要。worker.finished 的 verification 区分已有修改和执行期间的差异。Git 检查不可用时 gitChecked 为 false。差异不能证明由哪个进程造成，也不覆盖已提交且工作区干净的改动。
+
 Rust Worker 队列沿用 TS 的进程内排队语义。依赖等待验收完成，容量和写冲突按 queueOnConflict 排队。按优先级、创建时间和任务 ID 排序，启动时复核工作区、审批及预算。已验证八路容量、跨 Host 依赖变化、审批过期、取消和正常关闭。进程崩溃后不会自动重放内存队列。
 
 Rust 默认隔离 Git 写入，支持子目录交付、按 HEAD 验收、授权撤销、squash 合并和中断恢复。集成检查期间释放 SQLite 写锁，同一 Zimo home 下的 Rust Host 按仓库和目标分支加锁。两端对旧交付的状态标记有差异，Rust 标为 BLOCKED，TS 可能保留 AWAITING_AUTH。不要混用两种 Host 并发合并。私有草稿快照仍拒绝执行。已验证另一个 Host 在集成检查期间撤权会阻止合并。下一步验证重试预算、清理失败恢复和长时间 Git 命令对 RPC 的影响。

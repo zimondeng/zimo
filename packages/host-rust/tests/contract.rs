@@ -27,6 +27,7 @@ fn native_failure_and_permission_evals() {
             "src/evals/negative-paths.eval.ts",
             "src/evals/security-adversarial.eval.ts",
             "src/evals/worker-scenarios.eval.ts",
+            "src/evals/autonomous-delivery.eval.ts",
         ])
         .env("ZIMO_RUST_HOST", env!("CARGO_BIN_EXE_zimo-host"))
         .status()
