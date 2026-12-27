@@ -42,6 +42,43 @@ fn commit_message(task: &Value, delivery: &Value) -> Result<String> {
     Ok(message)
 }
 
+fn run_pumping<T: Send + 'static>(
+    host: &mut Host,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    let child = std::thread::Builder::new().spawn(work)?;
+    while !child.is_finished() {
+        match host.pump(true) {
+            Ok(false) => (),
+            Ok(true) => break,
+            Err(err) => {
+                // Never leave a check or Git child running while its worktree is cleaned up.
+                let _ = child.join();
+                return Err(err);
+            }
+        }
+    }
+    child.join().map_err(|_| state())
+}
+
+fn git_pumping(host: &mut Host, ws: &Path, args: &[&str]) -> Result<String> {
+    let ws = ws.to_owned();
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    run_pumping(host, move || {
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        git(&ws, &refs)
+    })?
+}
+
+fn git_output_pumping(host: &mut Host, ws: &Path, args: &[&str]) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    let ws = ws.to_owned();
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    run_pumping(host, move || {
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        worktree::git_output(&ws, &refs)
+    })?
+}
+
 fn check_command(host: &mut Host, task: &Value, path: &Path, check: &Value) -> Result<Value> {
     let name = text(check, "name")?;
     let command = text(check, "command")?;
@@ -55,20 +92,9 @@ fn check_command(host: &mut Host, task: &Value, path: &Path, check: &Value) -> R
     cmd.current_dir(path).args(&args).stderr(Stdio::piped());
     let start = Instant::now();
     let timeout = Duration::from_millis(check["timeoutMs"].as_u64().unwrap_or(120000));
-    let child = std::thread::Builder::new()
-        .spawn(move || worktree::bounded_output(&mut cmd, timeout, 16 * 1024 * 1024))?;
-    while !child.is_finished() {
-        match host.pump(true) {
-            Ok(false) => (),
-            Ok(true) => break,
-            Err(err) => {
-                // Never leave a check running while its worktree is being cleaned up.
-                let _ = child.join();
-                return Err(err);
-            }
-        }
-    }
-    let (code, stdout, stderr) = match child.join().map_err(|_| state())? {
+    let (code, stdout, stderr) = match run_pumping(host, move || {
+        worktree::bounded_output(&mut cmd, timeout, 16 * 1024 * 1024)
+    })? {
         Ok(out) => (
             out.status.code(),
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -221,7 +247,8 @@ impl Host {
         let target = text(item, "targetBranch")?;
         let (_, base) = branch(root, Some(target))?;
         let head = text(item, "headCommit")?;
-        let (status, stdout) = worktree::git_output(
+        let (status, stdout) = git_output_pumping(
+            self,
             root,
             &[
                 "merge-tree",
@@ -240,16 +267,11 @@ impl Host {
         let mut candidate = None;
         if status.success() {
             let tree = fields.next().ok_or_else(state)?;
-            let commit = git(
+            let message = commit_message(&task, &delivery)?;
+            let commit = git_pumping(
+                self,
                 root,
-                &[
-                    "commit-tree",
-                    tree,
-                    "-p",
-                    &base,
-                    "-m",
-                    &commit_message(&task, &delivery)?,
-                ],
+                &["commit-tree", tree, "-p", &base, "-m", &message],
             )?;
             let checks = grant["integrationChecks"].as_array().ok_or_else(state)?;
             if task["integrationChecks"]
@@ -261,7 +283,7 @@ impl Host {
                 let path = storage::directory(&self.home, &["worktrees", "integration"])?
                     .join(id("check"));
                 let s = path.to_str().ok_or_else(state)?;
-                git(root, &["worktree", "add", "--detach", s, &commit])?;
+                git_pumping(self, root, &["worktree", "add", "--detach", s, &commit])?;
                 for check in checks {
                     if self.matching_grant(&task, &wt)? != grant {
                         break;
@@ -281,12 +303,15 @@ impl Host {
                         break;
                     }
                 }
-                if git(&path, &["rev-parse", "HEAD"])? != commit
-                    || dirty(&path, false)?["hasLocalChanges"] == true
-                {
+                let check_head = git_pumping(self, &path, &["rev-parse", "HEAD"])?;
+                let check_dirty = {
+                    let check_path = path.clone();
+                    run_pumping(self, move || dirty(&check_path, false))??
+                };
+                if check_head != commit || check_dirty["hasLocalChanges"] == true {
                     failure = Some("integration_workspace_changed")
                 }
-                if git(root, &["worktree", "remove", s]).is_err() {
+                if git_pumping(self, root, &["worktree", "remove", s]).is_err() {
                     failure = Some("integration_cleanup_failed")
                 }
             }

@@ -973,6 +973,67 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     expect(git(workspace, "rev-parse", "HEAD")).toBe(base);
   }, 20000);
 
+  it.runIf(rustHost)("serializes concurrent cross-Host merges with a branch lock and preserves both commits", async () => {
+    const { git, host, cli, zimoHome, workspace, base, schemaVersion, taskId: task1 } = await mergeFixture();
+    const { executions: exec1 } = RPC_METHOD_SCHEMAS.query_task.result.parse(
+      await host.call("query_task", { schemaVersion, taskId: task1 }),
+    );
+    expect(await host.call("complete_task", {
+      schemaVersion, taskId: task1, autoProcessMerge: false,
+      checks: [{ criterion: "unit", passed: true, dispatchId: exec1[0]!.dispatchId }],
+    })).toMatchObject({ completed: false, integrationStage: "AWAITING_AUTH" });
+    const { taskId: task2 } = RPC_METHOD_SCHEMAS.create_task.result.parse(
+      await host.call("create_task", { schemaVersion, workspace, goal: "merge two" }),
+    );
+    const d2 = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(await host.call("dispatch_task", {
+      schemaVersion, workspace, taskId: task2, worker: "codex", role: "developer",
+      prompt: "change two", mode: "workspace-write", idempotencyKey: "merge-two",
+    }));
+    await host.waitForEvent(e => e.dispatchId === d2.dispatchId && e.eventType === "worker.finished");
+    fs.writeFileSync(path.join(d2.worktreePath!, "b"), "second");
+    git(d2.worktreePath!, "add", "b");
+    git(d2.worktreePath!, "commit", "-qm", "feature two");
+    expect(await host.call("complete_task", {
+      schemaVersion, taskId: task2, autoProcessMerge: false,
+      checks: [{ criterion: "unit", passed: true, dispatchId: d2.dispatchId }],
+    })).toMatchObject({ completed: false, integrationStage: "AWAITING_AUTH" });
+
+    const marker = path.join(zimoHome, "lock-held");
+    const pause = `
+      const fs = require("node:fs"), marker = process.argv[1];
+      if (!fs.existsSync(marker + ".release")) {
+        fs.writeFileSync(marker, "");
+        const timer = setInterval(() => { if (fs.existsSync(marker + ".release")) clearInterval(timer) }, 10);
+      }
+    `;
+    await cli.call("merge_authorize", {
+      schemaVersion, workspace, taskIds: [task1, task2], action: "grant", targetBranch: "main",
+      integrationChecks: [{ name: "hold", command: process.execPath, args: ["-e", pause, marker], timeoutMs: 10000 }],
+    });
+    const p1 = cli.callRaw("merge_manage", { schemaVersion, taskId: task1, action: "process" });
+    try {
+      const deadline = Date.now() + 8000;
+      while (!fs.existsSync(marker) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+      expect(fs.existsSync(marker)).toBe(true);
+      // While cli holds the branch lock inside integration check, host must refuse concurrent merge.
+      const contested = await host.callRaw("merge_manage", { schemaVersion, taskId: task2, action: "process" });
+      expect("error" in contested).toBe(true);
+      // And cli itself must still serve read-only queries while holding the lock.
+      expect(await cli.call("query_task", { schemaVersion, taskId: task1 }))
+        .toMatchObject({ integration: { stage: "MERGE_PENDING" } });
+    } finally {
+      fs.writeFileSync(marker + ".release", "");
+    }
+    expect(await p1).toMatchObject({ result: { processed: [{ stage: "MERGED" }] } });
+    const afterFirst = git(workspace, "rev-parse", "HEAD");
+    expect(afterFirst).not.toBe(base);
+    expect(await host.call("merge_manage", { schemaVersion, taskId: task2, action: "process" }))
+      .toMatchObject({ processed: [{ stage: "MERGED" }] });
+    expect(git(workspace, "merge-base", "--is-ancestor", afterFirst, "HEAD")).toBe("");
+    expect(fs.readFileSync(path.join(workspace, "a"), "utf8")).toBe("accepted");
+    expect(fs.readFileSync(path.join(workspace, "b"), "utf8")).toBe("second");
+  }, 40000);
+
   it("requires the merged dependency in the current target history", async () => {
     const { git, host, cli, workspace, base, complete, schemaVersion, taskId } = await mergeFixture();
     await cli.call("merge_authorize", { schemaVersion, workspace, taskId, action: "grant", targetBranch: "main" });

@@ -116,7 +116,6 @@ pub enum Control {
     AcpDone,
 }
 pub struct Active {
-    pub baseline: Option<worktree::Baseline>,
     pub fallback: Option<Value>,
     pub ctx: Value,
     pub progress: mpsc::Receiver<Progress>,
@@ -511,6 +510,7 @@ pub fn start(
         if !is_acp && out.output.is_empty() && out.status() == "SUCCEEDED" {
             out.error = Some("Worker returned no structured result".into())
         }
+        out.verification = baseline.and_then(worktree::Baseline::verify);
         // Never block shutdown if the RPC queue is full. The loop also checks finished handles.
         let _ = wake.try_send(Input::Finished(dispatch));
         out
@@ -518,7 +518,6 @@ pub fn start(
     Ok((
         pid,
         Active {
-            baseline,
             fallback: None,
             ctx,
             progress,

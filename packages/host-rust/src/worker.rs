@@ -563,11 +563,10 @@ Workspace: {}
         }
         // Release a pending resume handshake before waiting on the reader thread.
         drop(a.progress);
-        let mut result = a.handle.join().unwrap_or_else(|_| process::Outcome {
+        let result = a.handle.join().unwrap_or_else(|_| process::Outcome {
             error: Some("Worker supervisor failed".into()),
             ..Default::default()
         });
-        result.verification = a.baseline.and_then(worktree::Baseline::verify);
         let (cancelled, forced) = (result.cancelled, result.forced);
         let task_id = a.ctx["taskId"].clone();
         let status = self.finish(a.ctx, result)?;
