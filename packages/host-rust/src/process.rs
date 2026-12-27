@@ -111,12 +111,16 @@ pub enum Progress {
     Permission(Value, mpsc::Sender<()>),
     ResumeFailed(mpsc::Sender<String>),
 }
+pub enum Control {
+    Cancel(Duration),
+    AcpDone,
+}
 pub struct Active {
     pub baseline: Option<worktree::Baseline>,
     pub fallback: Option<Value>,
     pub ctx: Value,
     pub progress: mpsc::Receiver<Progress>,
-    pub cancel: mpsc::Sender<Duration>,
+    pub control: mpsc::Sender<Control>,
     pub cancel_ids: Vec<Value>,
     pub handle: thread::JoinHandle<Outcome>,
 }
@@ -365,12 +369,17 @@ impl Host {
 }
 
 pub fn start(
+    wake: Wake,
     dir: PathBuf,
     mut cmd: Command,
     ctx: Value,
     prompt: String,
     timeout: Duration,
 ) -> io::Result<(u32, Active)> {
+    let dispatch = ctx["dispatchId"]
+        .as_str()
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .to_owned();
     let baseline = if ctx["mode"] == "workspace-write" {
         cmd.get_current_dir().and_then(worktree::Baseline::capture)
     } else {
@@ -385,13 +394,19 @@ pub fn start(
     let stderr = child.inner().stderr.take().unwrap();
     let stdout_path = dir.join("stdout.log");
     let is_acp = ctx["transport"] == "acp";
+    let (control, rx) = mpsc::channel();
     let (stdout, input, channel) = if is_acp {
         let request = ctx.clone();
         let (writer, frames) = mpsc::sync_channel::<Value>(8);
         let channel = std::sync::Arc::new(acp::Channel::new(writer));
         let reader = channel.clone();
+        let done = control.clone();
         (
-            thread::spawn(move || acp::run(stdout, &reader, stdout_path, &request, prompt, tx)),
+            thread::spawn(move || {
+                let result = acp::run(stdout, &reader, stdout_path, &request, prompt, tx);
+                let _ = done.send(Control::AcpDone);
+                result
+            }),
             thread::spawn(move || {
                 for frame in frames {
                     writeln!(stdin, "{frame}")?;
@@ -409,7 +424,6 @@ pub fn start(
         )
     };
     let stderr = thread::spawn(move || capture(stderr, dir.join("stderr.log"), None));
-    let (cancel, rx) = mpsc::channel::<Duration>();
     let handle = thread::spawn(move || {
         let mut out = Outcome::default();
         loop {
@@ -439,26 +453,20 @@ pub fn start(
             let grace = match rx.recv_timeout(Duration::from_millis(10)) {
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => Duration::ZERO,
-                Ok(grace) => grace,
+                Ok(Control::AcpDone) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                Ok(Control::Cancel(grace)) => grace,
             };
             out.cancelled = true;
-            if let Some(channel) = &channel
-                && channel.cancel()
-            {
-                let requested = Instant::now();
-                while !stdout.is_finished()
-                    && requested.elapsed() < grace
-                    && start.elapsed() < timeout
-                {
-                    if !matches!(
-                        rx.recv_timeout(Duration::from_millis(5)),
-                        Err(mpsc::RecvTimeoutError::Timeout)
-                    ) {
-                        break;
-                    }
-                }
-            }
-            out.forced = !stdout.is_finished();
+            let acknowledged = channel.as_ref().is_some_and(|channel| channel.cancel())
+                && matches!(
+                    rx.recv_timeout(grace.min(timeout.saturating_sub(start.elapsed()))),
+                    Ok(Control::AcpDone)
+                );
+            out.forced = !acknowledged && !stdout.is_finished();
             break;
         }
         if out.error.is_some() || out.cancelled {
@@ -503,6 +511,8 @@ pub fn start(
         if !is_acp && out.output.is_empty() && out.status() == "SUCCEEDED" {
             out.error = Some("Worker returned no structured result".into())
         }
+        // Never block shutdown if the RPC queue is full. The loop also checks finished handles.
+        let _ = wake.try_send(Input::Finished(dispatch));
         out
     });
     Ok((
@@ -512,7 +522,7 @@ pub fn start(
             fallback: None,
             ctx,
             progress,
-            cancel,
+            control,
             cancel_ids: vec![],
             handle,
         },

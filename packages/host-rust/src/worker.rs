@@ -385,6 +385,7 @@ impl Host {
                 String::new()
             };
             match process::start(
+                self.wake.clone(),
                 dir,
                 cmd,
                 ctx.clone(),
@@ -527,7 +528,11 @@ Workspace: {}
             .remove(d)
             .ok_or_else(|| invalid("No local worker"))?;
         if let Some(ms) = grace {
-            let _ = a.cancel.send(std::time::Duration::from_millis(ms));
+            let _ = a
+                .control
+                .send(process::Control::Cancel(std::time::Duration::from_millis(
+                    ms,
+                )));
         }
         // Release a pending resume handshake before waiting on the reader thread.
         drop(a.progress);
@@ -581,7 +586,9 @@ Workspace: {}
                     .as_u64()
                     .or(self.config["defaults"]["cancelGracePeriodMs"].as_u64())
                     .unwrap_or(5000);
-                let _ = active.cancel.send(std::time::Duration::from_millis(grace));
+                let _ = active.control.send(process::Control::Cancel(
+                    std::time::Duration::from_millis(grace),
+                ));
             }
             // Reap replies after the terminal state commits, without blocking other RPCs.
             active.cancel_ids.push(id.clone());

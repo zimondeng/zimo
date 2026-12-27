@@ -13,7 +13,9 @@ assert.equal(process.platform, "win32", "Requires Windows process sampling");
 if (mode === "--rust-host") {
   const versions = ["ts", path.resolve(binary)];
   fs.accessSync(versions[1], fs.constants.X_OK);
-  for (const name of scenarios) for (const n of [1, 4]) {
+  const selected = process.argv.slice(4).filter(arg => arg !== "--smoke");
+  assert(selected.every(name => scenarios.includes(name)), "Unknown ACP benchmark scenario");
+  for (const name of selected.length ? selected : scenarios) for (const n of [1, 4]) {
     for (let pair = 0; pair < (process.argv.includes("--smoke") ? 1 : 33); pair++) {
       for (const version of versions) {
         const row = JSON.parse(execFileSync(process.execPath, [script, "run", version, name, String(n)],

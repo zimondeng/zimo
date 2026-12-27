@@ -75,7 +75,16 @@ fn send(frame: &Value) -> Result<()> {
     Ok(())
 }
 
+enum Input {
+    Frame(io::Result<Vec<u8>>),
+    Finished(String),
+    Closed,
+}
+
+type Wake = std::sync::mpsc::SyncSender<Input>;
+
 struct Host {
+    wake: Wake,
     queued: Vec<queue::Queued>,
     pending: Option<(Value, process::Outcome)>,
     active: HashMap<String, process::Active>,
@@ -89,7 +98,7 @@ struct Host {
 }
 
 impl Host {
-    fn open() -> Result<Self> {
+    fn open(wake: Wake) -> Result<Self> {
         let mut home = env::var_os("ZIMO_HOME").map(PathBuf::from);
         let mut allowed = Vec::new();
         let (mut privileged, mut mock) = (false, false);
@@ -152,6 +161,7 @@ impl Host {
         }
         let db = storage::open(&home)?;
         Ok(Self {
+            wake,
             db,
             home,
             roots,
@@ -276,9 +286,9 @@ fn read_frame(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool>
 }
 
 fn main() -> Result<()> {
-    let mut host = Host::open()?;
-    host.recover()?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut host = Host::open(tx.clone())?;
+    host.recover()?;
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
         loop {
@@ -295,36 +305,42 @@ fn main() -> Result<()> {
                     line.push(b'?');
                 }
                 Err(e) => {
-                    let _ = tx.send(Err(e));
+                    let _ = tx.send(Input::Frame(Err(e)));
                     break;
                 }
             }
-            if tx.send(Ok(line)).is_err() {
+            if tx.send(Input::Frame(Ok(line))).is_err() {
                 break;
             }
         }
+        let _ = tx.send(Input::Closed);
     });
     let mut db_version = None;
     loop {
         let next = if host.active.is_empty() && host.queued.is_empty() {
-            rx.recv().ok()
+            rx.recv().unwrap_or(Input::Closed)
         } else {
             let delay = if host.active.is_empty() { 100 } else { 10 };
             match rx.recv_timeout(std::time::Duration::from_millis(delay)) {
-                Ok(line) => Some(line),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(Ok(vec![])),
-                Err(_) => None,
+                Ok(input) => input,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Input::Frame(Ok(vec![])),
+                Err(_) => Input::Closed,
             }
         };
-        let closing = next.is_none();
-        if let Some(line) = next {
-            let line = line?;
-            if !line.trim_ascii().is_empty()
-                && let Some(reply) = host.frame(&line)
-            {
-                send(&reply)?
+        let closing = matches!(next, Input::Closed);
+        let finished = match next {
+            Input::Closed => None,
+            Input::Finished(id) => Some(id),
+            Input::Frame(line) => {
+                let line = line?;
+                if !line.trim_ascii().is_empty()
+                    && let Some(reply) = host.frame(&line)
+                {
+                    send(&reply)?
+                }
+                None
             }
-        }
+        };
         if let Some((ctx, result)) = host.pending.take() {
             host.finish(ctx, result)?;
         }
@@ -375,7 +391,7 @@ fn main() -> Result<()> {
         let ready: Vec<_> = host
             .active
             .iter()
-            .filter(|(_, a)| closing || a.handle.is_finished())
+            .filter(|(d, a)| closing || finished.as_ref() == Some(*d) || a.handle.is_finished())
             .map(|(d, _)| d.clone())
             .collect();
         for d in ready {
