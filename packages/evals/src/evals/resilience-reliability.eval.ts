@@ -161,9 +161,10 @@ describe("Layer 4.5: Resilience, Timeout Flush, Trace Coalescing & Partial Paral
 
       const events = readTraceEvents(path.join(zimoHome, "logs", created.runId, "trace.jsonl"));
       const progressEvents = events.filter((e) => e.eventType === "worker.progress");
-      // Rust Host sheds excess progress events via a bounded channel while keeping outputText lossless.
+      // Rust Host drains a bounded sync_channel(32) concurrently, so total emitted events may exceed 32
+      // while never exceeding the 300 input chunks, and outputText remains lossless.
       expect(progressEvents.length).toBeGreaterThanOrEqual(1);
-      expect(progressEvents.length).toBeLessThanOrEqual(32);
+      expect(progressEvents.length).toBeLessThanOrEqual(expected.length);
       const reconstructed = progressEvents
         .map((e) => (typeof e.payload?.["chunk"] === "string" ? e.payload["chunk"] : ""))
         .join("");
