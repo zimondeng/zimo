@@ -305,6 +305,20 @@ fn main() -> Result<()> {
                         "RUNNING",
                         json!({"worker":a.ctx["worker"],"chunk":chunk}),
                     )?,
+                    process::Progress::Permission(event, ack) if !closing => {
+                        let status = if event["allowed"] == true {
+                            "ALLOWED"
+                        } else {
+                            "DENIED"
+                        };
+                        // Grant nothing if the event cannot be persisted and published.
+                        if host
+                            .emit(&a.ctx, "permission.decided", status, event)
+                            .is_ok()
+                        {
+                            let _ = ack.send(());
+                        }
+                    }
                     process::Progress::ResumeFailed(reply) if !closing && a.fallback.is_some() => {
                         fallbacks.push((d.clone(), reply))
                     }

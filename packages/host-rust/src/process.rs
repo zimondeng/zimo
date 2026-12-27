@@ -14,7 +14,6 @@ use storage::Capture;
 pub struct Outcome {
     pub verification: Option<Value>,
     pub forced: bool,
-    pub permissions: Vec<Value>,
     pub stop_reason: Option<String>,
     pub logs: Option<(Capture, Capture)>,
     pub duration_ms: u64,
@@ -81,6 +80,7 @@ impl Outcome {
 
 pub enum Progress {
     Chunk(String),
+    Permission(Value, mpsc::Sender<()>),
     ResumeFailed(mpsc::Sender<String>),
 }
 pub struct Active {
@@ -440,7 +440,6 @@ pub fn start(
                 out.output = parsed.output;
                 out.session = parsed.session;
                 out.usage = parsed.usage;
-                out.permissions = parsed.permissions;
                 if is_acp && out.error.is_none() && !out.cancelled {
                     out.code = parsed.code;
                     out.cancelled = parsed.cancelled;

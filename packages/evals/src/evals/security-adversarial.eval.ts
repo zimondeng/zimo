@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -32,7 +33,7 @@ function request(command: string, target?: string): Parameters<typeof evaluateAc
   };
 }
 
-async function nativePeer(calls: unknown[], mode: "read-only" | "workspace-write") {
+async function nativePeer(calls: unknown[], mode: "read-only" | "workspace-write", failAudit = false) {
   const binaryPath = path.join(home, "peer.cjs");
   const responses = path.join(home, "responses.json");
   fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({
@@ -44,35 +45,60 @@ async function nativePeer(calls: unknown[], mode: "read-only" | "workspace-write
     const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
     const assert = require("node:assert/strict");
     assert.deepEqual(process.argv.slice(2), ["acp", "--stdio", "--add-dir", process.cwd()]);
-    let prompt;
+    const db = new (require("node:sqlite").DatabaseSync)(${JSON.stringify(path.join(home, "state.sqlite"))}, { readOnly: true });
+    const decisions = db.prepare("SELECT count(*) AS total FROM events WHERE dispatch_id=(SELECT dispatch_id FROM executions WHERE pid=? AND status='RUNNING') AND event_type='permission.decided'");
+    let prompt, lastMethod, audited = 0;
     require("node:readline").createInterface({input:process.stdin}).on("line", line => {
       const {id, method, params, result, error} = JSON.parse(line);
       if (method === "initialize") return send({id, result:{protocolVersion:params.protocolVersion,agentCapabilities:{}}});
       if (method === "session/new") return send({id, result:{sessionId:"local"}});
       if (method === "session/prompt") prompt = id;
-      else { assert.equal(id, 100 + results.length); results.push(error || result); }
+      else {
+        if (${failAudit}) require("node:fs").writeFileSync(${JSON.stringify(responses)}, "unexpected reply");
+        assert.equal(id, 100 + results.length);
+        if (lastMethod === "session/request_permission") {
+          // The peer must see the durable decision before it can act on the reply.
+          assert.equal(decisions.get(process.pid).total, ++audited);
+        }
+        results.push(error || result);
+      }
       if (!calls.length) {
         require("node:fs").writeFileSync(${JSON.stringify(responses)}, JSON.stringify(results));
         return send({id:prompt,result:{stopReason:"end_turn"}});
       }
       const [name, args] = calls.shift();
+      lastMethod = name;
       send({id:100 + results.length,method:name,params:args});
     });`);
   const client = new HostClient({ zimoHome: home, allowedWorkspaces: [workspace] });
   try {
     expect((await client.hostInfo()).hostImpl).toBe("rust");
     const { runId, taskId } = await client.createTask({ workspace, goal: "Check permissions" });
+    if (failAudit) {
+      const db = new DatabaseSync(path.join(home, "state.sqlite"));
+      db.exec("CREATE TRIGGER reject_audit BEFORE INSERT ON events WHEN NEW.event_type='permission.decided' BEGIN SELECT RAISE(ABORT,'audit failed'); END");
+      db.close();
+    }
     const { dispatchId } = await client.dispatchTask({ workspace, taskId, worker: "agy", role: "planner",
       mode, useWorktree: false, idempotencyKey: taskId, prompt: "Check permissions", timeoutMs: 10000 });
-    expect(await client.waitForDispatch(dispatchId)).toMatchObject({ status: "SUCCEEDED", outcome: "end_turn" });
+    const result = await client.waitForDispatch(dispatchId);
+    if (failAudit) {
+      expect(result).toMatchObject({ status: "FAILED", errorMessage: "ACP permission audit failed: PermissionDenied" });
+      expect(fs.existsSync(responses)).toBe(false);
+    } else expect(result).toMatchObject({ status: "SUCCEEDED", outcome: "end_turn" });
     const file = path.join(home, "logs", runId, "trace.jsonl");
     const events = readTraceEvents(file).filter(e => e.eventType === "permission.decided");
     for (const event of events) expect(TraceEventSchema.parse(event).dispatchId).toBe(dispatchId);
-    return { replies: JSON.parse(fs.readFileSync(responses, "utf8")), file, events };
+    return { replies: failAudit ? [] : JSON.parse(fs.readFileSync(responses, "utf8")), file, events };
   } finally {
     await client.close();
   }
 }
+
+it.runIf(process.env.ZIMO_RUST_HOST)("withholds permission when the audit insert fails", async () => {
+  const { events } = await nativePeer([["session/request_permission", request("git status")]], "read-only", true);
+  expect(events).toEqual([]);
+});
 
 it("enforces containment and forbidden commands while allowing safe read-only execution", async () => {
   for (const mode of ["read-only", "workspace-write"] as const) {

@@ -664,14 +664,6 @@ Workspace: {}
             json!({"outputArtifactId":out}),
         )?;
         let mut events = Vec::with_capacity(artifacts.len() + 1);
-        for permission in result.permissions {
-            let decision = if permission["allowed"] == true {
-                "ALLOWED"
-            } else {
-                "DENIED"
-            };
-            events.push(self.record_event(&ctx, "permission.decided", decision, permission)?);
-        }
         for art in &artifacts {
             events.push(self.record_event(&ctx,"artifact.registered",status,json!({"artifactRef":art["artifactId"],"kind":art["kind"],"locator":art["locator"],"sha256":art["sha256"],"sizeBytes":art["sizeBytes"]}))?);
         }

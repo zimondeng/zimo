@@ -88,13 +88,26 @@ pub fn run(
                         && method == "session/prompt"
                         && p["sessionId"].as_str() == out.session.as_deref();
                     if let Some(peer_id) = frame.get("id") {
+                        let mut decision = None;
                         let response = if current
-                            && let Some(value) = peer_request(ctx, name, p, &mut out)
+                            && let Some(value) = peer_request(ctx, name, p, &mut decision)
                         {
                             json!({"jsonrpc":"2.0","id":peer_id,"result":value})
                         } else {
                             json!({"jsonrpc":"2.0","id":peer_id,"error":{"code":-32602,"message":"Denied ACP request"}})
                         };
+                        if let Some(event) = decision {
+                            let (ack, committed) = std::sync::mpsc::channel();
+                            tx.send(process::Progress::Permission(event, ack))
+                                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                            if committed.recv().is_err() {
+                                method = "permission audit";
+                                return Err(io::ErrorKind::PermissionDenied.into());
+                            }
+                            if channel.cancelled.load(Ordering::Acquire) {
+                                return Err(io::ErrorKind::Interrupted.into());
+                            }
+                        }
                         channel.send(response)?;
                     } else if current && name == "session/update" {
                         let update = &p["update"];
@@ -369,7 +382,12 @@ fn permission(ctx: &Value, tool: &Value, paths: &[&str]) -> (bool, String) {
     (false, format!("read_only_rejected_kind:{kind}"))
 }
 
-fn peer_request(ctx: &Value, method: &str, p: &Value, out: &mut Outcome) -> Option<Value> {
+fn peer_request(
+    ctx: &Value,
+    method: &str,
+    p: &Value,
+    decision: &mut Option<Value>,
+) -> Option<Value> {
     let root = Path::new(ctx["workspace"].as_str()?);
     if method == "session/request_permission" {
         let tool = &p["toolCall"];
@@ -422,9 +440,11 @@ fn peer_request(ctx: &Value, method: &str, p: &Value, out: &mut Outcome) -> Opti
             Some(id) => json!({"outcome":"selected","optionId":id}),
             None => json!({"outcome":"cancelled"}),
         };
-        out.permissions.push(json!({"worker":ctx["worker"],"role":ctx["role"],"mode":ctx["mode"],"sourceChannel":"request_permission",
+        *decision = Some(
+            json!({"worker":ctx["worker"],"role":ctx["role"],"mode":ctx["mode"],"sourceChannel":"request_permission",
             "allowed":allowed && selected.is_some(),"reason":reason,"kind":tool["kind"],"title":tool["title"],"paths":paths,
-            "toolCallId":tool["toolCallId"],"selectedOptionId":selected,"selectedOutcome":outcome["outcome"]}));
+            "toolCallId":tool["toolCallId"],"selectedOptionId":selected,"selectedOutcome":outcome["outcome"]}),
+        );
         return Some(json!({"outcome":outcome}));
     }
     let write = match method {
@@ -442,8 +462,10 @@ fn peer_request(ctx: &Value, method: &str, p: &Value, out: &mut Outcome) -> Opti
         None
     };
     if let Some(reason) = reason {
-        out.permissions.push(json!({"worker":ctx["worker"],"role":ctx["role"],"mode":ctx["mode"],"allowed":false,
-            "reason":reason,"title":method,"paths":[name],"kind":if write{"edit"}else{"read"},"sourceChannel":if write{"fs_write"}else{"fs_read"}}));
+        *decision = Some(
+            json!({"worker":ctx["worker"],"role":ctx["role"],"mode":ctx["mode"],"allowed":false,
+            "reason":reason,"title":method,"paths":[name],"kind":if write{"edit"}else{"read"},"sourceChannel":if write{"fs_write"}else{"fs_read"}}),
+        );
         return None;
     }
     let path = target?;
