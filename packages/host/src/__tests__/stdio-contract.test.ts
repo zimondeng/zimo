@@ -730,7 +730,36 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     expect(git(workspace, "rev-parse", "HEAD")).toBe(done.mergedCommit);
   }, 20000);
 
-  it.runIf(rustHost).each(["conflict", "failed check", "target advanced"])(
+  it.each([1, 3])("rebuilds the candidate when the target advances %i times", async moves => {
+    const { git, cli, host, workspace, zimoHome, complete, schemaVersion, taskId } = await mergeFixture();
+    const marker = path.join(zimoHome, "checks");
+    const code = `
+      const fs = require("node:fs");
+      const [repo, marker, limit] = process.argv.slice(1);
+      fs.appendFileSync(marker, "x");
+      if (fs.statSync(marker).size <= Number(limit))
+        require("node:child_process").execFileSync("git", ["commit", "--allow-empty", "-qm", "advanced"], { cwd: repo });
+    `;
+    await cli.call("merge_authorize", { schemaVersion, workspace, taskId, action: "grant", targetBranch: "main",
+      integrationChecks: [{ name: "move", command: process.execPath, args: ["-e", code, workspace, marker, String(moves)] }] });
+    const result = await complete(true);
+    expect(result.integration?.attempt).toBe(1);
+    expect(fs.statSync(marker).size).toBe(moves === 1 ? 2 : 3);
+    if (moves === 3) {
+      expect(result).toMatchObject({ completed: false, integrationStage: "BLOCKED",
+        integration: { failureReason: "target_branch_kept_advancing" } });
+      expect(git(workspace, "log", "-1", "--format=%s")).toBe("advanced");
+      expect(fs.existsSync(path.join(workspace, "a"))).toBe(false);
+      expect(await host.call("merge_manage", { schemaVersion, taskId, action: "retry" }))
+        .toMatchObject({ processed: [{ stage: "MERGED", attempt: 2 }] });
+    } else {
+      expect(result).toMatchObject({ completed: true, integrationStage: "MERGED" });
+    }
+    expect(git(workspace, "log", "-1", "--format=%s", "HEAD^")).toBe("advanced");
+    expect(fs.readFileSync(path.join(workspace, "a"), "utf8")).toBe("accepted");
+  }, 40000);
+
+  it.runIf(rustHost).each(["conflict", "failed check"])(
     "preserves the target after %s", async scenario => {
       const { git, cli, zimoHome, workspace, complete, schemaVersion, taskId } = await mergeFixture();
       if (scenario === "conflict") {
@@ -739,40 +768,32 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
         git(workspace, "commit", "-qm", "local");
       }
       const previous = git(workspace, "rev-parse", "HEAD");
-      const code = scenario === "target advanced"
-        ? "require('node:child_process').execFileSync('git',['commit','--allow-empty','-qm','advanced'],{cwd:process.argv[1]})"
-        : "console.log('unit failure'); console.log(['-----BEGIN ' + 'PRIVATE KEY-----', 'private-' + 'fixture', '-----END ' + 'PRIVATE KEY-----'].join('\\n')); console.error('TOKEN=fixture-private'); process.exitCode=1";
+      const code = "console.log('unit failure'); console.log(['-----BEGIN ' + 'PRIVATE KEY-----', 'private-' + 'fixture', '-----END ' + 'PRIVATE KEY-----'].join('\\n')); console.error('TOKEN=fixture-private'); process.exitCode=1";
       await cli.call("merge_authorize", { schemaVersion, workspace, taskId, action: "grant", targetBranch: "main",
         integrationChecks: [{ name: "test", command: process.execPath, args: ["-e", code, workspace] }] });
       const result = await complete(true);
-      if (scenario === "target advanced") {
-        expect(result).toMatchObject({ completed: false, integrationStage: "BLOCKED", reason: "target_or_delivery_changed" });
-        expect(git(workspace, "log", "-1", "--format=%s")).toBe("advanced");
-        expect(git(workspace, "rev-parse", "HEAD^")).toBe(previous);
-      } else {
-        expect(result).toMatchObject({ completed: false, integrationStage: "REWORK",
-          integration: { conflictFiles: scenario === "conflict" ? ["a"] : [] },
-          reason: scenario === "conflict" ? "merge_conflict" : "integration_check_failed" });
-        if (scenario === "failed check") {
-          const failed = result.integration!.failedChecks[0]!;
-          expect(failed).toMatchObject({ passed: false, exitCode: 1, summary: "[REDACTED]" });
-          expect(failed.artifactId).toBeTruthy();
-          expect(JSON.stringify(failed)).not.toContain("fixture-private");
-          const db = new DatabaseSync(path.join(zimoHome, "state.sqlite"), { readOnly: true });
-          try {
-            const art = db.prepare("SELECT kind, producer, locator FROM artifacts WHERE task_id=? AND artifact_id=?")
-              .get(taskId, failed.artifactId!);
-            expect(art).toMatchObject({ kind: "test_result", producer: "host:integration:test" });
-            const body = fs.readFileSync(String(art!.locator), "utf8");
-            expect(body).toContain("## stdout\nunit failure");
-            expect(body).toContain("## stderr\n[REDACTED]");
-            expect(body).not.toContain("fixture-private");
-            expect(body).not.toContain("private-fixture");
-            expect(body).toContain("unit failure\n[REDACTED]");
-          } finally { db.close(); }
-        }
-        expect(git(workspace, "rev-parse", "HEAD")).toBe(previous);
+      expect(result).toMatchObject({ completed: false, integrationStage: "REWORK",
+        integration: { conflictFiles: scenario === "conflict" ? ["a"] : [] },
+        reason: scenario === "conflict" ? "merge_conflict" : "integration_check_failed" });
+      if (scenario === "failed check") {
+        const failed = result.integration!.failedChecks[0]!;
+        expect(failed).toMatchObject({ passed: false, exitCode: 1, summary: "[REDACTED]" });
+        expect(failed.artifactId).toBeTruthy();
+        expect(JSON.stringify(failed)).not.toContain("fixture-private");
+        const db = new DatabaseSync(path.join(zimoHome, "state.sqlite"), { readOnly: true });
+        try {
+          const art = db.prepare("SELECT kind, producer, locator FROM artifacts WHERE task_id=? AND artifact_id=?")
+            .get(taskId, failed.artifactId!);
+          expect(art).toMatchObject({ kind: "test_result", producer: "host:integration:test" });
+          const body = fs.readFileSync(String(art!.locator), "utf8");
+          expect(body).toContain("## stdout\nunit failure");
+          expect(body).toContain("## stderr\n[REDACTED]");
+          expect(body).not.toContain("fixture-private");
+          expect(body).not.toContain("private-fixture");
+          expect(body).toContain("unit failure\n[REDACTED]");
+        } finally { db.close(); }
       }
+      expect(git(workspace, "rev-parse", "HEAD")).toBe(previous);
     }, 20000);
 
   it.runIf(rustHost)("honors revocation by another Host while an integration check is running", async () => {

@@ -193,9 +193,13 @@ impl Host {
     }
 
     pub fn process_merge(&self, item: &Value) -> Result<Value> {
+        let _lock = self.merge_lock(item)?.ok_or_else(state)?;
+        self.try_candidate(item, 3)
+    }
+
+    fn try_candidate(&self, item: &Value, remaining: u8) -> Result<Value> {
         let t = text(item, "taskId")?;
         let q = text(item, "queueId")?;
-        let _lock = self.merge_lock(item)?.ok_or_else(state)?;
         if item["stage"] != "MERGE_PENDING" {
             return Err(state());
         }
@@ -293,6 +297,15 @@ impl Host {
         if latest != *item || self.task(t)? != task || self.matching_grant(&task, &wt)? != grant {
             return Err(state());
         }
+        // Only rebuild before recording any intent to update the ref. Keep the branch
+        // lock and recheck authorization, HEAD and evidence for every new candidate.
+        if failure.is_none() && branch(root, Some(target))?.1 != base {
+            if remaining > 1 {
+                drop(tx);
+                return self.try_candidate(item, remaining - 1);
+            }
+            failure = Some("target_branch_kept_advancing");
+        }
         let at = now();
         let attempts: i64 = self.db.query_row(
             "SELECT coalesce(sum(attempt),0) FROM merge_queue WHERE task_id=? AND plan_version=?",
@@ -301,7 +314,7 @@ impl Host {
         )?;
         let exhausted = attempts + 1 >= item["maxAttempts"].as_i64().ok_or_else(state)?;
         let stage = if failure.is_some() {
-            if failure == Some("git_error") || exhausted {
+            if matches!(failure, Some("git_error" | "target_branch_kept_advancing")) || exhausted {
                 "BLOCKED"
             } else {
                 "REWORK"
@@ -312,7 +325,9 @@ impl Host {
         self.db.execute("UPDATE merge_queue SET stage=?,attempt=attempt+1,expected_target_commit=?,candidate_commit=?,check_results_json=?,failed_checks_json=?,conflict_files_json=?,failure_reason=?,merge_intent_phase=?,updated_at=? WHERE queue_id=?",
             params![stage,base,candidate,json!(results),json!(failed),json!(conflicts),failure,if failure.is_none(){"UPDATING_REF"}else{"NONE"},at,q])?;
         if let Some(reason) = failure {
-            let (status, stop) = if exhausted {
+            let (status, stop) = if reason == "target_branch_kept_advancing" {
+                ("BLOCKED", reason.to_owned())
+            } else if exhausted {
                 ("BLOCKED", "rework_budget_exhausted".to_owned())
             } else if stage == "REWORK" {
                 ("REVIEW", format!("integration_{reason}"))
@@ -452,14 +467,22 @@ impl Host {
             return Ok(json!({"cancelled":true}));
         }
         let task = self.task(t)?;
-        if task["status"] != "REVIEW" {
+        let advanced = task["status"] == "BLOCKED"
+            && task["stopReason"] == "target_branch_kept_advancing"
+            && item["stage"] == "BLOCKED"
+            && item["failureReason"] == "target_branch_kept_advancing";
+        if task["status"] != "REVIEW" && !advanced {
             return Err(state());
         }
         let grant = self.matching_grant(&task, &self.worktree(t)?)?;
         if grant.is_null() {
             return Err(tasks::mismatch());
         }
-        self.db.execute("UPDATE merge_queue SET stage='MERGE_PENDING',authorization_id=?,updated_at=? WHERE queue_id=?",params![text(&grant,"authorizationId")?,now(),q])?;
+        if advanced {
+            self.db.execute("UPDATE tasks SET status='REVIEW',stop_reason=NULL,updated_at=?,version=version+1 WHERE task_id=?",params![now(),t])?;
+            self.reconcile(text(&task, "runId")?)?;
+        }
+        self.db.execute("UPDATE merge_queue SET stage='MERGE_PENDING',authorization_id=?,failure_reason=NULL,updated_at=? WHERE queue_id=?",params![text(&grant,"authorizationId")?,now(),q])?;
         tx.commit()?;
         Ok(json!({"processed":[self.process_merge(&self.latest_merge(t)?)?]}))
     }
