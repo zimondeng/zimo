@@ -195,6 +195,22 @@ impl Host {
         };
         self.register(task, kind, version, producer, &captured)
     }
+    pub fn capture_optional(path: PathBuf) -> Option<Capture> {
+        if !path.symlink_metadata().ok()?.is_file() || dunce::canonicalize(&path).ok()? != path {
+            return None;
+        }
+        let mut file = fs::File::open(&path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        let size = io::copy(&mut file, &mut hash).ok()?;
+        Some(Capture {
+            path,
+            size,
+            sha: format!("{:x}", hash.finalize()),
+        })
+    }
     pub fn register(
         &self,
         task: &Value,

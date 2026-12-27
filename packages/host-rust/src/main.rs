@@ -295,15 +295,31 @@ fn main() -> Result<()> {
         if let Some((ctx, result)) = host.pending.take() {
             host.finish(ctx, result)?;
         }
-        for a in host.active.values() {
-            for chunk in a.progress.try_iter().take(32) {
-                host.emit(
-                    &a.ctx,
-                    "worker.progress",
-                    "RUNNING",
-                    json!({"worker":a.ctx["worker"],"chunk":chunk}),
-                )?;
+        let mut fallbacks = Vec::new();
+        for (d, a) in &host.active {
+            for update in a.progress.try_iter().take(32) {
+                match update {
+                    process::Progress::Chunk(chunk) => host.emit(
+                        &a.ctx,
+                        "worker.progress",
+                        "RUNNING",
+                        json!({"worker":a.ctx["worker"],"chunk":chunk}),
+                    )?,
+                    process::Progress::ResumeFailed(reply) if !closing && a.fallback.is_some() => {
+                        fallbacks.push((d.clone(), reply))
+                    }
+                    _ => (),
+                }
             }
+        }
+        for (d, reply) in fallbacks {
+            let mut a = host.active.remove(&d).unwrap();
+            if let Some(p) = a.fallback.take()
+                && let Ok(prompt) = host.fallback(&mut a.ctx, &p)
+            {
+                let _ = reply.send(prompt);
+            }
+            host.active.insert(d, a);
         }
         let ready: Vec<_> = host
             .active

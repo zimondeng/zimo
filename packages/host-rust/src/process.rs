@@ -78,9 +78,14 @@ impl Outcome {
     }
 }
 
+pub enum Progress {
+    Chunk(String),
+    ResumeFailed(mpsc::Sender<String>),
+}
 pub struct Active {
+    pub fallback: Option<Value>,
     pub ctx: Value,
-    pub progress: mpsc::Receiver<String>,
+    pub progress: mpsc::Receiver<Progress>,
     pub cancel: mpsc::Sender<Duration>,
     pub handle: thread::JoinHandle<Outcome>,
 }
@@ -88,7 +93,7 @@ pub struct Active {
 fn capture(
     pipe: impl Read,
     path: PathBuf,
-    progress: Option<mpsc::SyncSender<String>>,
+    progress: Option<mpsc::SyncSender<Progress>>,
 ) -> io::Result<(Capture, Outcome)> {
     let mut dest = io::BufWriter::new(fs::File::create_new(&path)?);
     let mut hash = Sha256::new();
@@ -115,8 +120,9 @@ fn capture(
                             let mut chunk = json!(delta);
                             storage::redact(&mut chunk, 0);
                             // Keep draining both pipes even when the client stops reading progress.
-                            let _ =
-                                tx.try_send(chunk.as_str().unwrap().chars().take(4096).collect());
+                            let _ = tx.try_send(Progress::Chunk(
+                                chunk.as_str().unwrap().chars().take(4096).collect(),
+                            ));
                         }
                     }
                     line.clear();
@@ -380,6 +386,9 @@ pub fn start(
                 }
             }
             if start.elapsed() >= timeout {
+                if let Some(channel) = &channel {
+                    channel.cancel();
+                }
                 out.error = Some("EXECUTION_TIMEOUT".into());
                 break;
             }
@@ -451,6 +460,7 @@ pub fn start(
     Ok((
         pid,
         Active {
+            fallback: None,
             ctx,
             progress,
             cancel,

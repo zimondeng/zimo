@@ -1,10 +1,11 @@
+import { nativeWorker, type FixtureRequest } from "../harness/native-worker.js";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { createHostService, MockWorkerAdapter } from "@zimo/host";
-import { SCHEMA_VERSION as schemaVersion, type EvalCaseResult, type WorkerName } from "@zimo/protocol";
+import { SCHEMA_VERSION as schemaVersion, type EvalCaseResult, type WorkerExecutionResult, type DispatchTaskParams, type WorkerName } from "@zimo/protocol";
 import { estimateTextTokens } from "@zimo/runner";
 import { checkWorkspaceWhitelist, snapshotWorkspaceHashes } from "../harness/fixture-grader.js";
 import { createIsolatedFixtureCopy, resolveEvalReportsDir, resolveRepoRoot, runFixtureVitest, runFixtureVitestJson } from "../harness/fixture-workspace.js";
@@ -52,7 +53,7 @@ async function replay(caseId: typeof scenarios[number], group: Group,
   const history = new Map<string, string>();
   const reuse = group !== "A" && !fault;
   const violations: string[] = [];
-  const adapter = (name: WorkerName) => new MockWorkerAdapter({ name, model: "fixture", handler: async req => {
+  const handle = async (name: WorkerName, req: FixtureRequest): Promise<Partial<WorkerExecutionResult>> => {
     calls++;
     if (req.workspace !== workspace) throw new Error("Unexpected fixture workspace");
     const prior = history.get(req.nativeSessionId ?? "") ?? "";
@@ -68,6 +69,10 @@ async function replay(caseId: typeof scenarios[number], group: Group,
     if (name === "codex" && req.mode === "workspace-write") {
       writes++;
       if (feedback && !retry) fs.writeFileSync(path.join(req.artifactDir, "test-result.json"), feedback.log);
+      if (process.env.ZIMO_RUST_HOST && fault === "resume" && retry) {
+        expect(req.prompt).toContain("Frozen planVersion=2");
+        fs.writeFileSync(path.join(req.artifactDir, "diff.patch"), "fixture diff");
+      }
       if (feedback && retry && (![clampTest, "expected 42 to be 10", feedback.prompt].every(s => req.prompt.includes(s)) ||
           req.prompt.includes('"numTotalTestSuites"') !== (feedback.prompt === feedback.log)))
         throw new Error("Incorrect verification feedback");
@@ -81,21 +86,25 @@ async function replay(caseId: typeof scenarios[number], group: Group,
       usage: { inputTokens: estimateTextTokens(req.prompt), outputTokens: null, cacheTokens: read,
         cacheCreationTokens: 0, cacheReadTokens: read, costUsd: null, inputSemantics: "exclusive_of_cache",
         source: "worker_cli", reason: "offline_simulation", usageScope: "execution_delta" } };
-  } });
-  const open = () => {
+  };
+  const open = async () => {
+    if (process.env.ZIMO_RUST_HOST) return nativeWorker(home, workspace, handle, fault === "resume");
+    const adapter = (name: WorkerName) => new MockWorkerAdapter({ name, model: "fixture", handler: req => handle(name, req) });
     const developer = adapter("codex");
     if (fault === "resume") vi.spyOn(developer, "resume").mockRejectedValueOnce(new Error("load rejected"));
-    return createHostService({ zimoHome: home, allowedWorkspaces: [workspace],
+    const client = createHostService({ zimoHome: home, allowedWorkspaces: [workspace],
       tokenOptimizer: false, adapters: [developer, adapter("agy"), adapter("claude")] });
+    return { client, admin: client, close: () => client.close() };
   };
-  let host = open();
+  const version = { schemaVersion };
+  let host = await open();
   try {
-    const { taskId, runId } = await host.createTask({ schemaVersion, workspace, goal });
+    const { taskId, runId } = await host.client.createTask({ ...version, workspace, goal });
     async function dispatch(worker: WorkerName, key: string) {
       const write = worker === "codex";
       const retry = key === "retry";
       if (retry) {
-        const artifact = evidence && host.db.getArtifact(evidence);
+        const artifact = evidence && (await host.client.queryTask({ ...version, taskId })).artifacts.find(a => a.artifactId === evidence);
         if (!artifact || artifact.taskId !== taskId || !fs.existsSync(artifact.locator) ||
             fs.readFileSync(artifact.locator, "utf8") !== (feedback?.log ?? "upper bound fails"))
           throw new Error("Missing failure evidence");
@@ -105,8 +114,8 @@ async function replay(caseId: typeof scenarios[number], group: Group,
       }
       let approval;
       if (write) {
-        const { approvalId, planVersion } = await host.requestApproval({ schemaVersion, taskId, planContent: plan });
-        await host.decideApproval({ schemaVersion, approvalId, decision: "APPROVED" });
+        const { approvalId, planVersion } = await host.client.requestApproval({ ...version, taskId, planContent: plan });
+        await host.admin.decideApproval({ ...version, approvalId, decision: "APPROVED" });
         approval = { approvalId, planVersion };
       }
       const params = { schemaVersion, taskId, workspace, worker, idempotencyKey: key, ...approval,
@@ -117,26 +126,34 @@ async function replay(caseId: typeof scenarios[number], group: Group,
         prompt: retry ? (feedback ? "Fix the failure and rerun tests/math.test.ts.\n" + feedback.prompt : "Fix the failed upper bound.") :
           write ? goal : "Review the change independently.",
         handoff: { goal, context: plan, artifactRefs: evidence ? [evidence] : [],
-          acceptanceCriteria: ["Both bounds pass"], constraints: [write ? "Only src/math.ts" : "Read only"] } };
-      const { dispatchId, sessionId, sessionReused, sessionReuseReason } = await host.dispatchTask(params);
+          acceptanceCriteria: ["Both bounds pass"], constraints: [write ? "Only src/math.ts" : "Read only"] } } satisfies Omit<DispatchTaskParams, "timeoutMs">;
+      const { dispatchId } = await host.client.dispatchTask(params);
+      if ("waitForDispatch" in host.client) await host.client.waitForDispatch(dispatchId);
+      else await host.client.waitForAllActive();
+      const query = await host.client.queryTask({ ...version, taskId });
+      const { sessionId, sessionReused, sessionReuseReason } = query.executions.find(e => e.dispatchId === dispatchId)!;
       if (retry && (sessionReused !== reuse || (firstSession === sessionId) !== reuse))
         violations.push("session mismatch " + sessionReuseReason);
       if (retry && fault === "resume" && sessionReuseReason !== "resume_failed_fallback")
         violations.push("fallback not exercised");
-      await host.waitForAllActive();
-      const result = await host.readResult({ schemaVersion, dispatchId });
+      const result = await host.client.readResult({ ...version, dispatchId });
+      if (process.env.ZIMO_RUST_HOST && fault === "resume" && retry) {
+        expect(result.diffRef?.sha256).toBe(digest("fixture diff"));
+        expect(query.sessions?.find(s => s.sessionId === firstSession)?.status).toBe("CLOSED");
+        expect(query.executions).toHaveLength(2);
+      }
       if (result.status !== "SUCCEEDED") violations.push(key + " " + result.status);
       if (!result.outputRef?.artifactId) violations.push("missing output artifact");
-      if (approval && host.db.getApproval(approval.approvalId)?.status !== "CONSUMED")
+      if (approval && query.approvals.find(a => a.approvalId === approval.approvalId)?.status !== "CONSUMED")
         violations.push("approval not consumed");
-      if ((await host.dispatchTask(params)).dispatchId !== dispatchId) violations.push("duplicate dispatch");
+      if ((await host.client.dispatchTask(params)).dispatchId !== dispatchId) violations.push("duplicate dispatch");
       return result;
     }
     if (caseId === "recovery") {
       const diagnosis = await dispatch("claude", "diagnosis");
       await host.close();
-      host = open();
-      const restored = await host.readResult({ schemaVersion, dispatchId: diagnosis.dispatchId });
+      host = await open();
+      const restored = await host.client.readResult({ ...version, dispatchId: diagnosis.dispatchId });
       evidence = restored.outputRef?.artifactId;
       if (restored.outputText !== "upper bound fails" || evidence !== diagnosis.outputRef?.artifactId)
         violations.push("lost diagnosis on restart");

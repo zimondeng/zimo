@@ -166,7 +166,7 @@ impl Host {
                 ));
             }
             return Ok(
-                json!({"dispatchId":existing["dispatchId"],"taskId":t,"sessionId":existing["sessionId"],"attempt":existing["attempt"],"worker":worker,"status":existing["status"],"nativeSessionId":existing["nativeSessionId"],"sessionReused":existing["sessionReused"]==true,"idempotentHit":true,"startedAt":existing["startedAt"]}),
+                json!({"dispatchId":existing["dispatchId"],"taskId":t,"sessionId":existing["sessionId"],"attempt":existing["attempt"],"worker":worker,"status":existing["status"],"nativeSessionId":existing["nativeSessionId"],"sessionReused":existing["sessionReused"]==true,"sessionReuseReason":existing["sessionReuseReason"],"idempotentHit":true,"startedAt":existing["startedAt"]}),
             );
         }
         self.idle(t)?;
@@ -391,7 +391,13 @@ impl Host {
                 input,
                 std::time::Duration::from_millis(ms),
             ) {
-                Ok((pid, active)) => {
+                Ok((pid, mut active)) => {
+                    if reused
+                        && transport == "acp"
+                        && (p["sessionPolicy"].is_null() || p["sessionPolicy"] == "auto")
+                    {
+                        active.fallback = Some(p.clone());
+                    }
                     self.active.insert(dispatch.clone(), active);
                     self.db.execute(
                         "UPDATE executions SET pid=? WHERE dispatch_id=?",
@@ -437,6 +443,84 @@ impl Host {
         Ok(ctx)
     }
 
+    pub fn fallback(&self, ctx: &mut Value, p: &Value) -> Result<String> {
+        let tx = self.begin()?;
+        let t = text(ctx, "taskId")?;
+        let d = text(ctx, "dispatchId")?;
+        let old = text(ctx, "sessionId")?;
+        let task = self.task(t)?;
+        let plan = self.one(
+            "SELECT * FROM artifacts WHERE task_id=? AND kind='plan' AND version=?",
+            params![t, task["planVersion"].as_i64()],
+        )?;
+        if ctx["mode"] == "workspace-write"
+            && (plan.is_null() || task["planVersion"] != p["planVersion"])
+        {
+            return Err(mismatch());
+        }
+        let frozen = if plan.is_null() {
+            String::new()
+        } else {
+            self.contents(&plan)?
+        };
+        let mut prompt = self.prompt(p, &task, false)?;
+        if let Some(delta) = p["deltaPrompt"].as_str()
+            && !prompt.contains(delta)
+        {
+            prompt.push_str("\n\n");
+            prompt.push_str(delta);
+        }
+        let original = task["originalPrompt"]
+            .as_str()
+            .unwrap_or(text(&task, "goal")?);
+        let refs = self.rows(
+            "SELECT artifact_id FROM artifacts WHERE task_id=? ORDER BY created_at",
+            [t],
+        )?;
+        let refs = refs
+            .iter()
+            .filter_map(|a| a["artifactId"].as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let prompt = format!(
+            "Original User Request (verbatim):
+{original}
+Frozen planVersion={}:
+{frozen}
+Referenced Artifacts: {refs}
+Workspace: {}
+
+{prompt}",
+            task["planVersion"],
+            text(ctx, "workspace")?
+        );
+        let new = id("sess");
+        let at = now();
+        if self.db.execute("INSERT INTO sessions(session_id,task_id,worker,status,created_at,updated_at,workspace,role,mode,transport,last_used_at,target_json,model)
+            SELECT ?,task_id,worker,'ACTIVE',?,?,workspace,role,mode,transport,?,target_json,model FROM sessions WHERE session_id=? AND status='ACTIVE'",params![new,at,at,at,old])?!=1 {return Err(state())}
+        self.db.execute(
+            "UPDATE sessions SET status='CLOSED',updated_at=? WHERE session_id=?",
+            params![at, old],
+        )?;
+        if self.db.execute("UPDATE executions SET session_id=?,session_reused=0,session_reuse_reason='resume_failed_fallback' WHERE dispatch_id=? AND session_id=? AND status='RUNNING'",params![new,d,old])?!=1 {return Err(state())}
+        let mut next = ctx.clone();
+        next["sessionId"] = json!(new);
+        next["nativeSessionId"] = Value::Null;
+        next["sessionReused"] = json!(false);
+        next["sessionReuseReason"] = json!("resume_failed_fallback");
+        self.remember(
+            &next,
+            "dispatch.prompt",
+            d,
+            "Session fallback",
+            &prompt,
+            json!({"mode":ctx["mode"],"previousSessionId":old}),
+        )?;
+        tx.commit()?;
+        *ctx = next;
+        Ok(prompt)
+    }
+
     pub fn reap(&mut self, d: &str, grace: Option<u64>) -> Result<(bool, bool)> {
         let a = self
             .active
@@ -445,6 +529,8 @@ impl Host {
         if let Some(ms) = grace {
             let _ = a.cancel.send(std::time::Duration::from_millis(ms));
         }
+        // Release a pending resume handshake before waiting on the reader thread.
+        drop(a.progress);
         let result = a.handle.join().unwrap_or_else(|_| process::Outcome {
             error: Some("Worker supervisor failed".into()),
             ..Default::default()
@@ -541,6 +627,14 @@ impl Host {
         }
         let output = self.artifact(&ctx, "output", 1, "output.txt", &result.output, &producer)?;
         let out = text(&output, "artifactId")?.to_owned();
+        if result.logs.is_some() {
+            let dir = Path::new(text(&output, "locator")?).parent().unwrap();
+            for (name, kind) in [("diff.patch", "diff"), ("test-result.json", "test_result")] {
+                if let Some(file) = Self::capture_optional(dir.join(name)) {
+                    artifacts.push(self.register(&ctx, kind, 1, &producer, &file)?);
+                }
+            }
+        }
         artifacts.push(output);
         let outcome = result.stop_reason.as_deref().unwrap_or(match status {
             "CANCELLED" => "cancelled",

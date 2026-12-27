@@ -1009,12 +1009,14 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
           }
           if (method === "session/load") {
             assert.equal(params.sessionId, "current");
+            if (require("node:fs").existsSync("reject")) return send({id,error:{code:-32000,message:"rejected"}});
             restored = true;
             update(chunk("history"));
             update({sessionUpdate:"usage_update", _meta:{inputTokens:9999}});
             const model = require("node:fs").existsSync("mismatch") ? "other" : "fixture";
             return send({id,result:{configOptions:[{id:"model",currentValue:model}]}});
           }
+          if (method === "session/new") require("node:fs").appendFileSync("sessions","1");
           if (method === "session/new") return send({id,result:{sessionId:"current",
             modes:{currentModeId:"default",availableModes:[{id:"plan", name:"Plan"}]}}});
           if (method === "session/set_mode") {
@@ -1023,6 +1025,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
           }
           assert.equal(method, "session/prompt");
           assert.equal(params.prompt[0].text, restored ? "delta" : "full");
+          if (require("node:fs").existsSync("fail-turn")) return send({id,error:{code:-32000,message:"unknown result"}});
           update(chunk("other"), "unrelated");
           update(chunk("answer"));
           update({sessionUpdate:"usage_update",cost:{currency:"USD",amount:0.01},_meta:{usage:{input_tokens:10,cache_read_input_tokens:3,cache_creation_input_tokens:2}}});
@@ -1047,14 +1050,17 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
         expect(result).toMatchObject({ status: "SUCCEEDED", nativeSessionId: "current", outputText: "answer",
           usage: { inputTokens: 10, outputTokens: 4, cacheReadTokens: 3, cacheCreationTokens: 2, cacheTokens: 5, costUsd: 0.01 } });
       }
-      fs.writeFileSync(path.join(workspace, "mismatch"), "");
+      const marker = worker === "claude" ? "reject" : worker === "agy" ? "fail-turn" : "mismatch";
+      fs.writeFileSync(path.join(workspace, marker), "");
       const { dispatchId } = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(await client.call("dispatch_task", {
         schemaVersion, taskId, worker, workspace, role: "reviewer", prompt: "full", mode: "read-only",
-        idempotencyKey: "mismatch", deltaPrompt: "delta", sessionPolicy: "require_resume",
+        idempotencyKey: marker, deltaPrompt: "delta", sessionPolicy: worker === "claude" ? "require_resume" : "auto",
       }));
       await client.waitForEvent(e => e.eventType === "worker.finished" && e.dispatchId === dispatchId);
       expect(await client.call("read_result", { schemaVersion, dispatchId }))
-        .toMatchObject({ status: "FAILED", errorMessage: "ACP session/load failed: PermissionDenied", outputText: "" });
+        .toMatchObject({ status: "FAILED", errorMessage: marker === "fail-turn"
+          ? "ACP session/prompt failed: InvalidData" : "ACP session/load failed: PermissionDenied", outputText: "" });
+      expect(fs.readFileSync(path.join(workspace, "sessions"), "utf8")).toBe("1");
     }, 10000);
 
   it.runIf(rustHost)("cancels a live ACP session and escalates only when it ignores cancellation", async () => {

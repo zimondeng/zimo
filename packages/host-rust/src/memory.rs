@@ -83,7 +83,11 @@ impl Host {
                 meta["artifactLocator"] = json!(source)
             }
         }
-        let key = if kind == "event.error" { "event" } else { kind };
+        let key = match kind {
+            "event.error" => "event",
+            "dispatch.prompt" if meta["previousSessionId"].is_string() => "fallback",
+            _ => kind,
+        };
         self.db.execute("INSERT INTO memory_entries(entry_id,idempotency_key,source_ref,run_id,task_id,dispatch_id,session_id,worker,role,workspace,kind,title,content,metadata_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(idempotency_key) DO NOTHING",
             params![id("mem"),format!("l2:{key}:{source}"),source,ctx["runId"].as_str(),ctx["taskId"].as_str(),ctx["dispatchId"].as_str(),ctx["sessionId"].as_str(),ctx["worker"].as_str(),ctx["role"].as_str(),ctx["workspace"].as_str(),kind,clip(title.as_str().unwrap(),256),clip(content,65536),meta,ctx["entryTime"].as_str().map(String::from).unwrap_or_else(now)])?;
         Ok(())

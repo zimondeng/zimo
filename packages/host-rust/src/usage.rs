@@ -48,6 +48,12 @@ pub fn observe(usage: &mut Value, event: &Value) {
                 fields[key] = json!(n);
             }
         }
+        if matches!(
+            u["inputSemantics"].as_str(),
+            Some("exclusive_of_cache" | "inclusive_of_cache_read" | "unknown")
+        ) {
+            fields["inputSemantics"] = u["inputSemantics"].clone();
+        }
         let cost = ["total_cost_usd", "cost_usd", "costUsd"]
             .iter()
             .find_map(|k| record[k].as_f64().or(u[k].as_f64()))

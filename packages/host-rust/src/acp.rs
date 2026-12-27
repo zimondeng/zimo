@@ -42,8 +42,8 @@ pub fn run(
     channel: &Channel,
     path: PathBuf,
     ctx: &Value,
-    prompt: String,
-    tx: SyncSender<String>,
+    mut prompt: String,
+    tx: SyncSender<process::Progress>,
 ) -> io::Result<(Capture, Outcome)> {
     let mut log = io::BufWriter::new(fs::File::create_new(&path)?);
     let mut hash = Sha256::new();
@@ -55,7 +55,10 @@ pub fn run(
     let mut reader = io::BufReader::new(stdout);
     let mut line = String::new();
     let mut exchange = || -> io::Result<()> {
-        loop {
+        'exchange: loop {
+            if channel.cancelled.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             channel.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
             if method == "session/prompt"
                 && let Some(session) = &out.session
@@ -100,7 +103,9 @@ pub fn run(
                             && let Some(text) = update["content"]["text"].as_str()
                         {
                             out.output.push_str(text);
-                            let _ = tx.try_send(text.chars().take(4096).collect());
+                            let _ = tx.try_send(process::Progress::Chunk(
+                                text.chars().take(4096).collect(),
+                            ));
                         }
                         if update["sessionUpdate"] == "usage_update"
                             || update.get("_meta").is_some()
@@ -109,6 +114,25 @@ pub fn run(
                         }
                     }
                     continue;
+                }
+                // Only a correlated rejection before the first prompt permits a fresh session.
+                if matches!(method, "session/load" | "session/resume")
+                    && frame["id"] == id
+                    && frame["error"]["code"].is_i64()
+                    && frame["error"]["message"].is_string()
+                    && frame.get("result").is_none()
+                    && !channel.cancelled.load(Ordering::Acquire)
+                {
+                    let (reply, response) = std::sync::mpsc::channel();
+                    tx.send(process::Progress::ResumeFailed(reply))
+                        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                    prompt = response
+                        .recv()
+                        .map_err(|_| io::ErrorKind::PermissionDenied)?;
+                    method = "session/new";
+                    params = json!({"cwd":ctx["workspace"],"mcpServers":[]});
+                    id += 1;
+                    continue 'exchange;
                 }
                 if frame["id"] != id || frame.get("error").is_some() || !frame["result"].is_object()
                 {
@@ -176,6 +200,11 @@ pub fn run(
                             }
                         }
                         let session = if method == "session/new" {
+                            if ctx["nativeSessionId"].is_string()
+                                && result["sessionId"] == ctx["nativeSessionId"]
+                            {
+                                return Err(io::ErrorKind::PermissionDenied.into());
+                            }
                             &result["sessionId"]
                         } else {
                             &ctx["nativeSessionId"]
