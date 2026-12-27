@@ -42,7 +42,7 @@ fn commit_message(task: &Value, delivery: &Value) -> Result<String> {
     Ok(message)
 }
 
-fn check_command(host: &Host, task: &Value, path: &Path, check: &Value) -> Result<Value> {
+fn check_command(host: &mut Host, task: &Value, path: &Path, check: &Value) -> Result<Value> {
     let name = text(check, "name")?;
     let command = text(check, "command")?;
     let args = check["args"]
@@ -55,8 +55,20 @@ fn check_command(host: &Host, task: &Value, path: &Path, check: &Value) -> Resul
     cmd.current_dir(path).args(&args).stderr(Stdio::piped());
     let start = Instant::now();
     let timeout = Duration::from_millis(check["timeoutMs"].as_u64().unwrap_or(120000));
-    let (code, stdout, stderr) = match worktree::bounded_output(&mut cmd, timeout, 16 * 1024 * 1024)
-    {
+    let child = std::thread::Builder::new()
+        .spawn(move || worktree::bounded_output(&mut cmd, timeout, 16 * 1024 * 1024))?;
+    while !child.is_finished() {
+        match host.pump(true) {
+            Ok(false) => (),
+            Ok(true) => break,
+            Err(err) => {
+                // Never leave a check running while its worktree is being cleaned up.
+                let _ = child.join();
+                return Err(err);
+            }
+        }
+    }
+    let (code, stdout, stderr) = match child.join().map_err(|_| state())? {
         Ok(out) => (
             out.status.code(),
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -192,12 +204,12 @@ impl Host {
         Ok((task, wt, grant, delivery))
     }
 
-    pub fn process_merge(&self, item: &Value) -> Result<Value> {
+    pub fn process_merge(&mut self, item: &Value) -> Result<Value> {
         let _lock = self.merge_lock(item)?.ok_or_else(state)?;
         self.try_candidate(item, 3)
     }
 
-    fn try_candidate(&self, item: &Value, remaining: u8) -> Result<Value> {
+    fn try_candidate(&mut self, item: &Value, remaining: u8) -> Result<Value> {
         let t = text(item, "taskId")?;
         let q = text(item, "queueId")?;
         if item["stage"] != "MERGE_PENDING" {
@@ -251,6 +263,9 @@ impl Host {
                 let s = path.to_str().ok_or_else(state)?;
                 git(root, &["worktree", "add", "--detach", s, &commit])?;
                 for check in checks {
+                    if self.matching_grant(&task, &wt)? != grant {
+                        break;
+                    }
                     let result = match check_command(self, &task, &path, check) {
                         Ok(result) => result,
                         Err(_) => {
@@ -409,7 +424,7 @@ impl Host {
         Ok(updated)
     }
 
-    pub fn merge_manage(&self, p: &Value) -> Result<Value> {
+    pub fn merge_manage(&mut self, p: &Value) -> Result<Value> {
         let action = text(p, "action")?;
         let repo = self.repo_filter(p)?;
         let target = p["targetBranch"]

@@ -796,8 +796,8 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
       expect(git(workspace, "rev-parse", "HEAD")).toBe(previous);
     }, 20000);
 
-  it.runIf(rustHost)("honors revocation by another Host while an integration check is running", async () => {
-    const { git, host, cli, zimoHome, workspace, base, complete, schemaVersion, taskId } = await mergeFixture();
+  it.runIf(rustHost).each(["same", "other"])("honors revocation by the %s Host during an integration check", async owner => {
+    const { git, host, cli, zimoHome, workspace, base, schemaVersion, taskId } = await mergeFixture();
     const marker = path.join(zimoHome, "checking");
     const code = `
       const fs = require("node:fs"), marker = process.argv[1];
@@ -806,19 +806,41 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     `;
     const grant = RPC_METHOD_SCHEMAS.merge_authorize.result.parse(await cli.call("merge_authorize", {
       schemaVersion, workspace, taskId, action: "grant", targetBranch: "main",
-      integrationChecks: [{ name: "pause", command: process.execPath, args: ["-e", code, marker], timeoutMs: 10000 }],
+      integrationChecks: [
+        { name: "pause", command: process.execPath, args: ["-e", code, marker], timeoutMs: 10000 },
+        { name: "after", command: process.execPath,
+          args: ["-e", "require('node:fs').writeFileSync(process.argv[1], '')", marker + ".after"] },
+      ],
     }));
-    const pending = complete(true).catch(error => error);
+    const checking = owner === "same" ? cli : host;
+    const { executions } = RPC_METHOD_SCHEMAS.query_task.result.parse(await checking.call("query_task", { schemaVersion, taskId }));
+    const pending = checking.call("complete_task", { schemaVersion, taskId,
+      checks: [{ criterion: "unit", passed: true, dispatchId: executions[0]!.dispatchId }] }).catch(error => error);
+    let deferred: Promise<unknown> | undefined;
     try {
       const deadline = Date.now() + 8000;
       while (!fs.existsSync(marker) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
       expect(fs.existsSync(marker)).toBe(true);
+      if (owner === "same") {
+        deferred = checking.call("create_task", { schemaVersion, workspace, goal: "queued during check" });
+        const query = checking.call("query_task", { schemaVersion, taskId });
+        expect(await Promise.race([query.then(() => "query"), pending.then(() => "finished")])).toBe("query");
+        expect(await query).toMatchObject({ integration: { stage: "MERGE_PENDING" } });
+      }
       expect(await cli.call("merge_authorize", { schemaVersion, action: "revoke", authorizationId: grant.authorization!.authorizationId }))
         .toMatchObject({ revokedCount: 1 });
     } finally {
       fs.rmSync(marker, { force: true });
     }
     expect(await pending).toMatchObject({ completed: false, integrationStage: "AWAITING_AUTH", reason: "merge_authorization_revoked" });
+    expect(fs.existsSync(marker + ".after")).toBe(false);
+    if (deferred) {
+      expect(await deferred).toHaveProperty("taskId");
+      const db = new DatabaseSync(path.join(zimoHome, "state.sqlite"), { readOnly: true });
+      try {
+        expect(db.prepare("SELECT count(*) n FROM tasks WHERE goal=?").get("queued during check")).toEqual({ n: 1 });
+      } finally { db.close(); }
+    }
     expect(await host.call("merge_manage", { schemaVersion, taskId, action: "status" }))
       .toMatchObject({ integrations: [{ stage: "AWAITING_AUTH", failureReason: "merge_authorization_revoked" }] });
     expect(git(workspace, "rev-parse", "HEAD")).toBe(base);

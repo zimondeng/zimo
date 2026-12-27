@@ -11,7 +11,7 @@ impl Host {
         )?;
         Ok(status)
     }
-    pub fn complete(&self, p: &Value) -> Result<Value> {
+    pub fn complete(&mut self, p: &Value) -> Result<Value> {
         let tx = self.begin()?;
         let t = text(p, "taskId")?;
         let task = self.task(t)?;

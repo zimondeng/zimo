@@ -85,6 +85,9 @@ type Wake = std::sync::mpsc::SyncSender<Input>;
 
 struct Host {
     wake: Wake,
+    inbox: std::sync::mpsc::Receiver<Input>,
+    deferred: std::collections::VecDeque<Vec<u8>>,
+    eof: bool,
     queued: Vec<queue::Queued>,
     pending: Option<(Value, process::Outcome)>,
     active: HashMap<String, process::Active>,
@@ -98,7 +101,7 @@ struct Host {
 }
 
 impl Host {
-    fn open(wake: Wake) -> Result<Self> {
+    fn open(wake: Wake, inbox: std::sync::mpsc::Receiver<Input>) -> Result<Self> {
         let mut home = env::var_os("ZIMO_HOME").map(PathBuf::from);
         let mut allowed = Vec::new();
         let (mut privileged, mut mock) = (false, false);
@@ -162,6 +165,9 @@ impl Host {
         let db = storage::open(&home)?;
         Ok(Self {
             wake,
+            inbox,
+            deferred: Default::default(),
+            eof: false,
             db,
             home,
             roots,
@@ -250,8 +256,28 @@ impl Host {
         }.map(Some)
     }
 
-    fn frame(&mut self, line: &[u8]) -> Option<Value> {
-        let req: Value = serde_json::from_slice(line).unwrap_or(Value::Null);
+    fn frame(&mut self, line: Vec<u8>, during_check: bool) -> Option<Value> {
+        let req: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
+        // Do not reenter delivery or start a competing write from inside a check.
+        if during_check
+            && !matches!(
+                req["method"].as_str(),
+                Some(
+                    "host.info"
+                        | "query_task"
+                        | "read_result"
+                        | "cancel_task"
+                        | "merge_authorize"
+                        | "list_workers"
+                        | "usage_summary"
+                        | "recovery_status"
+                )
+            )
+            && !(req["method"] == "merge_manage" && req["params"]["action"] == "status")
+        {
+            self.deferred.push_back(line);
+            return None;
+        }
         let id = &req["id"];
         let valid = id.as_str().is_some_and(|s| !s.is_empty())
             || id
@@ -285,9 +311,114 @@ fn read_frame(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool>
     Ok(n != 0)
 }
 
+impl Host {
+    fn pump(&mut self, during_check: bool) -> Result<bool> {
+        let next = if !during_check && let Some(line) = self.deferred.pop_front() {
+            Input::Frame(Ok(line))
+        } else if self.eof {
+            Input::Closed
+        } else if during_check
+            && (self.deferred.len() >= 32
+                || self.deferred.iter().map(Vec::len).sum::<usize>() >= MAX_FRAME)
+        {
+            // Apply backpressure while continuing to service Worker progress.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            Input::Frame(Ok(vec![]))
+        } else if !during_check && self.active.is_empty() && self.queued.is_empty() {
+            self.inbox.recv().unwrap_or(Input::Closed)
+        } else {
+            let delay = if during_check || !self.active.is_empty() {
+                10
+            } else {
+                100
+            };
+            match self
+                .inbox
+                .recv_timeout(std::time::Duration::from_millis(delay))
+            {
+                Ok(input) => input,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Input::Frame(Ok(vec![])),
+                Err(_) => Input::Closed,
+            }
+        };
+        let closing = matches!(next, Input::Closed);
+        let finished = match next {
+            Input::Closed => None,
+            Input::Finished(id) => Some(id),
+            Input::Frame(line) => {
+                let line = line?;
+                if !line.trim_ascii().is_empty()
+                    && let Some(reply) = self.frame(line, during_check)
+                {
+                    send(&reply)?
+                }
+                None
+            }
+        };
+        if let Some((ctx, result)) = self.pending.take() {
+            self.finish(ctx, result)?;
+        }
+        let mut fallbacks = Vec::new();
+        for (d, a) in &self.active {
+            for update in a.progress.try_iter().take(32) {
+                match update {
+                    process::Progress::Chunk(chunk) => self.emit(
+                        &a.ctx,
+                        "worker.progress",
+                        "RUNNING",
+                        json!({"worker":a.ctx["worker"],"chunk":chunk}),
+                    )?,
+                    process::Progress::Permission(event, ack)
+                        if !closing && a.cancel_ids.is_empty() =>
+                    {
+                        let status = if event["allowed"] == true {
+                            "ALLOWED"
+                        } else {
+                            "DENIED"
+                        };
+                        // Grant nothing if the event cannot be persisted and published.
+                        if self
+                            .emit(&a.ctx, "permission.decided", status, event)
+                            .is_ok()
+                        {
+                            let _ = ack.send(());
+                        }
+                    }
+                    process::Progress::ResumeFailed(reply)
+                        if !closing && a.cancel_ids.is_empty() && a.fallback.is_some() =>
+                    {
+                        fallbacks.push((d.clone(), reply))
+                    }
+                    _ => (),
+                }
+            }
+        }
+        for (d, reply) in fallbacks {
+            let mut a = self.active.remove(&d).unwrap();
+            if let Some(p) = a.fallback.take()
+                && let Ok(prompt) = self.fallback(&mut a.ctx, &p)
+            {
+                let _ = reply.send(prompt);
+            }
+            self.active.insert(d, a);
+        }
+        let ready: Vec<_> = self
+            .active
+            .iter()
+            .filter(|(d, a)| closing || finished.as_ref() == Some(*d) || a.handle.is_finished())
+            .map(|(d, _)| d.clone())
+            .collect();
+        for d in ready {
+            self.reap(&d, closing.then_some(0))?;
+        }
+        self.eof |= closing;
+        Ok(closing)
+    }
+}
+
 fn main() -> Result<()> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let mut host = Host::open(tx.clone())?;
+    let mut host = Host::open(tx.clone(), rx)?;
     host.recover()?;
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
@@ -317,86 +448,7 @@ fn main() -> Result<()> {
     });
     let mut db_version = None;
     loop {
-        let next = if host.active.is_empty() && host.queued.is_empty() {
-            rx.recv().unwrap_or(Input::Closed)
-        } else {
-            let delay = if host.active.is_empty() { 100 } else { 10 };
-            match rx.recv_timeout(std::time::Duration::from_millis(delay)) {
-                Ok(input) => input,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Input::Frame(Ok(vec![])),
-                Err(_) => Input::Closed,
-            }
-        };
-        let closing = matches!(next, Input::Closed);
-        let finished = match next {
-            Input::Closed => None,
-            Input::Finished(id) => Some(id),
-            Input::Frame(line) => {
-                let line = line?;
-                if !line.trim_ascii().is_empty()
-                    && let Some(reply) = host.frame(&line)
-                {
-                    send(&reply)?
-                }
-                None
-            }
-        };
-        if let Some((ctx, result)) = host.pending.take() {
-            host.finish(ctx, result)?;
-        }
-        let mut fallbacks = Vec::new();
-        for (d, a) in &host.active {
-            for update in a.progress.try_iter().take(32) {
-                match update {
-                    process::Progress::Chunk(chunk) => host.emit(
-                        &a.ctx,
-                        "worker.progress",
-                        "RUNNING",
-                        json!({"worker":a.ctx["worker"],"chunk":chunk}),
-                    )?,
-                    process::Progress::Permission(event, ack)
-                        if !closing && a.cancel_ids.is_empty() =>
-                    {
-                        let status = if event["allowed"] == true {
-                            "ALLOWED"
-                        } else {
-                            "DENIED"
-                        };
-                        // Grant nothing if the event cannot be persisted and published.
-                        if host
-                            .emit(&a.ctx, "permission.decided", status, event)
-                            .is_ok()
-                        {
-                            let _ = ack.send(());
-                        }
-                    }
-                    process::Progress::ResumeFailed(reply)
-                        if !closing && a.cancel_ids.is_empty() && a.fallback.is_some() =>
-                    {
-                        fallbacks.push((d.clone(), reply))
-                    }
-                    _ => (),
-                }
-            }
-        }
-        for (d, reply) in fallbacks {
-            let mut a = host.active.remove(&d).unwrap();
-            if let Some(p) = a.fallback.take()
-                && let Ok(prompt) = host.fallback(&mut a.ctx, &p)
-            {
-                let _ = reply.send(prompt);
-            }
-            host.active.insert(d, a);
-        }
-        let ready: Vec<_> = host
-            .active
-            .iter()
-            .filter(|(d, a)| closing || finished.as_ref() == Some(*d) || a.handle.is_finished())
-            .map(|(d, _)| d.clone())
-            .collect();
-        for d in ready {
-            host.reap(&d, closing.then_some(0))?;
-        }
+        let closing = host.pump(false)?;
         if !host.queued.is_empty() {
             let version = (
                 host.db.total_changes(),
