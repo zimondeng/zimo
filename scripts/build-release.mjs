@@ -25,6 +25,7 @@ function parseArgs(argv) {
     version: null,
     nodeBin: process.execPath,
     repo: DEFAULT_REPO,
+    withRustHost: false,
     skipBuild: false,
     skipSmoke: false,
   };
@@ -41,6 +42,8 @@ function parseArgs(argv) {
       opts.nodeBin = path.resolve(argv[++i]);
     } else if (arg === "--repo") {
       opts.repo = argv[++i];
+    } else if (arg === "--with-rust-host") {
+      opts.withRustHost = true;
     } else if (arg === "--skip-build") {
       opts.skipBuild = true;
     } else if (arg === "--skip-smoke") {
@@ -203,7 +206,7 @@ function assertRealFile(filePath, label) {
   }
 }
 
-function runBundleSmokeTests(stageDir, expectedVersion) {
+function runBundleSmokeTests(stageDir, expectedVersion, selection = "", expectedImpl = "ts") {
   const isWin = process.platform === "win32";
   const nodeBin = path.join(stageDir, "runtime", isWin ? "node.exe" : "node");
   const entryJs = path.join(stageDir, "app", "dist", "bin", "zimo.js");
@@ -213,6 +216,7 @@ function runBundleSmokeTests(stageDir, expectedVersion) {
     const baseEnv = {
       ...process.env,
       ZIMO_HOME: tempHome,
+      ZIMO_RUST_HOST: selection,
       ZIMO_NO_UPDATE_CHECK: "1",
       ZIMO_DISABLE_AUTO_UPDATE: "1",
     };
@@ -230,6 +234,28 @@ function runBundleSmokeTests(stageDir, expectedVersion) {
       throw new Error(`Smoke --version mismatch: expected ${expectedVersion}, got "${verOut}"`);
     }
 
+    if (!selection) {
+      const options = { env: baseEnv, cwd: tempHome, timeout: 15000, windowsHide: true, encoding: "utf8" };
+      const help = execFileSync(nodeBin, [entryJs, "--help"], options);
+      if (!help.includes("zimo")) throw new Error("Missing bundled CLI help");
+      const store = path.join(stageDir, "app/dist/superagent/session-store.js");
+      execFileSync(nodeBin, ["--input-type=module", "-e", `
+        import assert from "node:assert/strict";
+        import { pathToFileURL } from "node:url";
+        const { SuperagentSessionStore } = await import(pathToFileURL(process.argv[1]));
+        let db = new SuperagentSessionStore("runner.sqlite");
+        const { conversationId } = db.createConversation(process.cwd(), "Original");
+        db.appendTurn({ conversationId, role: "user", content: "needle", messageJson: "{}", estTokens: 1 });
+        db.close();
+        db = new SuperagentSessionStore("runner.sqlite");
+        assert.equal(db.listConversations(process.cwd(), 10, "needle")[0]?.conversationId, conversationId);
+        assert.equal(db.getActiveTurns(conversationId)[0]?.content, "needle");
+        const fork = db.forkConversation(conversationId);
+        assert.equal(fork.parentConversationId, conversationId);
+        assert.equal(db.getActiveTurns(fork.conversationId)[0]?.content, "needle");
+        db.close();
+      `, store], options);
+    }
     const docRes = spawnSync(
       nodeBin,
       ["--no-warnings=ExperimentalWarning", entryJs, "doctor", "--mock-workers", "--zimo-home", tempHome, "--json"],
@@ -245,10 +271,12 @@ function runBundleSmokeTests(stageDir, expectedVersion) {
     if (!report?.sqlite?.available) {
       throw new Error(`Smoke doctor reported unavailable sqlite: ${JSON.stringify(report?.sqlite)}`);
     }
-    if (!report?.host?.ok) {
+    if (!report?.host?.ok || report.host.hostImpl !== expectedImpl) {
       throw new Error(`Smoke doctor reported unhealthy host: ${JSON.stringify(report?.host)}`);
     }
-    console.log(`Smoke tests passed (version=${verOut}, node=v${report.node.version}, host.ok=true)`);
+    if (selection && expectedImpl === "ts" && !docRes.stderr.includes("failed verification"))
+      throw new Error("Missing bundled Host fallback warning");
+    console.log(`Smoke tests passed (version=${verOut}, node=v${report.node.version}, host=${expectedImpl})`);
   } finally {
     fs.rmSync(tempHome, { recursive: true, force: true });
   }
@@ -346,6 +374,22 @@ async function main() {
   if (!opts.skipBuild) {
     console.log("Building workspace...");
     runPnpm(["build"]);
+  }
+
+  let rustHost;
+  if (opts.withRustHost) {
+    if (opts.target !== "win32-x64" || opts.target !== `${process.platform}-${process.arch}` || opts.skipBuild || opts.skipSmoke)
+      throw new Error("--with-rust-host requires a native win32-x64 build and smoke checks");
+    const cwd = path.join(repoRoot, "packages/host-rust");
+    const flags = { cwd, windowsHide: true, encoding: "utf8" };
+    const revision = execFileSync("git", ["rev-parse", "HEAD"], flags).trim();
+    if (execFileSync("git", ["status", "--porcelain", "--", "../host", "../protocol", "."], flags).trim())
+      throw new Error("Commit Host and protocol changes before building a Rust bundle");
+    const lines = execFileSync("cargo", ["build", "--locked", "--release", "--message-format=json"], flags);
+    const artifact = lines.trim().split("\n").map(line => JSON.parse(line))
+      .find(row => row.target?.name === "zimo-host" && row.executable);
+    if (!artifact) throw new Error("Missing Rust Host build artifact");
+    rustHost = { binary: artifact.executable, revision, packageId: artifact.package_id.split("#").pop() };
   }
 
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-release-build-"));
@@ -449,6 +493,13 @@ async function main() {
       nodeVersion,
       builtAt: new Date().toISOString(),
     };
+    const nativePath = path.join(stageRuntimeDir, "zimo-host.exe");
+    if (rustHost) {
+      const { binary, ...source } = rustHost;
+      assertRealFile(binary, "Rust Host");
+      fs.copyFileSync(binary, nativePath);
+      versionManifest.rustHost = { ...source, ...await computeFileSha256(nativePath) };
+    }
     fs.writeFileSync(
       path.join(stageDir, "manifest.json"),
       `${JSON.stringify(versionManifest, null, 2)}\n`,
@@ -457,6 +508,17 @@ async function main() {
 
     if (!opts.skipSmoke) {
       runBundleSmokeTests(stageDir, version);
+      if (rustHost) {
+        runBundleSmokeTests(stageDir, version, "bundled", "rust");
+        fs.renameSync(nativePath, nativePath + ".saved");
+        runBundleSmokeTests(stageDir, version, "bundled");
+        const modified = fs.readFileSync(nativePath + ".saved");
+        modified[modified.length - 1] ^= 1;
+        fs.writeFileSync(nativePath, modified);
+        runBundleSmokeTests(stageDir, version, "bundled");
+        fs.rmSync(nativePath);
+        fs.renameSync(nativePath + ".saved", nativePath);
+      }
     }
 
     fs.mkdirSync(opts.outDir, { recursive: true });

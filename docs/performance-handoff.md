@@ -367,6 +367,16 @@ Windows 10 Pro 19045，Ryzen 7 9700X，Node 24.3.0，Rust 1.93.0 MSVC release，
 
 P95 取升序第 29 项。四路成功控制面峰值仅下降 18.3%，耗时 P95 回退 13.8%。慢响应四路全树 CPU P95 从 375.0 增至 437.5 ms。两端均请求 100 ms 取消宽限，Rust 在对方忽略时等待宽限，不能直接扣除。重启明显加快，整体仍未达到切换要求。尚缺独立环境和真实厂商验证。
 
+### 7.11 Windows 候选包与回退
+
+在 Windows x64 上用 Rust 1.100 以上、Node 24 和 pnpm 执行 `pnpm release:pack --with-rust-host`。构建前提交 Host、协议和 Rust 源码。构建器使用锁定依赖编译，在版本目录的 manifest.json 记录源码提交、Cargo 包标识、二进制大小和 SHA-256。安装端沿用发布清单的归档 SHA-256，不需要 Rust。仅从可信渠道获取发布清单，包内摘要不能防止清单与二进制同时被替换。
+
+默认仍使用 TS。设置 `$env:ZIMO_RUST_HOST = "bundled"` 后启动新进程，运行 `zimo doctor --mock-workers --json` 核对 host.hostImpl。Runner 检查平台、包版本、普通文件、大小和摘要。缺失或异常时在 stderr 告警并在启动前选择 TS。手工指定绝对路径仍是独立的受信开发入口，会绕过包内校验。
+
+回退前停止派发，核对旧 Host、Worker 归属与任务状态。派发超时、断管或结果不可解析时，同一个客户端停止继续派发。核实幂等键和实际写入，UNKNOWN 保留现场，不自动重试。确认无并发写入后清除 `ZIMO_RUST_HOST`，重新启动并检查 hostImpl 为 ts。候选包构建会验证帮助、会话搜索、重新打开和分叉，以及两种 Host 和二进制缺失、同大小篡改的回退告警。
+
+本机通过回环服务向 `scripts/install.ps1` 提供 0.1.0 候选 ZIP 与清单，在独立目录安装且禁用 PATH 修改。通过生成的 PowerShell 启动器在同一数据目录连续验证 TS → Rust → TS，三次 doctor 均报告正确实现且健康。尚未用两个真实版本验证升级和版本回滚。
+
 ### 常用命令
 
 ```powershell

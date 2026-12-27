@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -205,6 +206,27 @@ export function isHarmlessHostStderrLine(line: string): boolean {
   );
 }
 
+function bundledHost(): string | undefined {
+  try {
+    const target = `${process.platform}-${process.arch}`;
+    if (target !== "win32-x64") throw new Error("unsupported platform");
+    const app = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+    const manifest = JSON.parse(fs.readFileSync(path.join(app, "../manifest.json"), "utf8"));
+    const pkg = JSON.parse(fs.readFileSync(path.join(app, "package.json"), "utf8"));
+    const binary = path.join(app, "../runtime/zimo-host.exe");
+    const host = manifest.rustHost;
+    if (manifest.schemaVersion !== 1 || manifest.target !== target || manifest.version !== pkg.version ||
+        !host || !fs.lstatSync(binary).isFile() || fs.statSync(binary).size !== host.size ||
+        createHash("sha256").update(fs.readFileSync(binary)).digest("hex") !== host.sha256) {
+      throw new Error("bundle integrity check failed");
+    }
+    return binary;
+  } catch {
+    process.stderr.write("[zimo] Bundled Rust Host unavailable or failed verification. Using TypeScript Host.\n");
+    return undefined;
+  }
+}
+
 export function resolveDefaultHostScriptPath(): string {
   try {
     const req = createRequire(import.meta.url);
@@ -269,8 +291,9 @@ export class HostClient implements HostRpcClient {
     if (this.options.zimoHome) {
       env["ZIMO_HOME"] = this.options.zimoHome;
     }
-    const native = this.options.hostCommand === undefined && this.options.hostArgs === undefined
+    const requested = this.options.hostCommand === undefined && this.options.hostArgs === undefined
       ? env["ZIMO_RUST_HOST"] : undefined;
+    const native = requested === "bundled" ? bundledHost() : requested;
     if (native && !path.isAbsolute(native)) {
       throw new Error("ZIMO_RUST_HOST requires an absolute executable path");
     }
