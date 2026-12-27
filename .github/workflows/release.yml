@@ -33,20 +33,46 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
 
+  verify-rust:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "8.15.9"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.101.0"
+          components: clippy
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: cargo clippy --locked --all-targets --manifest-path packages/host-rust/Cargo.toml -- -D warnings
+      - run: cargo test --locked --manifest-path packages/host-rust/Cargo.toml
+
   build-assets:
-    needs: verify
+    needs: [verify, verify-rust]
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
             target: win32-x64
+            with_rust: true
           - os: macos-14
             target: darwin-arm64
+            with_rust: false
           - os: macos-15-intel
             target: darwin-x64
+            with_rust: false
           - os: ubuntu-latest
             target: linux-x64
+            with_rust: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -59,9 +85,13 @@ jobs:
         with:
           node-version: "24"
           cache: "pnpm"
+      - if: matrix.with_rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.101.0"
       - run: pnpm install --frozen-lockfile
       - name: Build self-contained release bundle
-        run: node scripts/build-release.mjs --out-dir release-artifacts --target ${{ matrix.target }} --repo ${{ github.repository }}
+        run: node scripts/build-release.mjs --out-dir release-artifacts --target ${{ matrix.target }} --repo ${{ github.repository }}${{ matrix.with_rust && ' --with-rust-host' || '' }}
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}

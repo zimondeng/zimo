@@ -206,7 +206,7 @@ function assertRealFile(filePath, label) {
   }
 }
 
-function runBundleSmokeTests(stageDir, expectedVersion, selection = "", expectedImpl = "ts") {
+function runBundleSmokeTests(stageDir, expectedVersion, selection = "", expectedImpl = "ts", expectWarning = false) {
   const isWin = process.platform === "win32";
   const nodeBin = path.join(stageDir, "runtime", isWin ? "node.exe" : "node");
   const entryJs = path.join(stageDir, "app", "dist", "bin", "zimo.js");
@@ -216,10 +216,14 @@ function runBundleSmokeTests(stageDir, expectedVersion, selection = "", expected
     const baseEnv = {
       ...process.env,
       ZIMO_HOME: tempHome,
-      ZIMO_RUST_HOST: selection,
       ZIMO_NO_UPDATE_CHECK: "1",
       ZIMO_DISABLE_AUTO_UPDATE: "1",
     };
+    if (selection) {
+      baseEnv.ZIMO_RUST_HOST = selection;
+    } else {
+      delete baseEnv.ZIMO_RUST_HOST;
+    }
 
     const verRes = spawnSync(
       nodeBin,
@@ -274,9 +278,11 @@ function runBundleSmokeTests(stageDir, expectedVersion, selection = "", expected
     if (!report?.host?.ok || report.host.hostImpl !== expectedImpl) {
       throw new Error(`Smoke doctor reported unhealthy host: ${JSON.stringify(report?.host)}`);
     }
-    if (selection && expectedImpl === "ts" && !docRes.stderr.includes("failed verification"))
+    if (expectWarning && !docRes.stderr.includes("failed verification"))
       throw new Error("Missing bundled Host fallback warning");
-    console.log(`Smoke tests passed (version=${verOut}, node=v${report.node.version}, host=${expectedImpl})`);
+    if (!expectWarning && docRes.stderr.includes("failed verification"))
+      throw new Error(`Unexpected bundled Host fallback warning: ${docRes.stderr}`);
+    console.log(`Smoke tests passed (version=${verOut}, node=v${report.node.version}, selection=${selection || "default"}, host=${expectedImpl})`);
   } finally {
     fs.rmSync(tempHome, { recursive: true, force: true });
   }
@@ -510,17 +516,23 @@ async function main() {
     );
 
     if (!opts.skipSmoke) {
-      runBundleSmokeTests(stageDir, version);
       if (rustHost) {
+        // Verified Windows bundle defaults to Rust Host without env vars.
+        runBundleSmokeTests(stageDir, version, "", "rust");
+        runBundleSmokeTests(stageDir, version, "ts", "ts");
         runBundleSmokeTests(stageDir, version, "bundled", "rust");
         fs.renameSync(nativePath, nativePath + ".saved");
-        runBundleSmokeTests(stageDir, version, "bundled");
+        runBundleSmokeTests(stageDir, version, "", "ts", true);
+        runBundleSmokeTests(stageDir, version, "bundled", "ts", true);
         const modified = fs.readFileSync(nativePath + ".saved");
         modified[modified.length - 1] ^= 1;
         fs.writeFileSync(nativePath, modified);
-        runBundleSmokeTests(stageDir, version, "bundled");
+        runBundleSmokeTests(stageDir, version, "", "ts", true);
+        runBundleSmokeTests(stageDir, version, "bundled", "ts", true);
         fs.rmSync(nativePath);
         fs.renameSync(nativePath + ".saved", nativePath);
+      } else {
+        runBundleSmokeTests(stageDir, version);
       }
     }
 

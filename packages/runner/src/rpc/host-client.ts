@@ -206,18 +206,44 @@ export function isHarmlessHostStderrLine(line: string): boolean {
   );
 }
 
+function bundledPaths() {
+  const app = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+  return {
+    app,
+    manifestPath: path.join(app, "../manifest.json"),
+    pkgPath: path.join(app, "package.json"),
+    binary: path.join(app, "../runtime/zimo-host.exe"),
+  };
+}
+
+function hasBundledRustHost(): boolean {
+  if (`${process.platform}-${process.arch}` !== "win32-x64") return false;
+  const { manifestPath, binary } = bundledPaths();
+  try {
+    fs.lstatSync(binary);
+    return true;
+  } catch {
+    // Fall through to check manifest declaration (catches deleted binaries).
+  }
+  try {
+    return Boolean(JSON.parse(fs.readFileSync(manifestPath, "utf8")).rustHost);
+  } catch {
+    return false;
+  }
+}
+
 function bundledHost(): string | undefined {
   try {
     const target = `${process.platform}-${process.arch}`;
     if (target !== "win32-x64") throw new Error("unsupported platform");
-    const app = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-    const manifest = JSON.parse(fs.readFileSync(path.join(app, "../manifest.json"), "utf8"));
-    const pkg = JSON.parse(fs.readFileSync(path.join(app, "package.json"), "utf8"));
-    const binary = path.join(app, "../runtime/zimo-host.exe");
+    const { manifestPath, pkgPath, binary } = bundledPaths();
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
     const host = manifest.rustHost;
     if (manifest.schemaVersion !== 1 || manifest.target !== target || manifest.version !== pkg.version ||
-        !host || !fs.lstatSync(binary).isFile() || fs.statSync(binary).size !== host.size ||
-        createHash("sha256").update(fs.readFileSync(binary)).digest("hex") !== host.sha256) {
+        !host || typeof host.size !== "number" || typeof host.sha256 !== "string" ||
+        !fs.lstatSync(binary).isFile() || fs.statSync(binary).size !== host.size ||
+        createHash("sha256").update(fs.readFileSync(binary)).digest("hex") !== host.sha256.toLowerCase()) {
       throw new Error("bundle integrity check failed");
     }
     return binary;
@@ -291,9 +317,17 @@ export class HostClient implements HostRpcClient {
     if (this.options.zimoHome) {
       env["ZIMO_HOME"] = this.options.zimoHome;
     }
-    const requested = this.options.hostCommand === undefined && this.options.hostArgs === undefined
-      ? env["ZIMO_RUST_HOST"] : undefined;
-    const native = requested === "bundled" ? bundledHost() : requested;
+    const hasExplicitHost = this.options.hostCommand !== undefined || this.options.hostArgs !== undefined;
+    const requested = hasExplicitHost ? undefined : env["ZIMO_RUST_HOST"]?.trim();
+    const native = hasExplicitHost || requested?.toLowerCase() === "ts"
+      ? undefined
+      : requested === "bundled"
+        ? bundledHost()
+        : requested
+          ? requested
+          : hasBundledRustHost()
+            ? bundledHost()
+            : undefined;
     if (native && !path.isAbsolute(native)) {
       throw new Error("ZIMO_RUST_HOST requires an absolute executable path");
     }
