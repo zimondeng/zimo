@@ -108,7 +108,7 @@ fn bounded_output(
 }
 
 pub fn git_output(ws: &Path, args: &[&str]) -> Result<(ExitStatus, Vec<u8>)> {
-    let mut cmd = Command::new("git");
+    let mut cmd = process::child_command("git");
     cmd.current_dir(ws).env("GIT_TERMINAL_PROMPT", "0");
     for key in [
         "GIT_DIR",

@@ -1084,6 +1084,9 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
         const expected = worker === "agy" ? ["acp", "--stdio", "--add-dir", process.cwd()]
           : worker === "grok" ? ["agent", "--no-leader", "--model", "fixture", "stdio"] : [];
         assert.deepEqual(process.argv.slice(2), expected);
+        for (const name of ["ZIMO_LLM_API_KEY", "ZIMO_TELEGRAM_TOKEN", "zimo_dingtalk_secret", "ZIMO_QQ_TOKEN"])
+          assert.equal(process.env[name], undefined);
+        assert.equal(process.env.ZIMO_FIXTURE_ALLOWED, "visible");
         if (worker === "codex") {
           assert.equal(process.env.INITIAL_AGENT_MODE, "read-only");
           assert.equal(JSON.parse(process.env.CODEX_CONFIG).model, "fixture");
@@ -1124,6 +1127,8 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
         });`);
       const client = new TestStdioClient(["--zimo-home", zimoHome], rustHost, {
         ZIMO_ACP_CODEX: binaryPath, ZIMO_ACP_CLAUDE: binaryPath, ZIMO_NODE_EXECUTABLE: process.execPath,
+        ZIMO_LLM_API_KEY: "fixture", ZIMO_TELEGRAM_TOKEN: "fixture", zimo_dingtalk_secret: "fixture",
+        ZIMO_QQ_TOKEN: "fixture", ZIMO_FIXTURE_ALLOWED: "visible",
       });
       clients.push(client);
       const schemaVersion = SCHEMA_VERSION;

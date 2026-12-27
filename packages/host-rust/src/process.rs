@@ -10,6 +10,22 @@ use std::{
 };
 use storage::Capture;
 
+// Keep Runner and bot credentials out of workers, Git helpers and integration checks.
+pub fn child_command(binary: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(binary);
+    for (key, _) in env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if name == "ZIMO_LLM_API_KEY"
+            || ["ZIMO_TELEGRAM_", "ZIMO_DINGTALK_", "ZIMO_QQ_"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
 #[derive(Default)]
 pub struct Outcome {
     pub verification: Option<Value>,
@@ -234,7 +250,7 @@ impl Host {
             bin.extension().and_then(|s| s.to_str()),
             Some("js" | "mjs" | "cjs")
         ) {
-            let mut c = Command::new(
+            let mut c = child_command(
                 env::var_os("ZIMO_NODE_EXECUTABLE")
                     .map(PathBuf::from)
                     .filter(|p| p.is_absolute())
@@ -244,7 +260,7 @@ impl Host {
             c.arg(bin);
             c
         } else {
-            Command::new(bin)
+            child_command(bin)
         };
         let ws = text(ctx, "workspace")?;
         let mode = text(ctx, "mode")?;

@@ -2,7 +2,7 @@ use super::*;
 use command_group::CommandGroup;
 use rusqlite::params;
 use std::{
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 use tasks::state;
@@ -17,7 +17,7 @@ fn check_command(path: &Path, check: &Value) -> Result<Value> {
         .flatten()
         .filter_map(Value::as_str)
         .collect::<Vec<_>>();
-    let mut cmd = Command::new(command);
+    let mut cmd = process::child_command(command);
     cmd.current_dir(path)
         .args(&args)
         .stdin(Stdio::null())
