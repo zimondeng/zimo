@@ -1414,6 +1414,9 @@ export class HostService {
       }
     }
 
+    if (params.mode === "workspace-write" && !wantsWorktree && (params.dependsOnDrafts || params.includeBaselineDrafts)) {
+      throw new ZimoRpcError("INVALID_STATE_TRANSITION", "Private drafts require a managed worktree");
+    }
     if (wantsWorktree && params.dependsOnDrafts === true && params.includeBaselineDrafts !== true) {
       throw new ZimoRpcError(
         "INVALID_STATE_TRANSITION",
@@ -2999,7 +3002,6 @@ export class HostService {
         };
       }
 
-      const snapshotDir = storedWt.baseline?.snapshotPath ?? null;
       const inspection = inspectTaskDelivery({
         worktreeManager: this.worktreeManager,
         worktree: {
@@ -3017,7 +3019,7 @@ export class HostService {
         },
         expectedRepoCommonDir: storedWt.repoCommonDir ?? storedWt.repoRoot,
         noChangesReason: params.noChangesReason ?? null,
-        snapshotDir,
+        baseline: storedWt.baseline,
       });
 
       if (!inspection.ok || !inspection.headCommit) {
@@ -3721,6 +3723,7 @@ export class HostService {
       snapshotPath: string;
       snapshotSha256: string;
       snapshotPaths: string[];
+      manifest: ReturnType<typeof createBaselineSnapshot>;
     } | null = null;
     if (input.includeBaselineDrafts && drafts.hasLocalChanges) {
       const snapshotId = generateId("snap");
@@ -3738,6 +3741,7 @@ export class HostService {
         snapshotDir,
         snapshotId,
         drafts,
+        relativeSubdir: repo.relativeSubdir,
         includePaths: input.baselineDraftPaths,
       });
       snapshotMeta = {
@@ -3745,6 +3749,7 @@ export class HostService {
         snapshotPath: snapshotDir,
         snapshotSha256: manifest.snapshotSha256,
         snapshotPaths: Object.keys(manifest.fileHashes).sort(),
+        manifest,
       };
     }
 
@@ -3775,7 +3780,7 @@ export class HostService {
     }
 
     if (snapshotMeta) {
-      applyBaselineSnapshot(created.path, snapshotMeta.snapshotPath);
+      applyBaselineSnapshot(created.path, snapshotMeta.snapshotPath, snapshotMeta.manifest);
     }
 
     const now = new Date().toISOString();
@@ -4622,7 +4627,7 @@ export class HostService {
           worktreeManager: this.worktreeManager,
           worktree: wt,
           expectedRepoCommonDir: wt.repoCommonDir ?? wt.repoRoot,
-          snapshotDir: wt.baseline?.snapshotPath ?? null,
+          baseline: wt.baseline,
         });
         if (!inspection.ok || inspection.headCommit !== item.headCommit) {
           const blocked = this.db.updateIntegration(item.queueId, {
@@ -4682,7 +4687,7 @@ export class HostService {
         worktreeManager: this.worktreeManager,
         worktree: wt,
         expectedRepoCommonDir: wt.repoCommonDir ?? wt.repoRoot,
-        snapshotDir: wt.baseline?.snapshotPath ?? null,
+        baseline: wt.baseline,
       });
       if (!inspection.ok || inspection.headCommit !== item.headCommit) {
         this.db.updateIntegration(item.queueId, {

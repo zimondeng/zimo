@@ -3,6 +3,7 @@ mod acp;
 mod authorization;
 mod backfill;
 mod delivery;
+mod drafts;
 mod memory;
 mod merge;
 mod notes;

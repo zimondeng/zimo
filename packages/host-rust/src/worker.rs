@@ -203,6 +203,15 @@ impl Host {
         if !matches!(task["status"].as_str(), Some("READY" | "REVIEW")) {
             return Err(state());
         }
+        if mode == "workspace-write"
+            && p["dependsOnDrafts"] == true
+            && p["includeBaselineDrafts"] != true
+        {
+            return Err(Failure(
+                "INVALID_STATE_TRANSITION",
+                "baseline_confirmation_required".into(),
+            ));
+        }
         let waiting = self.waiting(p, &ws, &stored, queued.is_some())?;
         let usage = self.budget(&task)?;
         for (used, limit, reason) in [
@@ -328,6 +337,11 @@ impl Host {
                 text(&wt, "baseCommit")?
             );
         }
+        if wt["baselineSnapshotId"].is_string() {
+            assembled = format!(
+                "Private baseline drafts are present. Exclude them from commits and restore the clean baseline before delivery.\n{assembled}"
+            );
+        }
         let prompt = assembled.as_str();
         let ctx = json!({"worktreePath":wt["path"],"worktreeBranch":wt["branch"],"baseCommit":wt["baseCommit"],"targetBranch":wt["targetBranch"],"repoCommonDir":wt["repoCommonDir"],"baseline":wt["baseline"],"sessionReused":reused,"sessionReuseReason":reason,"nativeSessionId":prior["nativeSessionId"],"runId":task["runId"],"taskId":t,"dispatchId":dispatch,"sessionId":session,"worker":worker,"role":role,"workspace":ws,"mode":mode,"attempt":attempt,"startedAt":at,"status":"RUNNING","idempotentHit":false,"transport":transport,"model":model});
         let dir = storage::directory(
@@ -370,11 +384,22 @@ impl Host {
             json!({"mode":mode}),
         )?;
         tx.commit()?;
-        if let Some(mut worktree) = pending.take() {
+        let snapshot = pending.take().and_then(|mut worktree| {
             worktree.committed = true;
-        }
+            worktree.snapshot.take()
+        });
         drop(pending);
-        if let Some(cmd) = cmd {
+        if snapshot.is_some_and(|manifest| drafts::apply(&wt, &manifest).is_err()) {
+            self.pending = Some((
+                ctx.clone(),
+                process::Outcome {
+                    error: Some(
+                        "Worker launch failed: private draft snapshot could not be applied".into(),
+                    ),
+                    ..Default::default()
+                },
+            ));
+        } else if let Some(cmd) = cmd {
             let ms = p["timeoutMs"]
                 .as_u64()
                 .or(self.config["defaults"]["timeoutMs"].as_u64())

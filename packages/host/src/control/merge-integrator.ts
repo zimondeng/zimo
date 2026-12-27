@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import fs from "node:fs";
+import type { BaselineDraftInfo } from "@zimo/protocol";
 import type {
   IntegrationCheckCommand,
   IntegrationCheckResult,
@@ -56,7 +56,7 @@ export function inspectTaskDelivery(input: {
   worktree: ManagedWorktreeRecord;
   expectedRepoCommonDir: string;
   noChangesReason?: string | null;
-  snapshotDir?: string | null;
+  baseline?: BaselineDraftInfo | null;
 }): DeliveryInspectionResult {
   const { worktreeManager, worktree } = input;
   const ownership = worktreeManager.verifyOwnership(worktree, input.expectedRepoCommonDir);
@@ -131,6 +131,7 @@ export function inspectTaskDelivery(input: {
     "-c",
     "core.quotepath=false",
     "diff",
+    "--no-renames",
     "--name-only",
     "-z",
     `${diffBase}..${headCommit}`,
@@ -228,8 +229,17 @@ export function inspectTaskDelivery(input: {
     };
   }
 
-  if (input.snapshotDir && fs.existsSync(input.snapshotDir)) {
-    const leaked = findBaselineSnapshotLeakage(worktree.path, headCommit, input.snapshotDir, diffBase);
+  if (worktree.baselineSnapshotId || input.baseline?.snapshotId) {
+    let leaked: string[];
+    try {
+      leaked = findBaselineSnapshotLeakage(worktree, headCommit, input.baseline, changedFiles);
+    } catch {
+      return {
+        ok: false, reason: "baseline_draft_in_delivery", detail: "Cannot verify private baseline snapshot",
+        headCommit, changedFiles, dirtyPaths: [], outOfScopePaths: [], sensitivePaths: [],
+        leakedSnapshotPaths: [], noChanges: false, diffPatch: "",
+      };
+    }
     if (leaked.length > 0) {
       return {
         ok: false,

@@ -3,7 +3,7 @@ use rusqlite::params;
 use tasks::state;
 use worktree::{branch, dirty, git};
 
-fn check_path(path: &str, subdir: &str) -> Result<()> {
+pub fn check_path(path: &str, subdir: &str) -> Result<()> {
     if !subdir.is_empty() && !path.starts_with(&format!("{subdir}/")) {
         return Err(Failure(
             "INVALID_STATE_TRANSITION",
@@ -35,9 +35,6 @@ fn check_path(path: &str, subdir: &str) -> Result<()> {
 impl Host {
     pub fn inspect_delivery(&self, wt: &Value) -> Result<(String, Vec<String>)> {
         self.ownership(wt)?;
-        if !wt["baselineSnapshotId"].is_null() {
-            return Err(unsupported("Draft snapshot verification required"));
-        }
         let path = Path::new(text(wt, "path")?);
         if dirty(path, false)?["hasLocalChanges"] == true {
             return Err(Failure(
@@ -67,6 +64,7 @@ impl Host {
             check_path(file, wt["relativeSubdir"].as_str().unwrap_or_default())?;
             changes.push(file.to_owned())
         }
+        drafts::verify(self, wt, &head, &changes)?;
         Ok((head, changes))
     }
     pub fn latest_merge(&self, t: &str) -> Result<Value> {

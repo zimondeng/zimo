@@ -17,6 +17,7 @@ pub struct PendingWorktree<'a> {
     branch: String,
     base: String,
     pub committed: bool,
+    pub snapshot: Option<Value>,
 }
 
 impl Drop for PendingWorktree<'_> {
@@ -366,9 +367,6 @@ impl Host {
         if p["mode"] != "workspace-write" && (existing.is_null() || p["role"] != "reviewer") {
             return Ok(Value::Null);
         }
-        if p["includeBaselineDrafts"] == true || p["dependsOnDrafts"] == true {
-            return Err(unsupported("Baseline draft snapshot required"));
-        }
         let requested = p["targetBranch"].as_str().or(task["targetBranch"].as_str());
         if !existing.is_null() {
             self.ownership(&existing)?;
@@ -380,6 +378,11 @@ impl Host {
                 return Err(state());
             }
             return Ok(existing);
+        }
+        if p["includeBaselineDrafts"] == true
+            && (p["useWorktree"] == false || !ws.ancestors().any(|a| a.join(".git").exists()))
+        {
+            return Err(state());
         }
         if p["useWorktree"] == false {
             return Ok(Value::Null);
@@ -400,6 +403,24 @@ impl Host {
             .replace('\\', "/");
         let (target, base) = branch(ws, requested)?;
         let repo_name = repo.to_str().ok_or_else(state)?;
+        for dep in p["dependsOn"].as_array().into_iter().flatten() {
+            let merged = self.latest_merge(dep.as_str().ok_or_else(state)?)?;
+            if merged["stage"] == "MERGED"
+                && merged["repoCommonDir"] == repo_name
+                && merged["targetBranch"] == target
+            {
+                let commit = text(&merged, "mergedCommit")?;
+                if !git_output(&root, &["merge-base", "--is-ancestor", commit, &base])?
+                    .0
+                    .success()
+                {
+                    return Err(Failure(
+                        "INVALID_STATE_TRANSITION",
+                        "dependency_not_merged".into(),
+                    ));
+                }
+            }
+        }
         let normalized = if cfg!(windows) {
             repo_name.to_lowercase()
         } else {
@@ -423,8 +444,14 @@ impl Host {
         ] {
             baseline[key] = val;
         }
+        let mut snapshot = None;
         if baseline["hasLocalChanges"] == true {
-            baseline["warnings"] = json!(["Local drafts were excluded from the isolated worktree"])
+            if p["includeBaselineDrafts"] == true {
+                snapshot = Some(self.snapshot_drafts(task, p, &mut baseline)?);
+            } else {
+                baseline["warnings"] =
+                    json!(["Local drafts were excluded from the isolated worktree"])
+            }
         }
         let location = path.to_str().ok_or_else(state)?;
         git(&root, &["worktree", "add", "-b", &name, location, &base])?;
@@ -435,6 +462,7 @@ impl Host {
             branch: name.clone(),
             base: base.clone(),
             committed: false,
+            snapshot,
         });
         let effective = path.join(&rel);
         if !effective.is_dir()
@@ -444,9 +472,9 @@ impl Host {
             return Err(state());
         }
         let at = now();
-        let record = json!({"taskId":t,"path":path,"branch":name,"repoRoot":root,"repoCommonDir":repo,"relativeSubdir":rel,"effectiveWorkspace":effective,"targetBranch":target,"baseCommit":base,"createdAt":at});
+        let record = json!({"taskId":t,"baselineSnapshotId":baseline["snapshotId"],"path":path,"branch":name,"repoRoot":root,"repoCommonDir":repo,"relativeSubdir":rel,"effectiveWorkspace":effective,"targetBranch":target,"baseCommit":base,"createdAt":at});
         entries.push(record);
-        self.db.execute("INSERT INTO task_worktrees(task_id,repo_root,repo_common_dir,relative_subdir,target_branch,worktree_path,effective_workspace,branch,base_commit,baseline_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",params![t,root.to_str(),repo_name,rel,target,location,effective.to_str(),name,base,baseline,at,at])?;
+        self.db.execute("INSERT INTO task_worktrees(task_id,repo_root,repo_common_dir,relative_subdir,target_branch,worktree_path,effective_workspace,branch,base_commit,baseline_json,baseline_snapshot_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",params![t,root.to_str(),repo_name,rel,target,location,effective.to_str(),name,base,baseline,baseline["snapshotId"].as_str(),at,at])?;
         self.save_registry(&registry, &entries)?;
         self.worktree(t)
     }

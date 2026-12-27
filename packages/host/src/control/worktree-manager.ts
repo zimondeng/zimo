@@ -472,6 +472,7 @@ export function createBaselineSnapshot(input: {
   snapshotDir: string;
   snapshotId: string;
   drafts: LocalDraftStatus;
+  relativeSubdir: string;
   includePaths?: readonly string[];
 }): BaselineSnapshotManifest {
   const realRepo = safeRealpath(input.repoRoot);
@@ -488,13 +489,24 @@ export function createBaselineSnapshot(input: {
     .filter((p) => !allowSet || allowSet.has(p))
     .sort();
 
-  const fileHashes: Record<string, string> = {};
+  const selected = new Set([...trackedPaths, ...includedUntrackedPaths]);
+  if (allowSet && [...allowSet].some(name => !selected.has(name))) throw new Error("Unknown draft path");
+  for (const name of selected) {
+    if (isSensitiveDraftPath(name) || (input.relativeSubdir && !name.startsWith(input.relativeSubdir + "/")) ||
+        name.split("/").some(part => !part || [".", "..", ".git"].includes(part.toLowerCase()))) {
+      throw new Error("Unsafe draft path");
+    }
+    const full = path.join(realRepo, name);
+    if (fs.lstatSync(full, { throwIfNoEntry: false }) &&
+        (!fs.lstatSync(full).isFile() || fs.realpathSync.native(full) !== full)) throw new Error("Unsafe draft source");
+  }
+  const fileHashes: Record<string, string> = Object.create(null);
   let patchSha256: string | null = null;
 
   if (trackedPaths.length > 0) {
     const diffRes = spawnSync(
       "git",
-      ["diff", "HEAD", "--binary", "--", ...trackedPaths],
+      ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", "HEAD", "--", ...trackedPaths],
       {
         cwd: realRepo,
         encoding: null,
@@ -524,9 +536,8 @@ export function createBaselineSnapshot(input: {
   const untrackedDir = path.join(input.snapshotDir, "untracked");
   for (const rel of includedUntrackedPaths) {
     const src = path.join(realRepo, rel);
-    if (!fs.existsSync(src)) continue;
-    const realSrc = safeRealpath(src);
-    if (!isWithinDir(realSrc, realRepo) || !fs.statSync(realSrc).isFile()) continue;
+    const realSrc = fs.realpathSync.native(src);
+    if (realSrc !== src || !fs.statSync(realSrc).isFile()) throw new Error("Unsafe draft source");
     const dest = path.join(untrackedDir, rel);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     const data = fs.readFileSync(realSrc);
@@ -561,85 +572,62 @@ export function createBaselineSnapshot(input: {
   return manifest;
 }
 
-export function applyBaselineSnapshot(worktreePath: string, snapshotDir: string): void {
-  const manifestPath = path.join(snapshotDir, "manifest.json");
-  if (!fs.existsSync(manifestPath)) {
-    throw new Error(`Baseline snapshot manifest not found: ${manifestPath}`);
-  }
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as BaselineSnapshotManifest;
+export function applyBaselineSnapshot(worktreePath: string, snapshotDir: string, manifest: BaselineSnapshotManifest): void {
   const patchPath = path.join(snapshotDir, "tracked.patch");
-  if (fs.existsSync(patchPath)) {
-    const apply = runGit(worktreePath, ["apply", "--binary", patchPath]);
-    if (apply.status !== 0) {
-      throw new Error(`Failed to apply baseline snapshot patch: ${apply.stderr.trim()}`);
-    }
+  if (manifest.patchSha256) {
+    if (sha256Buf(fs.readFileSync(patchPath)) !== manifest.patchSha256) throw new Error("Draft patch changed");
+    const apply = runGit(worktreePath, ["apply", "--binary", "--", patchPath]);
+    if (apply.status !== 0) throw new Error("Failed to apply draft patch");
   }
-  const untrackedDir = path.join(snapshotDir, "untracked");
   for (const rel of manifest.includedUntrackedPaths) {
-    const src = path.join(untrackedDir, rel);
-    if (!fs.existsSync(src)) continue;
+    const src = path.join(snapshotDir, "untracked", rel);
     const dest = path.resolve(worktreePath, rel);
-    if (!isWithinDir(dest, worktreePath)) {
-      throw new Error(`Refusing snapshot file outside worktree: ${rel}`);
+    if (!isWithinDir(dest, worktreePath) || fs.realpathSync.native(src) !== src) throw new Error("Unsafe draft path");
+    let dir = worktreePath;
+    for (const part of rel.split("/").slice(0, -1)) {
+      dir = path.join(dir, part);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir);
+      if (fs.realpathSync.native(dir) !== dir) throw new Error("Unsafe draft destination");
     }
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.copyFileSync(src, dest);
+    const data = fs.readFileSync(src);
+    if (sha256Buf(data) !== manifest.fileHashes[rel]) throw new Error("Draft changed");
+    fs.writeFileSync(dest, data, { flag: "wx" });
   }
 }
 
 export function findBaselineSnapshotLeakage(
-  worktreePath: string,
+  wt: ManagedWorktreeRecord,
   headCommit: string,
-  snapshotDir: string,
-  diffBaseCommit?: string,
+  baseline: BaselineDraftInfo | null | undefined,
+  changedFiles: string[],
 ): string[] {
-  const manifestPath = path.join(snapshotDir, "manifest.json");
-  if (!fs.existsSync(manifestPath)) {
-    return [];
+  if (!baseline?.snapshotPath || !baseline.snapshotId || wt.baselineSnapshotId !== baseline.snapshotId ||
+      !baseline.snapshotPaths) throw new Error("Missing snapshot");
+  const file = path.join(baseline.snapshotPath, "manifest.json");
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.size > 16 * 1024 * 1024 || fs.realpathSync.native(file) !== file) throw new Error("Unsafe manifest");
+  const { snapshotId, baseCommit, patchSha256, fileHashes } = JSON.parse(fs.readFileSync(file, "utf8")) as BaselineSnapshotManifest;
+  if (snapshotId !== baseline.snapshotId || baseCommit !== wt.baseCommit ||
+      JSON.stringify(Object.keys(fileHashes).sort()) !== JSON.stringify([...baseline.snapshotPaths].sort()) ||
+      sha256Buf(JSON.stringify({ baseCommit, patchSha256, fileHashes })) !== baseline.snapshotSha256) {
+    throw new Error("Invalid snapshot");
   }
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as BaselineSnapshotManifest;
-  const leaked = new Set<string>();
-  const base = diffBaseCommit ?? manifest.baseCommit;
-  // Flag any snapshot-touched path changed in the delivery commit (even if edited from the draft),
-  // because draft vs task changes cannot be safely separated for auto-merge.
-  const changedRes = runGit(worktreePath, [
-    "-c",
-    "core.quotepath=false",
-    "diff",
-    "--name-only",
-    "-z",
-    `${base}..${headCommit}`,
-  ]);
-  const changedInCommit = new Set(
-    changedRes.status === 0
-      ? changedRes.stdout.split("\0").filter(Boolean).map(normalizeGitRelPath)
-      : [],
-  );
-  for (const [rel, expectedHash] of Object.entries(manifest.fileHashes)) {
-    const normRel = normalizeGitRelPath(rel);
-    if (changedInCommit.has(normRel)) {
-      leaked.add(normRel);
-      continue;
-    }
-    if (expectedHash === "__deleted__") {
-      const check = runGit(worktreePath, ["cat-file", "-e", `${headCommit}:${rel}`]);
-      if (check.status !== 0) {
-        leaked.add(normRel);
-      }
-      continue;
-    }
-    const blob = spawnSync("git", ["show", `${headCommit}:${rel}`], {
-      cwd: worktreePath,
-      encoding: null,
-      windowsHide: true,
-      timeout: 15_000,
-      maxBuffer: 32 * 1024 * 1024,
+  const normalize = (name: string) => process.platform === "win32" ? name.toLowerCase() : name;
+  const reserved = new Set(baseline.snapshotPaths.map(normalize));
+  const hashes = new Set(Object.values(fileHashes));
+  return changedFiles.filter(rel => {
+    if (reserved.has(normalize(rel))) return true;
+    const full = path.join(wt.path, rel);
+    const entry = runGit(wt.path, ["--literal-pathspecs", "ls-tree", "-z", headCommit, "--", rel]);
+    if (entry.status !== 0) throw new Error("Cannot inspect delivery");
+    if (!entry.stdout) return false;
+    const blob = spawnSync("git", ["cat-file", "blob", headCommit + ":" + rel], {
+      cwd: wt.path, windowsHide: true, timeout: 15000, maxBuffer: 16 * 1024 * 1024,
     });
-    if ((blob.status ?? 1) === 0 && blob.stdout && sha256Buf(blob.stdout) === expectedHash) {
-      leaked.add(normRel);
-    }
-  }
-  return [...leaked].sort();
+    if (blob.status !== 0 || !fs.lstatSync(full).isFile() || fs.realpathSync.native(full) !== full) throw new Error("Unsafe delivery");
+    const data = fs.readFileSync(full);
+    return (blob.stdout.length > 0 && hashes.has(sha256Buf(blob.stdout))) || (data.length > 0 && hashes.has(sha256Buf(data)));
+  });
 }
 
 export function buildBaselineDraftInfo(

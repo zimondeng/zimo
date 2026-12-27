@@ -598,6 +598,133 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     expect(fs.readFileSync(source, "utf8")).toBe("draft");
   }, 15000);
 
+  it.each(rustHost ? ["native", "ts-to-native"] : ["ts"])("copies only confirmed drafts and blocks snapshot paths from delivery (%s)", async variant => {
+    const { rootDir, zimoHome, workspace } = createDirs();
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: workspace, stdio: "pipe" });
+    git("init", "-q", "-b", "main");
+    git("config", "user.name", "Fixture");
+    git("config", "user.email", "fixture@example.invalid");
+    fs.writeFileSync(path.join(workspace, "source"), "base");
+    git("add", "source");
+    git("commit", "-qm", "base");
+    fs.writeFileSync(path.join(workspace, "source"), "staged");
+    git("add", "source");
+    fs.writeFileSync(path.join(workspace, "source"), "private");
+    fs.writeFileSync(path.join(workspace, "exclude"), "not requested");
+    fs.writeFileSync(path.join(workspace, "42"), "numeric");
+    fs.writeFileSync(path.join(workspace, "7"), "other");
+    fs.mkdirSync(path.join(workspace, "data"));
+    const bytes = Buffer.from([0, 0xff, 4, 1]);
+    fs.writeFileSync(path.join(workspace, "data", "draft.bin"), bytes);
+    const before = git("status", "--porcelain");
+    const index = git("diff", "--cached");
+    const args = ["--zimo-home", zimoHome, "--mock-workers", "--allowed-workspace", workspace];
+    const client = new TestStdioClient(args, variant === "ts-to-native" ? "" : rustHost);
+    clients.push(client);
+    const schemaVersion = SCHEMA_VERSION;
+    const { taskId } = RPC_METHOD_SCHEMAS.create_task.result.parse(await client.call("create_task",
+      { schemaVersion, workspace, goal: "draft" }));
+    const request = { schemaVersion, workspace, taskId, worker: "codex", role: "developer", dependsOnDrafts: true,
+      prompt: "inspect", mode: "workspace-write", idempotencyKey: "private" };
+    expect(await client.callRaw("dispatch_task", request)).toMatchObject({ error: { data: { errorCode: "INVALID_STATE_TRANSITION" } } });
+    expect(await client.callRaw("dispatch_task", { ...request, includeBaselineDrafts: true, useWorktree: false })).toHaveProperty("error");
+    {
+      fs.writeFileSync(path.join(workspace, ".env"), "private");
+      expect(await client.callRaw("dispatch_task", { ...request, includeBaselineDrafts: true,
+        baselineDraftPaths: [".env"] })).toHaveProperty("error");
+      fs.unlinkSync(path.join(workspace, ".env"));
+      const outside = path.join(rootDir, "outside");
+      fs.mkdirSync(outside);
+      fs.writeFileSync(path.join(outside, "file"), "outside");
+      const link = path.join(workspace, "link");
+      fs.symlinkSync(outside, link, "junction");
+      expect(await client.callRaw("dispatch_task", { ...request, includeBaselineDrafts: true,
+        baselineDraftPaths: ["link/file"] })).toHaveProperty("error");
+      fs.unlinkSync(link);
+    }
+    const dispatch = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(await client.call("dispatch_task", {
+      ...request, includeBaselineDrafts: true, baselineDraftPaths: ["source", "data/draft.bin", "42", "7"],
+    }));
+    await client.waitForEvent(e => e.dispatchId === dispatch.dispatchId && e.eventType === "worker.finished");
+    const wt = dispatch.worktreePath!;
+    expect(dispatch.baseline?.snapshotPaths).toEqual(["42", "7", "data/draft.bin", "source"]);
+    expect(fs.readFileSync(path.join(wt, "source"), "utf8")).toBe("private");
+    expect(fs.readFileSync(path.join(wt, "data", "draft.bin"))).toEqual(bytes);
+    expect(fs.existsSync(path.join(wt, "exclude"))).toBe(false);
+    expect(git("status", "--porcelain")).toEqual(before);
+    expect(git("diff", "--cached")).toEqual(index);
+    git("-C", wt, "add", ".");
+    git("-C", wt, "commit", "-qm", "leaked draft");
+    const verify = { schemaVersion, taskId, checks: [{ criterion: "test", passed: true, dispatchId: dispatch.dispatchId }] };
+    expect(await client.call("complete_task", verify)).toMatchObject({
+      completed: false, reason: expect.stringContaining("baseline_draft_in_delivery"),
+    });
+    const reader = new TestStdioClient(args, variant === "native" ? "" : rustHost);
+    clients.push(reader);
+    if (rustHost) {
+      expect(await reader.call("complete_task", verify)).toMatchObject({
+        completed: false, reason: expect.stringContaining("baseline_draft_in_delivery"),
+      });
+    }
+    git("-C", wt, "revert", "--no-edit", "HEAD");
+    const verifier = rustHost ? reader : client;
+    {
+      fs.writeFileSync(path.join(wt, "copy"), bytes);
+      git("-C", wt, "add", "copy");
+      git("-C", wt, "commit", "-qm", "renamed private draft");
+      expect(await verifier.call("complete_task", verify)).toMatchObject({
+        completed: false, reason: expect.stringContaining("baseline_draft_in_delivery"),
+      });
+      git("-C", wt, "revert", "--no-edit", "HEAD");
+    }
+    fs.writeFileSync(path.join(wt, "result"), "accepted");
+    git("-C", wt, "add", "result");
+    git("-C", wt, "commit", "-qm", "clean delivery");
+    {
+      const manifest = path.join(dispatch.baseline!.snapshotPath!, "manifest.json");
+      const saved = fs.readFileSync(manifest);
+      const altered = JSON.parse(saved.toString());
+      altered.fileHashes.source = "tampered";
+      fs.writeFileSync(manifest, JSON.stringify(altered));
+      expect(await verifier.call("complete_task", verify)).toMatchObject({ completed: false, reason: expect.any(String) });
+      fs.unlinkSync(manifest);
+      expect(await verifier.call("complete_task", verify)).toMatchObject({ completed: false, reason: expect.any(String) });
+      fs.writeFileSync(manifest, saved);
+    }
+    expect(await verifier.call("complete_task", verify)).toMatchObject({ integrationStage: "AWAITING_AUTH" });
+    expect(git("diff", "--cached")).toEqual(index);
+  }, 30000);
+
+  it.runIf(rustHost)("records failed draft application without overwriting a target file or starting a worker", async () => {
+    const { zimoHome, workspace } = createDirs();
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: workspace, stdio: "pipe" });
+    git("init", "-q", "-b", "main");
+    git("config", "user.name", "Fixture");
+    git("config", "user.email", "fixture@example.invalid");
+    git("commit", "--allow-empty", "-qm", "base");
+    git("checkout", "-qb", "target");
+    fs.writeFileSync(path.join(workspace, "collision"), "target");
+    git("add", "collision");
+    git("commit", "-qm", "target");
+    git("checkout", "-q", "main");
+    fs.writeFileSync(path.join(workspace, "collision"), "private");
+    const client = new TestStdioClient(["--zimo-home", zimoHome, "--mock-workers", "--allowed-workspace", workspace]);
+    clients.push(client);
+    const schemaVersion = SCHEMA_VERSION;
+    const { taskId } = RPC_METHOD_SCHEMAS.create_task.result.parse(await client.call("create_task",
+      { schemaVersion, workspace, goal: "collision" }));
+    const request = { schemaVersion, workspace, taskId, worker: "codex", role: "developer", targetBranch: "target",
+      prompt: "inspect", mode: "workspace-write", idempotencyKey: "private", includeBaselineDrafts: true };
+    const { dispatchId, worktreePath } = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(await client.call("dispatch_task", request));
+    await client.waitForEvent(e => e.dispatchId === dispatchId && e.eventType === "worker.finished");
+    expect(await client.call("read_result", { schemaVersion, dispatchId })).toMatchObject({
+      status: "FAILED", outputText: "", errorMessage: expect.stringContaining("private draft"),
+    });
+    expect(await client.call("dispatch_task", request)).toMatchObject({ dispatchId, idempotentHit: true });
+    expect(fs.readFileSync(path.join(worktreePath!, "collision"), "utf8")).toBe("target");
+    expect(fs.readFileSync(path.join(workspace, "collision"), "utf8")).toBe("private");
+  }, 15000);
+
   it("upgrades missing legacy columns and rebuilds the search index without losing tasks", async () => {
     const { zimoHome, workspace } = createDirs();
     const args = ["--zimo-home", zimoHome, "--mock-workers", "--allowed-workspace", workspace];
@@ -844,6 +971,22 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     expect(await host.call("merge_manage", { schemaVersion, taskId, action: "status" }))
       .toMatchObject({ integrations: [{ stage: "AWAITING_AUTH", failureReason: "merge_authorization_revoked" }] });
     expect(git(workspace, "rev-parse", "HEAD")).toBe(base);
+  }, 20000);
+
+  it("requires the merged dependency in the current target history", async () => {
+    const { git, host, cli, workspace, base, complete, schemaVersion, taskId } = await mergeFixture();
+    await cli.call("merge_authorize", { schemaVersion, workspace, taskId, action: "grant", targetBranch: "main" });
+    const done = await complete(true);
+    expect(done.integrationStage).toBe("MERGED");
+    const next = RPC_METHOD_SCHEMAS.create_task.result.parse(await host.call("create_task",
+      { schemaVersion, workspace, goal: "dependent" }));
+    const request = { schemaVersion, workspace, taskId: next.taskId, worker: "codex", role: "developer",
+      prompt: "change", mode: "workspace-write", idempotencyKey: "dependent", dependsOn: [taskId] };
+    git(workspace, "branch", "-m", "saved");
+    git(workspace, "checkout", "-qb", "main", base);
+    expect(await host.callRaw("dispatch_task", request)).toMatchObject({ error: { data: { errorCode: "INVALID_STATE_TRANSITION" } } });
+    git(workspace, "merge", "--ff-only", "saved");
+    expect(await host.call("dispatch_task", request)).toMatchObject({ baseCommit: done.mergedCommit });
   }, 20000);
 
   it("pins delivery to verified HEAD and rechecks merge authority before squash", async () => {
