@@ -480,7 +480,9 @@ impl Host {
             params![t, task["planVersion"].as_i64()],
         )?;
         if ctx["mode"] == "workspace-write"
-            && (plan.is_null() || task["planVersion"] != p["planVersion"])
+            && (plan.is_null()
+                || p.get("planVersion")
+                    .is_some_and(|v| v != &task["planVersion"]))
         {
             return Err(mismatch());
         }

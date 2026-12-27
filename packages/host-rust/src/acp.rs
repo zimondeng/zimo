@@ -297,6 +297,577 @@ fn scoped(root: &Path, name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+fn has_outer_matching_quotes(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    let quote = bytes[0];
+    if (quote != b'"' && quote != b'\'') || bytes[bytes.len() - 1] != quote {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() - 1 {
+        if quote == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() - 1 {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn extract_primary_command(tool: &Value) -> String {
+    let raw = &tool["rawInput"];
+    if let Some(s) = raw.as_str() {
+        return s.trim().to_owned();
+    }
+    if let Some(obj) = raw.as_object() {
+        for key in ["command", "cmd", "shell_command"] {
+            if let Some(val) = obj.get(key) {
+                if let Some(s) = val.as_str()
+                    && !s.trim().is_empty()
+                {
+                    return s.trim().to_owned();
+                }
+                if let Some(arr) = val.as_array()
+                    && !arr.is_empty()
+                {
+                    let items: Vec<String> = arr
+                        .iter()
+                        .map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()))
+                        .collect();
+                    let flag_idx = items.iter().position(|tok| {
+                        matches!(
+                            tok.to_ascii_lowercase().as_str(),
+                            "-command" | "-c" | "/c" | "-lc"
+                        )
+                    });
+                    if let Some(idx) = flag_idx
+                        && idx + 1 < items.len()
+                    {
+                        let rest = items[idx + 1..].join(" ");
+                        if !rest.trim().is_empty() {
+                            return rest.trim().to_owned();
+                        }
+                    }
+                    return items.join(" ").trim().to_owned();
+                }
+            }
+        }
+    }
+    tool["title"].as_str().unwrap_or_default().trim().to_owned()
+}
+
+fn strip_single_shell_wrapper(command: &str) -> String {
+    static WRAPPERS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+        vec![
+            Regex::new(r#"(?is)^(?:"(?:(?:[A-Za-z]:)?[^"]*[\\/])?(?:powershell|pwsh)(?:\.exe)?"|'(?:(?:[A-Za-z]:)?[^']*[\\/])?(?:powershell|pwsh)(?:\.exe)?'|(?:(?:[A-Za-z]:)?[^\s]*[\\/])?(?:powershell|pwsh)(?:\.exe)?)(?:\s+(?:-noprofile|-noninteractive|-nologo|-sta|-mta|-executionpolicy\s+\S+))*\s+(?:-command|-c)\s+(.+)$"#).unwrap(),
+            Regex::new(r#"(?is)^(?:"(?:(?:[A-Za-z]:)?[^"]*[\\/])?cmd(?:\.exe)?"|'(?:(?:[A-Za-z]:)?[^']*[\\/])?cmd(?:\.exe)?'|(?:(?:[A-Za-z]:)?[^\s]*[\\/])?cmd(?:\.exe)?)(?:\s+(?:/d|/s|/q))*\s+/c\s+(.+)$"#).unwrap(),
+            Regex::new(r#"(?is)^(?:"(?:[^"]*[\\/])?(?:bash|sh|zsh)"|'(?:[^']*[\\/])?(?:bash|sh|zsh)'|(?:[^\s]*[\\/])?(?:bash|sh|zsh))\s+-l?c\s+(.+)$"#).unwrap(),
+        ]
+    });
+    let mut body = command.trim().to_owned();
+    for pat in WRAPPERS.iter() {
+        if let Some(cap) = pat.captures(&body)
+            && let Some(m) = cap.get(1)
+        {
+            body = m.as_str().trim().to_owned();
+            break;
+        }
+    }
+    if has_outer_matching_quotes(&body) {
+        body = body[1..body.len() - 1].trim().to_owned();
+    }
+    body
+}
+
+fn tokenize_segment(segment: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = segment.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if q == '"' && ch == '\\'
+                && let Some(next) = chars.next()
+            {
+                current.push(next);
+                continue;
+            }
+            if ch == q {
+                quote = None;
+                continue;
+            }
+            current.push(ch);
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn normalize_verb(raw: &str) -> String {
+    let stripped = raw.trim_matches(|c| c == '\'' || c == '"');
+    stripped
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(stripped)
+        .to_ascii_lowercase()
+}
+
+fn is_safe_ps_expr(expr: &str) -> bool {
+    static SINGLE_Q: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"'[^']*'").unwrap());
+    static DOUBLE_Q: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""(?:\\.|[^"\\])*""#).unwrap());
+    static PS_VAR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\$[A-Za-z_][A-Za-z0-9_?:]*$").unwrap());
+    static PS_OP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^-?(?:eq|ne|gt|ge|lt|le|like|notlike|match|notmatch|contains|notcontains|in|notin|and|or|not)$").unwrap()
+    });
+    static PS_NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-?\d+(?:\.\d+)?$").unwrap());
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let stripped = SINGLE_Q.replace_all(trimmed, " '' ");
+    let stripped = DOUBLE_Q.replace_all(&stripped, " \"\" ");
+    let stripped = stripped
+        .replace("@(", " ")
+        .replace(['(', ')', ','], " ");
+    for tok in stripped.split_whitespace() {
+        if matches!(tok, "''" | "\"\"" | "in" | "*")
+            || PS_VAR.is_match(tok)
+            || PS_OP.is_match(tok)
+            || PS_NUM.is_match(tok)
+        {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn is_safe_control_or_literal_segment(segment: &str) -> bool {
+    static PS_VAR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\$[A-Za-z_][A-Za-z0-9_?:]*$").unwrap());
+    static CONTROL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)^(?:foreach|if|elseif)\s*\((.+)\)$").unwrap());
+    static ASSIGN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)^\$[A-Za-z_][A-Za-z0-9_?:]*\s*=\s*(.+)$").unwrap());
+    static RHS_IF: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)^if\s*\((.+)\)$").unwrap());
+    let trimmed = segment.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "break" | "continue" | "else"
+        )
+        || PS_VAR.is_match(trimmed)
+        || (trimmed.starts_with("@(") && trimmed.ends_with(')') && is_safe_ps_expr(trimmed))
+        || has_outer_matching_quotes(trimmed)
+    {
+        return true;
+    }
+    if let Some(cap) = CONTROL.captures(trimmed)
+        && is_safe_ps_expr(&cap[1])
+    {
+        return true;
+    }
+    if let Some(cap) = ASSIGN.captures(trimmed) {
+        let rhs = cap[1].trim();
+        if let Some(if_cap) = RHS_IF.captures(rhs)
+            && is_safe_ps_expr(&if_cap[1])
+        {
+            return true;
+        }
+        if is_safe_ps_expr(rhs) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_safe_curl_args(tokens: &[String]) -> bool {
+    static BLOCKED_LONG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^--(?:config|cookie|cookie-jar|dump-header|output-dir|next|upload-file|data|data-raw|data-binary|data-urlencode|data-ascii|form|json|output|remote-name)\b").unwrap()
+    });
+    static BLOCKED_SHORT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^-[A-Za-z]*[oOTdFXKcbD]").unwrap());
+    let mut i = 1;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if BLOCKED_LONG.is_match(tok) || BLOCKED_SHORT.is_match(tok) {
+            return false;
+        }
+        if tok == "--request" {
+            if let Some(method) = tokens.get(i + 1).map(|s| s.to_ascii_uppercase())
+                && !matches!(method.as_str(), "GET" | "HEAD")
+            {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(method) = tok.strip_prefix("--request=")
+            && !matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_safe_git_args(root: &Path, tokens: &[String]) -> bool {
+    static SAFE_GIT: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|| {
+        CONTRACT["acp"]["safeGitSubcommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect()
+    });
+    let mut i = 1;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "-C" {
+            let Some(target) = tokens.get(i + 1) else {
+                return false;
+            };
+            if target != "." && scoped(root, target).is_none() {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(tok, "--no-pager" | "-p" | "--paginate") {
+            i += 1;
+            continue;
+        }
+        if tok.starts_with('-') {
+            return false;
+        }
+        break;
+    }
+    let Some(sub) = tokens.get(i).map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    if !SAFE_GIT.contains(sub.as_str()) {
+        return false;
+    }
+    let rest = &tokens[i + 1..];
+    if rest.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--ext-diff" | "--textconv" | "--open-files-in-pager"
+        ) || arg.starts_with("--output")
+            || (sub == "grep" && arg.starts_with("-O"))
+    }) {
+        return false;
+    }
+    if sub == "remote" {
+        return rest.is_empty()
+            || matches!(
+                rest[0].to_ascii_lowercase().as_str(),
+                "-v" | "--verbose" | "show" | "get-url"
+            );
+    }
+    if sub == "branch" {
+        return rest.iter().all(|arg| {
+            arg.starts_with('-')
+                && !matches!(
+                    arg.as_str(),
+                    "-d" | "-D"
+                        | "-m"
+                        | "-M"
+                        | "-c"
+                        | "-C"
+                        | "-f"
+                        | "--delete"
+                        | "--move"
+                        | "--copy"
+                        | "--force"
+                        | "--set-upstream-to"
+                        | "-u"
+                        | "--unset-upstream"
+                )
+        });
+    }
+    true
+}
+
+fn is_safe_gh_args(tokens: &[String]) -> bool {
+    let s1 = tokens.get(1).map(|s| s.to_ascii_lowercase());
+    let s2 = tokens.get(2).map(|s| s.to_ascii_lowercase());
+    match (s1.as_deref(), s2.as_deref()) {
+        (Some("status"), _) => true,
+        (Some("repo"), Some("view")) => true,
+        (Some("pr"), Some("view" | "list" | "diff")) => true,
+        (Some("issue" | "release"), Some("view" | "list")) => true,
+        (Some("api"), _) => {
+            let mut i = 2;
+            while i < tokens.len() {
+                let tok = tokens[i].as_str();
+                if matches!(tok, "-f" | "-F" | "--field" | "--raw-field" | "--input")
+                    || tok.starts_with("--field=")
+                    || tok.starts_with("--raw-field=")
+                    || tok.starts_with("--input=")
+                {
+                    return false;
+                }
+                if matches!(tok, "-X" | "--method")
+                    && let Some(method) = tokens.get(i + 1).map(|s| s.to_ascii_uppercase())
+                    && !matches!(method.as_str(), "GET" | "HEAD")
+                {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn scan_and_split_shell_segments(body: &str) -> (Vec<String>, Option<&'static str>) {
+    static FD_DUP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^>&[12](?:$|[\s;|)&}])").unwrap());
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let chars: Vec<(usize, char)> = body.char_indices().collect();
+    let mut idx = 0;
+    let flush = |cur: &mut String, segs: &mut Vec<String>| {
+        let trimmed = cur.trim();
+        if !trimmed.is_empty() {
+            segs.push(trimmed.to_owned());
+        }
+        cur.clear();
+    };
+    while idx < chars.len() {
+        let (byte_i, ch) = chars[idx];
+        let next = chars.get(idx + 1).map(|x| x.1);
+        if quote == Some('\'') {
+            current.push(ch);
+            if ch == '\'' {
+                quote = None;
+            }
+            idx += 1;
+            continue;
+        }
+        if quote == Some('"') {
+            if ch == '`' {
+                return (vec![], Some("read_only_rejected_backtick"));
+            }
+            if ch == '$' && next == Some('(') {
+                return (vec![], Some("read_only_rejected_substitution"));
+            }
+            current.push(ch);
+            if ch == '\\'
+                && let Some((_, next_ch)) = chars.get(idx + 1)
+            {
+                current.push(*next_ch);
+                idx += 2;
+                continue;
+            }
+            if ch == '"' {
+                quote = None;
+            }
+            idx += 1;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            current.push(ch);
+            idx += 1;
+            continue;
+        }
+        if ch == '`' {
+            return (vec![], Some("read_only_rejected_backtick"));
+        }
+        if matches!((ch, next), ('$' | '<', Some('('))) {
+            return (vec![], Some("read_only_rejected_substitution"));
+        }
+        if ch == '>' && next == Some('&') {
+            if let Some(m) = FD_DUP.find(&body[byte_i..]) {
+                if idx > 0
+                    && matches!(chars[idx - 1].1, '1' | '2')
+                    && (idx == 1 || chars[idx - 2].1.is_whitespace())
+                {
+                    current.pop();
+                    current = current.trim_end().to_owned();
+                }
+                let target_end = byte_i + m.end();
+                while idx < chars.len() && chars[idx].0 < target_end {
+                    idx += 1;
+                }
+                continue;
+            }
+            return (vec![], Some("read_only_rejected_redirect"));
+        }
+        if ch == '>' || ch == '<' {
+            return (vec![], Some("read_only_rejected_redirect"));
+        }
+        if ch == '&' && next == Some('&') {
+            flush(&mut current, &mut segments);
+            idx += 2;
+            continue;
+        }
+        if ch == '|' {
+            flush(&mut current, &mut segments);
+            idx += if next == Some('|') { 2 } else { 1 };
+            continue;
+        }
+        if ch == '&' {
+            return (vec![], Some("read_only_rejected_background"));
+        }
+        if matches!(ch, ';' | '\n' | '\r' | '{' | '}') {
+            flush(&mut current, &mut segments);
+            idx += 1;
+            continue;
+        }
+        current.push(ch);
+        idx += 1;
+    }
+    flush(&mut current, &mut segments);
+    (segments, None)
+}
+
+fn evaluate_read_only_execute(root: &Path, tool: &Value) -> (bool, String) {
+    static DENYLIST: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+        CONTRACT["acp"]["readOnlyDenylist"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| Regex::new(&format!("(?i){}", s.as_str().unwrap())).unwrap())
+            .collect()
+    });
+    static FORBIDDEN_VERBS: LazyLock<std::collections::HashSet<&'static str>> =
+        LazyLock::new(|| {
+            CONTRACT["acp"]["readOnlyForbiddenVerbs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect()
+        });
+    static SAFE_VERBS: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|| {
+        CONTRACT["acp"]["safeReadOnlyVerbs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect()
+    });
+    static NET_TITLE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^https?\s+network\s+access\s+to\s+").unwrap());
+    static HTTP_URL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^https?://").unwrap());
+
+    let raw = &tool["rawInput"];
+    if let Some(ap) = raw.get("additionalPermissions")
+        && !ap.is_null()
+    {
+        let disallowed = match ap.as_object() {
+            Some(map) => map.iter().any(|(key, val)| {
+                if val.is_null() || val == false || key == "network" {
+                    return false;
+                }
+                if let Some(arr) = val.as_array() {
+                    return !arr.is_empty();
+                }
+                if let Some(obj) = val.as_object() {
+                    return !obj.is_empty();
+                }
+                true
+            }),
+            None => ap != false,
+        };
+        if disallowed {
+            return (false, "read_only_rejected_additional_permissions".into());
+        }
+    }
+
+    let is_network = NET_TITLE.is_match(tool["title"].as_str().unwrap_or_default())
+        && raw["url"].as_str().is_some_and(|u| HTTP_URL.is_match(u));
+    let has_explicit_command = raw["command"].is_string()
+        || raw["command"].is_array()
+        || raw["cmd"].is_string()
+        || raw["cmd"].is_array()
+        || raw["shell_command"].is_string();
+    if is_network && !has_explicit_command {
+        return (true, "read_only_allowed_network_access".into());
+    }
+
+    let body = strip_single_shell_wrapper(&extract_primary_command(tool));
+    if body.is_empty() {
+        return (false, "read_only_rejected_kind:execute".into());
+    }
+    if DENYLIST.iter().any(|r| r.is_match(&body)) {
+        return (false, "read_only_rejected_kind:execute".into());
+    }
+    let (segments, rejected) = scan_and_split_shell_segments(&body);
+    if let Some(reason) = rejected {
+        return (false, reason.into());
+    }
+    if segments.is_empty() {
+        return (false, "read_only_rejected_kind:execute".into());
+    }
+    let mut has_allowlisted = false;
+    for segment in &segments {
+        if is_safe_control_or_literal_segment(segment) {
+            continue;
+        }
+        let tokens = tokenize_segment(segment);
+        if tokens.is_empty() {
+            continue;
+        }
+        let verb = normalize_verb(&tokens[0]);
+        if FORBIDDEN_VERBS.contains(verb.as_str()) || !SAFE_VERBS.contains(verb.as_str()) {
+            return (false, "read_only_rejected_kind:execute".into());
+        }
+        if matches!(verb.as_str(), "git" | "git.exe") && !is_safe_git_args(root, &tokens) {
+            return (false, "read_only_rejected_kind:execute".into());
+        }
+        if matches!(verb.as_str(), "gh" | "gh.exe") && !is_safe_gh_args(&tokens) {
+            return (false, "read_only_rejected_kind:execute".into());
+        }
+        if matches!(verb.as_str(), "curl" | "curl.exe") && !is_safe_curl_args(&tokens) {
+            return (false, "read_only_rejected_kind:execute".into());
+        }
+        has_allowlisted = true;
+    }
+    if !has_allowlisted {
+        return (false, "read_only_rejected_kind:execute".into());
+    }
+    (
+        true,
+        if is_network {
+            "read_only_allowed_network_access"
+        } else {
+            "read_only_allowed_safe_execute"
+        }
+        .into(),
+    )
+}
+
 fn permission(ctx: &Value, tool: &Value, paths: &[&str]) -> (bool, String) {
     static FORBIDDEN: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
         CONTRACT["acp"]["forbidden"]
@@ -311,6 +882,20 @@ fn permission(ctx: &Value, tool: &Value, paths: &[&str]) -> (bool, String) {
             })
             .collect()
     });
+    static RO_ALLOW: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            "(?i){}",
+            CONTRACT["acp"]["readOnlyToolAllow"].as_str().unwrap()
+        ))
+        .unwrap()
+    });
+    static MUT_DENY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            "(?i){}",
+            CONTRACT["acp"]["mutatingToolDeny"].as_str().unwrap()
+        ))
+        .unwrap()
+    });
     let root = Path::new(ctx["workspace"].as_str().unwrap());
     for path in paths {
         if scoped(root, path).is_none() {
@@ -320,6 +905,7 @@ fn permission(ctx: &Value, tool: &Value, paths: &[&str]) -> (bool, String) {
     let kind = tool["kind"].as_str().unwrap_or("other");
     let raw = &tool["rawInput"];
     let title = tool["title"].as_str().unwrap_or_default();
+    let name = tool["name"].as_str().unwrap_or_default();
     let mut commands = Vec::new();
     if let Some(command) = raw.as_str() {
         commands.push(command.to_owned());
@@ -337,51 +923,71 @@ fn permission(ctx: &Value, tool: &Value, paths: &[&str]) -> (bool, String) {
             );
         }
     }
-    let descriptor = format!("{title} {}", commands.join(" "));
+    let command_text = format!("{title} {}", commands.join(" "));
     for (pattern, reason) in FORBIDDEN.iter() {
-        if pattern.is_match(&descriptor) {
+        if pattern.is_match(&command_text) {
             return (false, reason.to_string());
         }
     }
     if ctx["mode"] == "workspace-write" {
         return (true, format!("workspace_write_allowed:{kind}"));
     }
-    if !raw["additionalPermissions"].is_null() {
-        return (false, "read_only_rejected_additional_permissions".into());
-    }
-    if commands.is_empty() && matches!(kind, "read" | "think" | "fetch" | "search") {
+    if matches!(kind, "read" | "think" | "fetch" | "search") {
         return (true, format!("read_only_allowed_kind:{kind}"));
     }
-    // Only accept simple inspection commands until compound shell parsing has parity.
-    if kind == "execute" && commands.len() == 1 {
-        let cmd = &commands[0];
-        if cmd.contains(['>', '<']) {
-            return (false, "read_only_rejected_redirect".into());
-        }
-        let words = cmd.split_ascii_whitespace().collect::<Vec<_>>();
-        let safe = match words.as_slice() {
-            ["git" | "git.exe", "status"] => true,
-            ["rg" | "rg.exe" | "grep", _, ..] => words[1..]
-                .iter()
-                .all(|w| !w.starts_with('-') && !w.contains("..") && !w.starts_with('/')),
-            ["curl" | "curl.exe", args @ ..] => {
-                args.last()
-                    .is_some_and(|s| s.starts_with("https://") || s.starts_with("http://"))
-                    && args[..args.len() - 1]
-                        .iter()
-                        .all(|s| s.starts_with('-') && s[1..].chars().all(|c| "sSLI".contains(c)))
-            }
-            _ => false,
-        };
-        if safe
-            && cmd
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || " -_./:".contains(c))
-        {
-            return (true, "read_only_allowed_safe_execute".into());
-        }
+    if kind == "execute" {
+        return evaluate_read_only_execute(root, tool);
     }
-    (false, format!("read_only_rejected_kind:{kind}"))
+    if matches!(kind, "edit" | "delete" | "move" | "switch_mode") {
+        return (false, format!("read_only_rejected_kind:{kind}"));
+    }
+    let descriptor = format!("{name} {title}").trim().to_owned();
+    if commands.is_empty()
+        && !descriptor.is_empty()
+        && RO_ALLOW.is_match(&descriptor)
+        && !MUT_DENY.is_match(&descriptor)
+    {
+        return (true, "read_only_allowed_descriptor".into());
+    }
+    (false, "read_only_default_deny".into())
+}
+
+fn select_option(options: &[Value], allow: bool) -> Option<&str> {
+    static DECLINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bdecline\b").unwrap());
+    static CONTINUE_WITHOUT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)continue without").unwrap());
+    static CANCEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bcancel\b").unwrap());
+    if allow {
+        return ["allow_once", "allow_always"].iter().find_map(|kind| {
+            options
+                .iter()
+                .find(|o| o["kind"] == *kind)
+                .and_then(|o| o["optionId"].as_str())
+        });
+    }
+    let predicates: [fn(&Value) -> bool; 5] = [
+        |o| {
+            o["kind"] == "reject_once"
+                && (DECLINE.is_match(o["optionId"].as_str().unwrap_or_default())
+                    || CONTINUE_WITHOUT.is_match(o["name"].as_str().unwrap_or_default()))
+        },
+        |o| {
+            o["kind"] == "reject_once"
+                && !CANCEL.is_match(o["optionId"].as_str().unwrap_or_default())
+        },
+        |o| {
+            o["kind"] == "reject_always"
+                && !CANCEL.is_match(o["optionId"].as_str().unwrap_or_default())
+        },
+        |o| o["kind"] == "reject_once",
+        |o| o["kind"] == "reject_always",
+    ];
+    predicates.iter().find_map(|pred| {
+        options
+            .iter()
+            .find(|o| pred(o))
+            .and_then(|o| o["optionId"].as_str())
+    })
 }
 
 fn peer_request(
@@ -394,7 +1000,6 @@ fn peer_request(
     if method == "session/request_permission" {
         let tool = &p["toolCall"];
         tool["toolCallId"].as_str()?;
-        tool["kind"].as_str()?;
         let mut paths = tool["locations"]
             .as_array()
             .into_iter()
@@ -426,25 +1031,14 @@ fn peer_request(
                 return None;
             }
         }
-        let kinds = if allowed {
-            ["allow_once", "allow_always"]
-        } else {
-            ["reject_once", "reject_always"]
-        };
-        let selected = kinds.iter().find_map(|kind| {
-            options
-                .iter()
-                .filter(|o| o["kind"] == *kind)
-                .filter_map(|o| o["optionId"].as_str())
-                .min_by_key(|s| s.to_lowercase().contains("cancel"))
-        });
+        let selected = select_option(options, allowed);
         let outcome = match selected {
             Some(id) => json!({"outcome":"selected","optionId":id}),
             None => json!({"outcome":"cancelled"}),
         };
         *decision = Some(
             json!({"worker":ctx["worker"],"role":ctx["role"],"mode":ctx["mode"],"sourceChannel":"request_permission",
-            "allowed":allowed && selected.is_some(),"reason":reason,"kind":tool["kind"],"title":tool["title"],"paths":paths,
+            "allowed":allowed && selected.is_some(),"reason":reason,"kind":tool["kind"].as_str().unwrap_or("other"),"title":tool["title"],"paths":paths,
             "toolCallId":tool["toolCallId"],"selectedOptionId":selected,"selectedOutcome":outcome["outcome"]}),
         );
         return Some(json!({"outcome":outcome}));

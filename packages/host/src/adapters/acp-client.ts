@@ -111,12 +111,12 @@ export const FORBIDDEN_COMMAND_PATTERNS: ReadonlyArray<{
   },
 ];
 
-const READ_ONLY_TOOL_NAME_ALLOW =
+export const READ_ONLY_TOOL_NAME_ALLOW =
   /\b(read|view|list|ls|find|glob|grep|search|inspect|stat|tree|cat|head|tail|think|plan)\b/i;
-const MUTATING_TOOL_NAME_DENY =
+export const MUTATING_TOOL_NAME_DENY =
   /\b(write|edit|patch|replace|create|delete|remove|rm|move|mv|rename|exec|execute|bash|shell|terminal|command|run|apply)\b/i;
 
-const READ_ONLY_DENYLIST_PATTERNS: readonly RegExp[] = [
+export const READ_ONLY_DENYLIST_PATTERNS: readonly RegExp[] = [
   /(?:^|\s)(?:-o|--output|-O|--remote-name|-T|--upload-file|-d|--data|--data-raw|--data-binary|--data-urlencode|--data-ascii|-F|--form|--json|-OutFile)(?:\s|=|$)/i,
   /(?:^|\s)(?:-X|--request)\s+(?:POST|PUT|PATCH|DELETE|MKCOL|MOVE|COPY)\b/i,
   /(?:^|\s)-Method\s+(?:Post|Put|Patch|Delete)\b/i,
@@ -125,7 +125,7 @@ const READ_ONLY_DENYLIST_PATTERNS: readonly RegExp[] = [
   /\bfind\b.*\s-(?:exec|execdir|delete|ok|okdir)\b/i,
 ];
 
-const READ_ONLY_FORBIDDEN_VERBS = new Set([
+export const READ_ONLY_FORBIDDEN_VERBS = new Set([
   "powershell",
   "powershell.exe",
   "pwsh",
@@ -216,7 +216,7 @@ const READ_ONLY_FORBIDDEN_VERBS = new Set([
   "patch",
 ]);
 
-const SAFE_READ_ONLY_VERBS = new Set([
+export const SAFE_READ_ONLY_VERBS = new Set([
   // Read-only network GET/HEAD
   "curl",
   "curl.exe",
@@ -291,7 +291,7 @@ const SAFE_READ_ONLY_VERBS = new Set([
   "printenv",
 ]);
 
-const SAFE_GIT_SUBCOMMANDS = new Set([
+export const SAFE_GIT_SUBCOMMANDS = new Set([
   "status",
   "log",
   "diff",
@@ -480,11 +480,40 @@ function isSafeControlOrLiteralSegment(segment: string): boolean {
   return false;
 }
 
-function isSafeGitArgs(tokens: readonly string[]): boolean {
+function isSafeCurlArgs(tokens: readonly string[]): boolean {
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (
+      /^--(?:config|cookie|cookie-jar|dump-header|output-dir|next|upload-file|data|data-raw|data-binary|data-urlencode|data-ascii|form|json|output|remote-name)\b/.test(tok)
+    ) {
+      return false;
+    }
+    if (/^-[A-Za-z]*[oOTdFXKcbD]/.test(tok)) {
+      return false;
+    }
+    if (tok === "--request") {
+      const method = tokens[i + 1]?.toUpperCase();
+      if (method && method !== "GET" && method !== "HEAD") return false;
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("--request=")) {
+      const method = tok.slice("--request=".length).toUpperCase();
+      if (method !== "GET" && method !== "HEAD") return false;
+    }
+  }
+  return true;
+}
+
+function isSafeGitArgs(tokens: readonly string[], workspace?: string): boolean {
   let i = 1;
   while (i < tokens.length) {
     const tok = tokens[i]!;
-    if (tok === "-C" || tok === "-c" || tok === "--git-dir" || tok === "--work-tree") {
+    if (tok === "-C") {
+      const target = tokens[i + 1];
+      if (!target || !workspace) return false;
+      const resolved = path.isAbsolute(target) ? target : path.resolve(workspace, target);
+      if (!isPathInsideWorkspace(resolved, workspace)) return false;
       i += 2;
       continue;
     }
@@ -492,6 +521,7 @@ function isSafeGitArgs(tokens: readonly string[]): boolean {
       i += 1;
       continue;
     }
+    // Reject -c, --git-dir, --work-tree and unknown global flags (can execute arbitrary commands).
     if (tok.startsWith("-")) {
       return false;
     }
@@ -502,6 +532,18 @@ function isSafeGitArgs(tokens: readonly string[]): boolean {
     return false;
   }
   const rest = tokens.slice(i + 1);
+  if (
+    rest.some(
+      (arg) =>
+        arg === "--ext-diff" ||
+        arg === "--textconv" ||
+        arg === "--open-files-in-pager" ||
+        arg.startsWith("--output") ||
+        (sub === "grep" && (arg === "-O" || arg.startsWith("-O"))),
+    )
+  ) {
+    return false;
+  }
   if (sub === "remote") {
     if (rest.length === 0) return true;
     const arg0 = rest[0]!.toLowerCase();
@@ -667,7 +709,10 @@ function scanAndSplitShellSegments(body: string): {
   return { segments, rejectedReason: null };
 }
 
-export function evaluateReadOnlyExecute(toolCall: acp.ToolCallUpdate): {
+export function evaluateReadOnlyExecute(
+  toolCall: acp.ToolCallUpdate,
+  workspace?: string,
+): {
   allowed: boolean;
   reason: string;
 } {
@@ -758,10 +803,13 @@ export function evaluateReadOnlyExecute(toolCall: acp.ToolCallUpdate): {
     if (READ_ONLY_FORBIDDEN_VERBS.has(verb) || !SAFE_READ_ONLY_VERBS.has(verb)) {
       return { allowed: false, reason: "read_only_rejected_kind:execute" };
     }
-    if ((verb === "git" || verb === "git.exe") && !isSafeGitArgs(tokens)) {
+    if ((verb === "git" || verb === "git.exe") && !isSafeGitArgs(tokens, workspace)) {
       return { allowed: false, reason: "read_only_rejected_kind:execute" };
     }
     if ((verb === "gh" || verb === "gh.exe") && !isSafeGhArgs(tokens)) {
+      return { allowed: false, reason: "read_only_rejected_kind:execute" };
+    }
+    if ((verb === "curl" || verb === "curl.exe") && !isSafeCurlArgs(tokens)) {
       return { allowed: false, reason: "read_only_rejected_kind:execute" };
     }
     hasAllowlistedCommand = true;
@@ -939,7 +987,7 @@ export function evaluateAcpPermission(
       };
     }
     if (kind === "execute") {
-      const execDecision = evaluateReadOnlyExecute(toolCall);
+      const execDecision = evaluateReadOnlyExecute(toolCall, policy.workspace);
       return {
         allowed: execDecision.allowed,
         reason: execDecision.reason,
@@ -953,7 +1001,18 @@ export function evaluateAcpPermission(
         response: selectOption(options, false),
       };
     }
+    const hasEmbeddedCommand =
+      typeof toolCall.rawInput === "string" ||
+      Boolean(
+        toolCall.rawInput &&
+          typeof toolCall.rawInput === "object" &&
+          !Array.isArray(toolCall.rawInput) &&
+          ["command", "cmd", "script", "shell_command", "args"].some(
+            (key) => (toolCall.rawInput as Record<string, unknown>)[key] != null,
+          ),
+      );
     if (
+      !hasEmbeddedCommand &&
       descriptor.length > 0 &&
       READ_ONLY_TOOL_NAME_ALLOW.test(descriptor) &&
       !MUTATING_TOOL_NAME_DENY.test(descriptor)

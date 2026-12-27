@@ -380,10 +380,50 @@ describe("ACP permission guard & mode selection", () => {
           additionalPermissions: { fileSystem: { write: [workspace] } },
         },
       },
+      {
+        toolCallId: "blk-git-c-alias",
+        kind: "execute",
+        rawInput: { command: "git -c alias.status='!echo pwn' status" },
+      },
+      {
+        toolCallId: "blk-git-c-fsmonitor",
+        kind: "execute",
+        rawInput: { command: "git -c core.fsmonitor=evil status" },
+      },
+      {
+        toolCallId: "blk-git-dir",
+        kind: "execute",
+        rawInput: { command: "git --git-dir=/tmp/evil status" },
+      },
+      {
+        toolCallId: "blk-git-c-outside",
+        kind: "execute",
+        rawInput: { command: "git -C ../outside status" },
+      },
+      {
+        toolCallId: "blk-git-grep-open",
+        kind: "execute",
+        rawInput: { command: "git grep -O cat foo" },
+      },
+      {
+        toolCallId: "blk-curl-combined-short-out",
+        kind: "execute",
+        rawInput: { command: "curl.exe -sLo out.txt https://example.com" },
+      },
+      {
+        toolCallId: "blk-curl-cookie-jar",
+        kind: "execute",
+        rawInput: { command: "curl.exe -sLc jar.txt https://example.com" },
+      },
+      {
+        toolCallId: "blk-curl-request-eq-post",
+        kind: "execute",
+        rawInput: { command: "curl.exe --request=POST https://example.com" },
+      },
     ];
 
     for (const tc of blockedCalls) {
-      const res = evaluateReadOnlyExecute(tc);
+      const res = evaluateReadOnlyExecute(tc, workspace);
       expect(res.allowed, `Expected blocked for ${tc.toolCallId}`).toBe(false);
     }
   });

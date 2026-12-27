@@ -12,7 +12,15 @@ import { buildCodexNativeExecArgs } from "../host/dist/adapters/codex-adapter.js
 import { buildClaudeNativeArgs } from "../host/dist/adapters/claude-adapter.js";
 import { buildAgyAcpArgs, buildAgyNativeArgs } from "../host/dist/adapters/agy-adapter.js";
 import { buildGrokAcpArgs, buildGrokNativeArgs } from "../host/dist/adapters/grok-adapter.js";
-import { FORBIDDEN_COMMAND_PATTERNS } from "../host/dist/adapters/acp-client.js";
+import {
+  FORBIDDEN_COMMAND_PATTERNS,
+  MUTATING_TOOL_NAME_DENY,
+  READ_ONLY_DENYLIST_PATTERNS,
+  READ_ONLY_FORBIDDEN_VERBS,
+  READ_ONLY_TOOL_NAME_ALLOW,
+  SAFE_GIT_SUBCOMMANDS,
+  SAFE_READ_ONLY_VERBS,
+} from "../host/dist/adapters/acp-client.js";
 
 const out = process.argv[2];
 const { z } = createRequire(new URL("../protocol/package.json", import.meta.url))("zod");
@@ -39,6 +47,12 @@ writeFileSync(join(out, "contract.json"), JSON.stringify({
   acp: {
     node: [], agy: buildAgyAcpArgs("$workspace"), grok: [buildGrokAcpArgs(), buildGrokAcpArgs("$model")],
     forbidden: FORBIDDEN_COMMAND_PATTERNS.map(({ pattern, reason }) => [pattern.source, reason]),
+    readOnlyDenylist: READ_ONLY_DENYLIST_PATTERNS.map((pattern) => pattern.source),
+    readOnlyForbiddenVerbs: [...READ_ONLY_FORBIDDEN_VERBS],
+    safeReadOnlyVerbs: [...SAFE_READ_ONLY_VERBS],
+    safeGitSubcommands: [...SAFE_GIT_SUBCOMMANDS],
+    readOnlyToolAllow: READ_ONLY_TOOL_NAME_ALLOW.source,
+    mutatingToolDeny: MUTATING_TOOL_NAME_DENY.source,
   },
   config: z.toJSONSchema(ZimoConfigSchema, { io: "input" }),
   mocks: await Promise.all(createMockWorkerAdapters().map(adapter => adapter.probe())),

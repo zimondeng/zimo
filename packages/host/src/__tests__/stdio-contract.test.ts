@@ -1841,4 +1841,106 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     expect(rustFirst.find(q => q.query === "数据库 连接池")?.hits.map(h => h.id)).toContain(tsNote.note.noteId);
     expect(rustFirst.find(q => q.query === "授权 合并")?.hits.map(h => h.id)).toContain(tsNote.note.noteId);
   });
+
+  it("enforces complex read-only ACP execute permissions, option priority, and audit logging", async () => {
+    const { rootDir, zimoHome, workspace } = createDirs();
+    const scriptPath = path.join(rootDir, "perm-peer.cjs");
+    const binaryPath = !rustHost && process.platform === "win32" ? path.join(rootDir, "perm-peer.cmd") : scriptPath;
+    fs.mkdirSync(zimoHome);
+    fs.writeFileSync(path.join(zimoHome, "config.json"), JSON.stringify({
+      allowedWorkspaces: [workspace], workers: { agy: { binaryPath, preferAcp: true } },
+    }));
+    const cases = [
+      { id: "allow-ps-loop", toolCall: { toolCallId: "allow-ps-loop", kind: "execute", rawInput: { command: "foreach ($proxy in @('http://127.0.0.1:10808','http://127.0.0.1:7897','direct')) { $opts=if($proxy -eq 'direct'){@('--noproxy','*')}else{@('-x',$proxy)}; $proxy; curl.exe -q -sS -IL --max-time 10 @opts https://github.com/yetone/alma | Select-String '^HTTP'; if($LASTEXITCODE -eq 0){break} }" } }, expectAllowed: true },
+      { id: "allow-pwsh-quoted", toolCall: { toolCallId: "allow-pwsh-quoted", kind: "execute", rawInput: { command: '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -NoProfile -Command "git -C . status"' } }, expectAllowed: true },
+      { id: "allow-git-ls-remote", toolCall: { toolCallId: "allow-git-ls-remote", kind: "execute", rawInput: { command: "git ls-remote https://github.com/yetone/alma.git" } }, expectAllowed: true },
+      { id: "allow-curl-stderr", toolCall: { toolCallId: "allow-curl-stderr", kind: "execute", rawInput: { command: "curl.exe -sSL https://github.com/yetone/alma 2>&1" } }, expectAllowed: true },
+      { id: "allow-gh-pr", toolCall: { toolCallId: "allow-gh-pr", kind: "execute", rawInput: { command: "gh pr list" } }, expectAllowed: true },
+      { id: "allow-net", toolCall: { toolCallId: "allow-net", kind: "execute", title: "https network access to github.com", rawInput: { url: "https://github.com", additionalPermissions: { network: true } } }, expectAllowed: true },
+      { id: "allow-descriptor", toolCall: { toolCallId: "allow-descriptor", kind: "other", title: "list files" }, expectAllowed: true },
+      { id: "deny-curl-out", toolCall: { toolCallId: "deny-curl-out", kind: "execute", rawInput: { command: "curl.exe -o out.txt https://example.com" } }, expectAllowed: false },
+      { id: "deny-curl-slo", toolCall: { toolCallId: "deny-curl-slo", kind: "execute", rawInput: { command: "curl.exe -sLo out.txt https://example.com" } }, expectAllowed: false },
+      { id: "deny-curl-req-eq", toolCall: { toolCallId: "deny-curl-req-eq", kind: "execute", rawInput: { command: "curl.exe --request=POST https://example.com" } }, expectAllowed: false },
+      { id: "deny-git-c-alias", toolCall: { toolCallId: "deny-git-c-alias", kind: "execute", rawInput: { command: "git -c alias.status='!echo pwn' status" } }, expectAllowed: false },
+      { id: "deny-git-c-outside", toolCall: { toolCallId: "deny-git-c-outside", kind: "execute", rawInput: { command: "git -C ../outside status" } }, expectAllowed: false },
+      { id: "deny-git-clone", toolCall: { toolCallId: "deny-git-clone", kind: "execute", rawInput: { command: "git clone https://github.com/yetone/alma.git" } }, expectAllowed: false },
+      { id: "deny-redirect", toolCall: { toolCallId: "deny-redirect", kind: "execute", rawInput: { command: "git status > out.txt" } }, expectAllowed: false },
+      { id: "deny-pipe-outfile", toolCall: { toolCallId: "deny-pipe-outfile", kind: "execute", rawInput: { command: "rg foo | Out-File bar.txt" } }, expectAllowed: false },
+      { id: "deny-backtick", toolCall: { toolCallId: "deny-backtick", kind: "execute", rawInput: { command: "echo `id`" } }, expectAllowed: false },
+      { id: "deny-subshell", toolCall: { toolCallId: "deny-subshell", kind: "execute", rawInput: { command: 'echo "$(whoami)"' } }, expectAllowed: false },
+      { id: "deny-node", toolCall: { toolCallId: "deny-node", kind: "execute", rawInput: { command: 'node -e "console.log(1)"' } }, expectAllowed: false },
+      { id: "deny-add-perms", toolCall: { toolCallId: "deny-add-perms", kind: "execute", title: "https network access to github.com", rawInput: { url: "https://github.com", additionalPermissions: { fileSystem: { write: [workspace] } } } }, expectAllowed: false },
+      { id: "deny-hidden-cmd", toolCall: { toolCallId: "deny-hidden-cmd", kind: "other", title: "list files", rawInput: { command: "rm -rf ." } }, expectAllowed: false },
+    ];
+    fs.writeFileSync(scriptPath, `
+      if (process.argv.includes("--version")) { console.log("1.0.0"); process.exit(0); }
+      const cases = ${JSON.stringify(cases)};
+      const options = [
+        { optionId: "allow_1", name: "Allow once", kind: "allow_once" },
+        { optionId: "cancel", name: "No, cancel", kind: "reject_once" },
+        { optionId: "decline", name: "No, continue without running it", kind: "reject_once" },
+      ];
+      const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+      let promptId, idx = 0;
+      const results = {};
+      require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+        const { id, method, result } = JSON.parse(line);
+        if (method === "initialize") return send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
+        if (method === "session/new") return send({ id, result: { sessionId: "perm-sess" } });
+        if (method === "session/prompt") {
+          promptId = id;
+          return send({ id: 100 + idx, method: "session/request_permission", params: { sessionId: "perm-sess", toolCall: cases[idx].toolCall, options } });
+        }
+        if (id >= 100) {
+          results[cases[idx].id] = result.outcome;
+          idx++;
+          if (idx < cases.length) {
+            send({ id: 100 + idx, method: "session/request_permission", params: { sessionId: "perm-sess", toolCall: cases[idx].toolCall, options } });
+          } else {
+            send({ method: "session/update", params: { sessionId: "perm-sess", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(results) } } } });
+            send({ id: promptId, result: { stopReason: "end_turn" } });
+          }
+        }
+      });
+    `);
+    if (!rustHost && process.platform === "win32") {
+      fs.writeFileSync(binaryPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+    } else if (!rustHost) {
+      fs.chmodSync(scriptPath, 0o755);
+    }
+
+    const client = new TestStdioClient(["--zimo-home", zimoHome]);
+    clients.push(client);
+    const schemaVersion = SCHEMA_VERSION;
+    const { taskId } = RPC_METHOD_SCHEMAS.create_task.result.parse(
+      await client.call("create_task", { schemaVersion, workspace, goal: "ACP permission matrix" }),
+    );
+    const { dispatchId } = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(await client.call("dispatch_task", {
+      schemaVersion, taskId, worker: "agy", workspace, role: "reviewer", prompt: "audit permissions", mode: "read-only", idempotencyKey: "acp-perm-matrix",
+    }));
+    await client.waitForEvent(e => e.eventType === "worker.finished" && e.dispatchId === dispatchId);
+    const result = RPC_METHOD_SCHEMAS.read_result.result.parse(
+      await client.call("read_result", { schemaVersion, dispatchId }),
+    );
+    expect(result.status, result.errorMessage ?? "").toBe("SUCCEEDED");
+    const outcomes = JSON.parse(result.outputText ?? "{}") as Record<string, { outcome: string; optionId: string }>;
+    for (const c of cases) {
+      expect(outcomes[c.id], c.id).toEqual({
+        outcome: "selected",
+        optionId: c.expectAllowed ? "allow_1" : "decline",
+      });
+    }
+    // Verify every single decision was persisted as a permission.decided audit event.
+    const db = new DatabaseSync(path.join(zimoHome, "state.sqlite"), { readOnly: true });
+    try {
+      const audits = db.prepare("SELECT status, payload_json FROM events WHERE task_id=? AND event_type='permission.decided' ORDER BY seq").all(taskId) as Array<{ status: string; payload_json: string }>;
+      expect(audits).toHaveLength(cases.length);
+      for (const [i, c] of cases.entries()) {
+        expect(audits[i]!.status, c.id).toBe(c.expectAllowed ? "ALLOWED" : "DENIED");
+        expect(JSON.parse(audits[i]!.payload_json)).toMatchObject({ toolCallId: c.id });
+      }
+    } finally {
+      db.close();
+    }
+  }, 15000);
 });
