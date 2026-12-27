@@ -6,10 +6,18 @@ import { fileURLToPath } from "node:url";
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..");
 const zimoEntry = path.resolve(repoRoot, "packages/runner/dist/bin/zimo.js");
+const hostBinName = process.platform === "win32" ? "zimo-host.exe" : "zimo-host";
+const rustHostBin = path.resolve(repoRoot, "packages/host-rust/target/release", hostBinName);
 
 if (!fs.existsSync(zimoEntry)) {
   console.error(
     `Missing built CLI entry: ${zimoEntry}\nRun \`pnpm build\` first.`,
+  );
+  process.exit(1);
+}
+if (!fs.existsSync(rustHostBin)) {
+  console.error(
+    `Missing built Rust Host binary: ${rustHostBin}\nRun \`pnpm build:rust\` first.`,
   );
   process.exit(1);
 }

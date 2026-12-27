@@ -1,6 +1,8 @@
 # Zimo Rust 生产迁移交接 · 2026-12-27
 
-**已验证平台 `win32-x64` 安装包现已默认启用内置 Rust Host；源码开发态及未验证平台（macOS / Linux）保持默认 TS，可通过 `ZIMO_RUST_HOST=ts` 显式强制回退 TS。** 最新代码提交 `5416fe0`（Rust 生产二进制基线 `8e822cd`，`8,485,888` 字节，SHA-256 `ECC1A9D57FCA1D2F90A0CDEECB43B233CB4BB99F86E3C53F32594B237A3264AD`），本次未发布正式版本、未发起付费模型调用。先读[准入与回退规格](./performance-and-rust-spec.md#5-rust-准入与退出)，下表记录已完成阶段与外部保留项。
+**`v0.2.0` 架构决策：已完全移除 TypeScript Host（`packages/host`）及 `ZIMO_RUST_HOST=ts` 回退选项，本机与生产发行包均只运行原生 Rust Host（`packages/host-rust`）。** 发行包在 `win32-x64`、`darwin-arm64`、`darwin-x64`、`linux-x64` 四个目标平台均内置并预校验 `runtime/zimo-host(.exe)`（失败即拒绝启动，无 TS 回退）；契约、DDL 与 SQLite PRAGMA 固化在 `packages/host-rust/contract/`；`packages/runner` 的会话搜索与 ACP 二进制解析已内聚到 `packages/runner/src/superagent/search.ts` 与 `packages/runner/src/rpc/worker-binaries.ts`；全部离线 `packages/evals` 与 `packages/host-rust/tests/stdio-contract.test.ts` 均直接针对真实 Rust Host 运行。
+
+下文表格与 §7 保留完整迁移过程与 `8e822cd` / `5416fe0` 历史实测数据供追溯（标注 TS/双实现对照的历史结论仅反映切换前阶段）；`v0.2.0` 变更与发版验证记录见 §7.13。先读[准入与退出规格](./performance-and-rust-spec.md#5-rust-准入与退出)。
 
 ## 迁移完成状态（P0–P4）
 
@@ -17,8 +19,9 @@
 - **Token Optimizer**：Rust Host 不内嵌 Python 子进程桥，`usage_summary` 如实报告 `engine: { enabled: false, available: false, reason: "Native Host uses recorded execution usage only" }` 及 `backfilledCount: 0`；对库中已有的 `token_optimizer` 丰富记录仍按统一规则汇总。
 - **ACP 忽略取消宽限期**：`bench-acp.mjs` `ignore` 场景请求 `gracePeriodMs: 100`，Rust 严格等待 100 ms 宽限期后再强杀（`elapsedMs` 高 ~95–120 ms），属预期行为；合作取消与超时均快于 TS。
 - **旧交付标记**：新交付取代旧交付时 Rust 将旧 `merge_queue` 项标为 `BLOCKED`（`superseded_delivery`），TS 可能保留 `AWAITING_AUTH`；勿混用两种 Host 并发合并同一分支。
-- **平台范围**：仅 `win32-x64` 内置并默认启用 Rust Host；macOS / Linux 保持 TS 构建与默认。
+- 仅在 `win32-x64` 完成了本机实测；macOS / Linux 通过 GitHub Actions CI 的 Rust `clippy` + `cargo test --locked` + 打包冒烟门禁验证后随 `v0.2.0` 发布。
 - **未执行项**：`pnpm evals:live` 及真实厂商付费会话（未获预算授权）；第二台物理机的独立性能复测（当前环境仅单机）。
+- **ACP 活动心跳**：Rust Host 当前转发 `agent_message_chunk` 与 `usage_update`，暂未转发 `agent_thought_chunk` / `tool_call` / `tool_call_update` 心跳（对应旧 TS 测试已随 `packages/host` 移除）。
 
 **本机环境** 为 Windows x64、Node 24.3.0、pnpm 8.15.9、Rust 1.101.0 MSVC。同机若存在以下工具目录，可在 PowerShell 当前会话中使用。新机器使用自己安装的工具链和冻结锁文件，临时目录与原始日志未提交。
 
@@ -488,27 +491,23 @@ P95 取升序第 29 项。四路成功控制面峰值仅下降 18.3%，耗时 P9
 - 非 mock `list_workers`（Rust）与真实厂商 ACP 入口 `initialize` v1 握手全部通过：`agy` 1.6.4（`Antigravity ACP Server`）、`codex` 0.180.0 / `@agentclientprotocol/codex-acp@2.18.0`、`claude` 2.1.358 / `@agentclientprotocol/claude-agent-acp@0.119.2`、`grok` 1.0.116（未建会话、未发提示词、未调用付费模型）。
 - `.github/workflows/release.yml` 已新增 Windows `verify-rust` 门禁（Clippy `-D warnings` + `cargo test --locked`）并对 `win32-x64` 启用 `--with-rust-host`；macOS / Linux 继续构建 TS。
 
+### 7.13 `v0.2.0` 纯 Rust Host 收敛与正式发版
+
+- **移除范围**：删除 `packages/host`（TS Host 及测试）、`packages/host-rust/{build.rs,contract.mjs}`、`packages/evals/src/harness/mock-host-entry.ts` 及依赖 TS Host 的旧脚本（`bench-resources.mjs`, `bench-rpc.mjs`, `bench-sessions.mjs`, `bench-usage.mjs`, `tui-probes.mjs`, `profile-control.mjs`）。
+- **契约固化与依赖迁移**：将 `contract.json`、`schema.json`、`pragmas.sql` 固化提交至 `packages/host-rust/contract/`，Rust 编译不再依赖 Node 或 `packages/host/dist`。`search.ts` 迁至 `packages/runner/src/superagent/search.ts`，`resolveCodexAcpBinary` / `resolveClaudeCodeAcpBinary` 与 `@agentclientprotocol/{codex-acp,claude-agent-acp}` 迁至 `packages/runner`。
+- **运行时 fail-closed**：`packages/runner/src/rpc/host-client.ts` 移除 `ZIMO_RUST_HOST=ts` 与 TS 回退路径；传入 `ZIMO_RUST_HOST=ts` 直接报错；发行包预校验 `runtime/zimo-host(.exe)` 失败直接拒绝启动；源码开发态（含本机全局 `zimo` shim）默认使用 `packages/host-rust/target/{release,debug}/zimo-host(.exe)`。
+- **测试与评测迁移**：`stdio-contract.test.ts` 迁至 `packages/host-rust/tests/stdio-contract.test.ts` 并由 `cargo test --locked` 驱动；`packages/evals` 全部离线套件及 live 入口均迁移至真实 Rust Host（`nativeWorker` / `HostClient`）。
+- **验证与修复**：迁移过程中捕获并修复三处 Rust Host 细节差异：`delivery.rs` 在 `AWAITING_AUTH` 阶段补写 `next_action`（`zimo merge authorize --task ... --target-branch ...`）、`merge.rs` 在 `REWORK` 阶段补写 `next_action`（并在 `MERGED`/`MERGE_PENDING` 清空）、`worker.rs` 对 handoff 的 `constraints`/`acceptanceCriteria`/`artifactRefs` 按顺序去重。验证通过：`pnpm build:rust`、`pnpm typecheck`（5/5）、`cargo clippy --locked --all-targets -- -D warnings`、`pnpm test`（`fixture` 7/7、`@zimo/protocol` 14/14、`@zimo/runner` 127/127）、`pnpm test:rust`（单测 6/6、`stdio-contract.test.ts` 全通过、原生 Q1 评测 21/21）、`pnpm evals`（13 个套件 66/66，含 `resilience-reliability.eval.ts` 对齐 Rust 有界进度通道与 `timedOut` 事件）。本机全局 `zimo` 已重新链接并验证 `zimo doctor --mock-workers --json` 默认返回 `hostImpl: "rust"`、`runningVersion: "0.2.0"`，且 `ZIMO_RUST_HOST=ts` 失败退出（exit 1）；真实 `~/.zimo/state.sqlite` 副本经 Rust Host 正常打开。
+- **全平台 CI 与发布**：`.github/workflows/release.yml` 的 `verify` 阶段新增 Rust 工具链并运行 `build:rust`、`typecheck`、`test`、`evals`；`build-assets` 在全部四个平台运行 `cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` 与纯 Rust 发行包构建冒烟。版本号统一升至 `0.2.0` 并推送 `v0.2.0` tag。
+
 ### 常用命令
 
 ```powershell
-pnpm build
-pnpm test:rust
 pnpm build:rust
-$rust = "$PWD\packages\host-rust\target\release\zimo-host.exe"
-Get-FileHash $rust -Algorithm SHA256
-node scripts/bench-tui.mjs --rust-host $rust
-node scripts/profile-control.mjs --rust-host $rust
-node scripts/bench-acp.mjs --rust-host $rust
 pnpm typecheck
+pnpm test:rust
 pnpm test
 pnpm evals
-node scripts/bench-rpc.mjs
-node scripts/bench-tui.mjs --smoke
-node scripts/bench-tui.mjs > eval-reports/tui.jsonl
-node scripts/bench-tui.mjs --phases > eval-reports/tui-phases.jsonl
-node scripts/profile-control.mjs > eval-reports/control-paths.jsonl
-node scripts/bench-resources.mjs
-node scripts/bench-resources.mjs --external --smoke
-node scripts/bench-resources.mjs --external > eval-reports/resources-external.jsonl
-node scripts/bench-usage.mjs
+node scripts/link-global.mjs
+node scripts/build-release.mjs --out-dir release-artifacts --target win32-x64
 ```

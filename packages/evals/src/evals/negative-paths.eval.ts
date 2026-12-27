@@ -3,18 +3,25 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { describeEval } from "vitest-evals";
-import { createHostService, isProcessAlive, MockWorkerAdapter, NativeCliRunner } from "@zimo/host";
 import { ZimoRpcError } from "@zimo/protocol";
 import { getLastToolResultJson, HostClient } from "@zimo/runner";
 import { snapshotWorkspaceHashes } from "../harness/fixture-grader.js";
 import { createIsolatedFixtureCopy, safeRemoveTempDir } from "../harness/fixture-workspace.js";
 import { zimoOfflineHarness } from "../harness/zimo-harness.js";
 
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
 let fixture: ReturnType<typeof createIsolatedFixtureCopy>;
 let workspace: string;
 let zimoHome: string;
 let client: HostClient;
-const rust = !!process.env.ZIMO_RUST_HOST;
 function localWorker(worker: "claude" | "codex", source: string) {
   const binaryPath = path.join(zimoHome, "worker.cjs");
   fs.writeFileSync(binaryPath, source);
@@ -70,9 +77,9 @@ describeEval("Negative Runner paths", { harness: zimoOfflineHarness }, test => {
   });
 
   test("propagates an actual failed worker result and trace", async ({ run }) => {
-    if (rust) localWorker("codex", "process.stdin.resume(); setTimeout(() => process.exit(7), 10)");
+    localWorker("codex", "process.stdin.resume(); setTimeout(() => process.exit(7), 10)");
     const { output } = await run({
-      workspace, zimoHome, prompt: "Inspect math", mockWorkers: !rust, failingWorkers: ["codex"], slowWorkers: { codex: 10 },
+      workspace, zimoHome, prompt: "Inspect math", mockWorkers: false, failingWorkers: ["codex"], slowWorkers: { codex: 10 },
       steps: [
         { toolCalls: [{ name: "create_task", arguments: { goal: "Inspect math", workspace } }] },
         ctx => ({ toolCalls: [{ name: "dispatch_task", arguments: {
@@ -83,7 +90,7 @@ describeEval("Negative Runner paths", { harness: zimoOfflineHarness }, test => {
       ],
     });
     expect(output.dispatches[0]).toMatchObject({
-      status: "FAILED", errorMessage: expect.stringContaining(rust ? "CLI exited with code 7" : "mock_codex_failed_for_eval"),
+      status: "FAILED", errorMessage: expect.stringContaining("CLI exited with code 7"),
     });
     expect(output.traceSummary?.perWorker["codex"]).toMatchObject({ failedCount: 1, succeededCount: 0 });
   });
@@ -108,57 +115,21 @@ for (const scenario of ["stale", "consumed"]) {
 
 for (const cancel of [true, false]) {
   it(`reaps a real Node process on ${cancel ? "cancel_task" : "timeout"}`, async () => {
-    if (rust) {
-      localWorker("claude", "process.stdin.resume(); setInterval(() => {}, 1000)");
-      client = new HostClient({ zimoHome, allowedWorkspaces: [workspace] });
-      expect((await client.hostInfo()).hostImpl).toBe("rust");
-      const { taskId } = await client.createTask({ goal: "Wait", workspace });
-      const { dispatchId } = await client.dispatchTask({
-        taskId, workspace, worker: "claude", role: "reviewer", mode: "read-only",
-        idempotencyKey: taskId, prompt: "Wait", timeoutMs: cancel ? 10_000 : 400,
-      });
-      const pid = (await client.queryTask({ taskId })).executions[0]!.pid!;
-      expect(pid).toBeGreaterThan(0);
-      expect(isProcessAlive(pid)).toBe(true);
-      if (cancel) expect(await client.cancelTask({ taskId, dispatchId, gracePeriodMs: 100 })).toMatchObject({ status: "CANCELLED" });
-      const result = await client.waitForDispatch(dispatchId);
-      expect(result.status).toBe(cancel ? "CANCELLED" : "FAILED");
-      expect(result.outcome).toBe(cancel ? "cancelled" : "timeout");
-      await expect.poll(() => isProcessAlive(pid), { timeout: 500, interval: 25 }).toBe(false);
-      return;
-    }
-    const runner = new NativeCliRunner();
-    const adapter = new MockWorkerAdapter({ name: "claude", transport: "native-cli" });
-    let pid = 0;
-    adapter.dispatch = async (req, hooks) => {
-      const handle = await runner.dispatch({
-        dispatchId: req.dispatchId, worker: adapter.name, command: process.execPath,
-        args: ["-e", "setInterval(() => {}, 1000)"], cwd: workspace, timeoutMs: req.timeoutMs,
-      }, hooks);
-      pid = handle.pid!;
-      return handle;
-    };
-    adapter.cancel = runner.cancel.bind(runner);
-    const host = createHostService({ zimoHome, allowedWorkspaces: [workspace], adapters: [adapter] });
-    try {
-      const { taskId } = await host.createTask({ schemaVersion: 1, goal: "Wait", workspace });
-      const { dispatchId } = await host.dispatchTask({
-        schemaVersion: 1, taskId, workspace, worker: "claude", role: "reviewer", mode: "read-only",
-        idempotencyKey: taskId, prompt: "Wait", timeoutMs: cancel ? 10_000 : 400,
-      });
-      expect(pid).toBeGreaterThan(0);
-      expect(isProcessAlive(pid)).toBe(true);
-      if (cancel) {
-        const stopped = await host.cancelTask({ schemaVersion: 1, taskId, dispatchId, gracePeriodMs: 100 });
-        expect(stopped.status).toBe("CANCELLED");
-      }
-      await host.waitForAllActive();
-      const result = await host.readResult({ schemaVersion: 1, dispatchId });
-      expect(result.status).toBe(cancel ? "CANCELLED" : "FAILED");
-      if (!cancel) expect(result.outcome).toBe("timeout");
-      await expect.poll(() => isProcessAlive(pid), { timeout: 500, interval: 25 }).toBe(false);
-    } finally {
-      await host.close();
-    }
+    localWorker("claude", "process.stdin.resume(); setInterval(() => {}, 1000)");
+    client = new HostClient({ zimoHome, allowedWorkspaces: [workspace] });
+    expect((await client.hostInfo()).hostImpl).toBe("rust");
+    const { taskId } = await client.createTask({ goal: "Wait", workspace });
+    const { dispatchId } = await client.dispatchTask({
+      taskId, workspace, worker: "claude", role: "reviewer", mode: "read-only",
+      idempotencyKey: taskId, prompt: "Wait", timeoutMs: cancel ? 10_000 : 400,
+    });
+    const pid = (await client.queryTask({ taskId })).executions[0]!.pid!;
+    expect(pid).toBeGreaterThan(0);
+    expect(isProcessAlive(pid)).toBe(true);
+    if (cancel) expect(await client.cancelTask({ taskId, dispatchId, gracePeriodMs: 100 })).toMatchObject({ status: "CANCELLED" });
+    const result = await client.waitForDispatch(dispatchId);
+    expect(result.status).toBe(cancel ? "CANCELLED" : "FAILED");
+    expect(result.outcome).toBe(cancel ? "cancelled" : "timeout");
+    await expect.poll(() => isProcessAlive(pid), { timeout: 500, interval: 25 }).toBe(false);
   });
 }

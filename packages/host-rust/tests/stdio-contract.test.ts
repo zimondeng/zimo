@@ -4,7 +4,6 @@ import { DatabaseSync } from "node:sqlite";
 import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   EventNotificationSchema,
   JSONRPC_VERSION,
@@ -16,12 +15,13 @@ import {
   type JsonRpcErrorResponse,
   type JsonRpcSuccessResponse,
   type TraceEvent,
-} from "@zimo/protocol";
+} from "../../protocol/dist/index.js";
 import { afterEach, describe, expect, it } from "vitest";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const HOST_BIN = path.resolve(__dirname, "../../dist/bin/zimo-host.js");
 const rustHost = process.env.ZIMO_TEST_RUST_HOST;
+if (!rustHost) {
+  throw new Error("ZIMO_TEST_RUST_HOST must point to the built Rust Host binary");
+}
 
 interface PendingCall {
   resolve: (msg: JsonRpcSuccessResponse | JsonRpcErrorResponse) => void;
@@ -42,8 +42,8 @@ class TestStdioClient {
     resolve: (evt: TraceEvent) => void;
   }> = [];
 
-  constructor(args: string[], native = rustHost, env: NodeJS.ProcessEnv = {}) {
-    this.child = spawn(native || process.execPath, native ? args : [HOST_BIN, ...args], {
+  constructor(args: string[], native = rustHost!, env: NodeJS.ProcessEnv = {}) {
+    this.child = spawn(native, args, {
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, ...env, ZIMO_ALLOWED_WORKSPACES: "" },
     });
@@ -197,7 +197,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     return { rootDir, zimoHome, workspace };
   }
 
-  it.runIf(rustHost)("rejects an oversized frame without executing its suffix or losing the next request", async () => {
+  it("rejects an oversized frame without executing its suffix or losing the next request", async () => {
     const { zimoHome } = createDirs();
     const client = new TestStdioClient(["--zimo-home", zimoHome, "--mock-workers"]);
     clients.push(client);
@@ -228,7 +228,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     const replies = host.rawStdoutLines.map(line => JSON.parse(line));
     expect(replies).toHaveLength(6);
     for (const id of ["分块", 0]) {
-      expect(replies.find(r => r.id === id)).toMatchObject({ result: { hostImpl: rustHost ? "rust" : "ts" } });
+      expect(replies.find(r => r.id === id)).toMatchObject({ result: { hostImpl: "rust" } });
     }
     expect(replies.filter(r => r.id === null)).toHaveLength(2);
     for (const id of [-2, 3, null]) {
@@ -237,7 +237,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
   });
 
   it("maintains strict NDJSON stdout, blocks decide_approval without --privileged-cli, and completes full plan->approve->dispatch->read_result lifecycle", async () => {
-    expect(fs.existsSync(HOST_BIN)).toBe(true);
+    expect(fs.existsSync(rustHost)).toBe(true);
     const { zimoHome, workspace } = createDirs();
 
     // 1. Spawn unprivileged Host (used by Pi Runner)
@@ -255,7 +255,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     );
 
     expect(info.protocolVersion).toBe(1);
-    expect(info.hostImpl).toBe(rustHost ? "rust" : "ts");
+    expect(info.hostImpl).toBe("rust");
     expect(info.allowedWorkspaces).toHaveLength(1);
 
     const workersRes = RPC_METHOD_SCHEMAS.list_workers.result.parse(
@@ -576,7 +576,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     const wt = dispatch.worktreePath!;
     expect(dispatch.baseline?.hasLocalChanges).toBe(true);
     expect(fs.readFileSync(path.join(wt, "app", "source"), "utf8")).toBe("base");
-    const reader = new TestStdioClient(args, "");
+    const reader = new TestStdioClient(args);
     clients.push(reader);
     expect(RPC_METHOD_SCHEMAS.query_task.result.parse(await reader.call("query_task", { schemaVersion, taskId })))
       .toMatchObject({ worktree: { path: wt, relativeSubdir: "app", targetBranch: "main" } });
@@ -586,7 +586,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     expect(await remove()).toMatchObject({ removed: false, reason: "dirty_worktree" });
     expect(fs.readFileSync(untracked, "utf8")).toBe("keep");
     fs.unlinkSync(untracked);
-    if (rustHost) {
+    {
       fs.writeFileSync(path.join(wt, "outside"), "out of scope");
       git("-C", wt, "add", "outside");
       git("-C", wt, "commit", "-qm", "outside");
@@ -598,7 +598,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     expect(fs.readFileSync(source, "utf8")).toBe("draft");
   }, 15000);
 
-  it.each(rustHost ? ["native", "ts-to-native"] : ["ts"])("copies only confirmed drafts and blocks snapshot paths from delivery (%s)", async variant => {
+  it("copies only confirmed drafts and blocks snapshot paths from delivery", async () => {
     const { rootDir, zimoHome, workspace } = createDirs();
     const git = (...args: string[]) => execFileSync("git", args, { cwd: workspace, stdio: "pipe" });
     git("init", "-q", "-b", "main");
@@ -619,7 +619,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     const before = git("status", "--porcelain");
     const index = git("diff", "--cached");
     const args = ["--zimo-home", zimoHome, "--mock-workers", "--allowed-workspace", workspace];
-    const client = new TestStdioClient(args, variant === "ts-to-native" ? "" : rustHost);
+    const client = new TestStdioClient(args);
     clients.push(client);
     const schemaVersion = SCHEMA_VERSION;
     const { taskId } = RPC_METHOD_SCHEMAS.create_task.result.parse(await client.call("create_task",
@@ -659,15 +659,13 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     expect(await client.call("complete_task", verify)).toMatchObject({
       completed: false, reason: expect.stringContaining("baseline_draft_in_delivery"),
     });
-    const reader = new TestStdioClient(args, variant === "native" ? "" : rustHost);
+    const reader = new TestStdioClient(args);
     clients.push(reader);
-    if (rustHost) {
-      expect(await reader.call("complete_task", verify)).toMatchObject({
-        completed: false, reason: expect.stringContaining("baseline_draft_in_delivery"),
-      });
-    }
+    expect(await reader.call("complete_task", verify)).toMatchObject({
+      completed: false, reason: expect.stringContaining("baseline_draft_in_delivery"),
+    });
     git("-C", wt, "revert", "--no-edit", "HEAD");
-    const verifier = rustHost ? reader : client;
+    const verifier = reader;
     {
       fs.writeFileSync(path.join(wt, "copy"), bytes);
       git("-C", wt, "add", "copy");
@@ -728,7 +726,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
   it("upgrades missing legacy columns and rebuilds the search index without losing tasks", async () => {
     const { zimoHome, workspace } = createDirs();
     const args = ["--zimo-home", zimoHome, "--mock-workers", "--allowed-workspace", workspace];
-    const first = new TestStdioClient(args, "");
+    const first = new TestStdioClient(args);
     clients.push(first);
     const schemaVersion = SCHEMA_VERSION;
     const { taskId } = RPC_METHOD_SCHEMAS.create_task.result.parse(await first.call("create_task",
@@ -1101,37 +1099,37 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     expect(git(workspace, "rev-parse", "HEAD")).toBe(done.mergedCommit);
   }, 20000);
 
-  it.runIf(rustHost)("shares state across TS, Rust and TS without replaying a write", async () => {
+  it("shares state across separate Rust Host processes without replaying a write", async () => {
     const { zimoHome, workspace } = createDirs();
     const args = ["--zimo-home", zimoHome, "--allowed-workspace", workspace, "--mock-workers"];
-    const ts = new TestStdioClient(args, "");
-    const rust = new TestStdioClient([...args, "--privileged-cli"]);
-    clients.push(ts, rust);
+    const first = new TestStdioClient(args);
+    const second = new TestStdioClient([...args, "--privileged-cli"]);
+    clients.push(first, second);
     const schemaVersion = SCHEMA_VERSION;
     const { taskId } = RPC_METHOD_SCHEMAS.create_task.result.parse(
-      await ts.call("create_task", { schemaVersion, goal: "共享数据库", workspace }),
+      await first.call("create_task", { schemaVersion, goal: "共享数据库", workspace }),
     );
     const { approvalId } = RPC_METHOD_SCHEMAS.request_approval.result.parse(
-      await ts.call("request_approval", { schemaVersion, taskId, planContent: "计划" }),
+      await first.call("request_approval", { schemaVersion, taskId, planContent: "计划" }),
     );
     const approval = { schemaVersion, approvalId, decision: "APPROVED" };
-    await rust.call("decide_approval", approval);
-    expect(await rust.callRaw("decide_approval", approval)).toMatchObject({
+    await second.call("decide_approval", approval);
+    expect(await second.callRaw("decide_approval", approval)).toMatchObject({
       error: { data: { errorCode: "APPROVAL_MISMATCH" } },
     });
     const request = { schemaVersion, taskId, workspace, approvalId, worker: "codex",
       role: "developer", prompt: "共享结果", mode: "workspace-write", idempotencyKey: "one" };
     const { dispatchId } = RPC_METHOD_SCHEMAS.dispatch_task.result.parse(
-      await rust.call("dispatch_task", request),
+      await second.call("dispatch_task", request),
     );
-    await rust.waitForEvent(e => e.eventType === "worker.finished" && e.dispatchId === dispatchId);
-    expect(await ts.call("dispatch_task", request)).toMatchObject({ dispatchId, idempotentHit: true });
+    await second.waitForEvent(e => e.eventType === "worker.finished" && e.dispatchId === dispatchId);
+    expect(await first.call("dispatch_task", request)).toMatchObject({ dispatchId, idempotentHit: true });
     const result = RPC_METHOD_SCHEMAS.read_result.result.parse(
-      await ts.call("read_result", { schemaVersion, dispatchId }),
+      await first.call("read_result", { schemaVersion, dispatchId }),
     );
     expect(result.outputText).toContain("共享结果");
     fs.appendFileSync(result.outputRef!.locator, "altered");
-    expect(await rust.call("complete_task", { schemaVersion, taskId, checks: [
+    expect(await second.call("complete_task", { schemaVersion, taskId, checks: [
       { criterion: "hash", passed: true, evidenceArtifactId: result.outputRef!.artifactId },
     ] })).toMatchObject({ completed: false, failedCriteria: ["hash"] });
   });
@@ -1558,10 +1556,10 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     );
     expect(usage.totals).toMatchObject({ executions: 1, normalizedTotalInputTokens: 22, uncachedInputTokens: 11,
       cacheHitRate: 0.5, costUsd: null });
-    const ts = new TestStdioClient(["--zimo-home", zimoHome, "--mock-workers"], "");
-    clients.push(ts);
+    const reopened = new TestStdioClient(["--zimo-home", zimoHome, "--mock-workers"]);
+    clients.push(reopened);
     const comparison = RPC_METHOD_SCHEMAS.usage_summary.result.parse(
-      await ts.call("usage_summary", { schemaVersion, taskId: ok.taskId }),
+      await reopened.call("usage_summary", { schemaVersion, taskId: ok.taskId }),
     );
     expect(usage.totals).toEqual(comparison.totals);
     expect(usage.byWorker).toEqual(comparison.byWorker);
@@ -1812,7 +1810,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     }
   });
 
-  it.runIf(rustHost)("produces identical Chinese search results across TS and Rust hosts on the same database", async () => {
+  it.runIf(rustHost)("produces identical Chinese search results across restarts on the same database", async () => {
     const { zimoHome, workspace } = createDirs();
     const args = ["--zimo-home", zimoHome, "--allowed-workspace", workspace, "--mock-workers"];
     const schemaVersion = SCHEMA_VERSION;
@@ -1853,30 +1851,29 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
       return out;
     };
 
-    // 1. TS creates Chinese records, Rust searches them (including pending rows queued by TS).
-    const tsWriter = new TestStdioClient(args, "");
-    clients.push(tsWriter);
-    const tsTask1 = RPC_METHOD_SCHEMAS.create_task.result.parse(await tsWriter.call("create_task", {
+    // 1. Writer creates Chinese records, fresh reader searches pending rows on the same DB.
+    const firstWriter = new TestStdioClient(args);
+    clients.push(firstWriter);
+    const tsTask1 = RPC_METHOD_SCHEMAS.create_task.result.parse(await firstWriter.call("create_task", {
       schemaVersion, workspace, goal: "SQLite 登录连续失败，配置未更新",
     }));
-    await tsWriter.call("create_task", {
+    await firstWriter.call("create_task", {
       schemaVersion, workspace, goal: "English greeting 超级数据库系统 100%",
     });
-    await tsWriter.call("create_task", {
+    await firstWriter.call("create_task", {
       schemaVersion, workspace, goal: "中文检索与排序一致性及工作区隔离",
     });
-    const tsNote = RPC_METHOD_SCHEMAS.memory_upsert_note.result.parse(await tsWriter.call("memory_upsert_note", {
+    const tsNote = RPC_METHOD_SCHEMAS.memory_upsert_note.result.parse(await firstWriter.call("memory_upsert_note", {
       schemaVersion, scopeType: "workspace", scopeId: workspace, slug: "ts-zh", category: "decision",
       title: "数据库连接池策略", body: "授权合并前确认 SQLite 登录连续失败", tags: ["授权", "连接池"],
       taskId: tsTask1.taskId, manualSource: { title: "源", content: "确认" },
     }));
-    await tsWriter.close();
+    await firstWriter.close();
 
-    // Rust reads the TS-written pending queue before TS ever searches it.
-    const rustReader = new TestStdioClient(args, rustHost);
+    // Fresh Rust process reads the pending queue before the writer ever searches it.
+    const rustReader = new TestStdioClient(args);
     clients.push(rustReader);
     const rustFirst = await summarize(rustReader);
-    // Rust also writes a new Chinese task & note, leaving rows pending for TS.
     await rustReader.call("create_task", {
       schemaVersion, workspace, goal: "Rust 新增数据库连接池与授权合并检查",
     });
@@ -1888,16 +1885,10 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     const rustAfterWrite = await summarize(rustReader);
     await rustReader.close();
 
-    // TS searches both TS-written and Rust-written rows.
-    const tsReader = new TestStdioClient(args, "");
-    clients.push(tsReader);
-    const tsAfterRust = await summarize(tsReader);
-    expect(rustAfterWrite).toEqual(tsAfterRust);
-
-    // Also verify the initial Rust read matches a fresh TS read on the pre-Rust state.
-    const tsCheck = await summarize(tsReader);
-    expect(tsCheck).toEqual(rustAfterWrite);
-    // Sanity check: TS-written pending rows were actually indexed by Rust.
+    const reopenedReader = new TestStdioClient(args);
+    clients.push(reopenedReader);
+    const afterReopen = await summarize(reopenedReader);
+    expect(rustAfterWrite).toEqual(afterReopen);
     expect(rustFirst.find(q => q.query === "登录失败")?.hits.length).toBeGreaterThanOrEqual(2);
     expect(rustFirst.find(q => q.query === "数据库 连接池")?.hits.map(h => h.id)).toContain(tsNote.note.noteId);
     expect(rustFirst.find(q => q.query === "授权 合并")?.hits.map(h => h.id)).toContain(tsNote.note.noteId);
@@ -1906,7 +1897,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
   it("enforces complex read-only ACP execute permissions, option priority, and audit logging", async () => {
     const { rootDir, zimoHome, workspace } = createDirs();
     const scriptPath = path.join(rootDir, "perm-peer.cjs");
-    const binaryPath = !rustHost && process.platform === "win32" ? path.join(rootDir, "perm-peer.cmd") : scriptPath;
+    const binaryPath = scriptPath;
     fs.mkdirSync(zimoHome);
     fs.writeFileSync(path.join(zimoHome, "config.json"), JSON.stringify({
       allowedWorkspaces: [workspace], workers: { agy: { binaryPath, preferAcp: true } },
@@ -1964,9 +1955,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
         }
       });
     `);
-    if (!rustHost && process.platform === "win32") {
-      fs.writeFileSync(binaryPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
-    } else if (!rustHost) {
+    if (process.platform !== "win32") {
       fs.chmodSync(scriptPath, 0o755);
     }
 

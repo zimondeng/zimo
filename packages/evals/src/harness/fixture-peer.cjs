@@ -15,9 +15,18 @@ lines(process.stdin).on("line", line => {
   assert.equal(params.sessionId, sessionId);
   const socket = require("node:net").connect(process.env.FIXTURE_PIPE);
   socket.write(JSON.stringify({ pid: process.pid, workspace: process.cwd(), prompt: params.prompt[0].text, nativeSessionId: sessionId }) + "\n");
-  lines(socket).once("line", line => {
-    const { outputText, usage } = JSON.parse(line);
-    send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: outputText } } } });
+  lines(socket).once("line", async line => {
+    const { outputText, chunks, usage, hang, delayMs, exitCode } = JSON.parse(line);
+    if (typeof delayMs === "number" && delayMs > 0) await new Promise(r => setTimeout(r, delayMs));
+    if (Array.isArray(chunks)) {
+      for (const text of chunks) {
+        send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+      }
+    } else if (typeof outputText === "string") {
+      send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: outputText } } } });
+    }
+    if (typeof exitCode === "number" && exitCode !== 0) process.exit(exitCode);
+    if (hang) return;
     send({ id, result: { stopReason: "end_turn", usage } });
   });
 });

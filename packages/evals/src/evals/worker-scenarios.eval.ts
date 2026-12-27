@@ -3,8 +3,7 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { expect, it, vi } from "vitest";
-import { createHostService, MockWorkerAdapter } from "@zimo/host";
+import { expect, it } from "vitest";
 import { SCHEMA_VERSION as schemaVersion, type EvalCaseResult, type WorkerExecutionResult, type DispatchTaskParams, type WorkerName } from "@zimo/protocol";
 import { estimateTextTokens } from "@zimo/runner";
 import { checkWorkspaceWhitelist, snapshotWorkspaceHashes } from "../harness/fixture-grader.js";
@@ -69,7 +68,7 @@ async function replay(caseId: typeof scenarios[number], group: Group,
     if (name === "codex" && req.mode === "workspace-write") {
       writes++;
       if (feedback && !retry) fs.writeFileSync(path.join(req.artifactDir, "test-result.json"), feedback.log);
-      if (process.env.ZIMO_RUST_HOST && fault === "resume" && retry) {
+      if (fault === "resume" && retry) {
         expect(req.prompt).toContain("Frozen planVersion=2");
         fs.writeFileSync(path.join(req.artifactDir, "diff.patch"), "fixture diff");
       }
@@ -87,15 +86,7 @@ async function replay(caseId: typeof scenarios[number], group: Group,
         cacheCreationTokens: 0, cacheReadTokens: read, costUsd: null, inputSemantics: "exclusive_of_cache",
         source: "worker_cli", reason: "offline_simulation", usageScope: "execution_delta" } };
   };
-  const open = async () => {
-    if (process.env.ZIMO_RUST_HOST) return nativeWorker(home, workspace, handle, fault === "resume");
-    const adapter = (name: WorkerName) => new MockWorkerAdapter({ name, model: "fixture", handler: req => handle(name, req) });
-    const developer = adapter("codex");
-    if (fault === "resume") vi.spyOn(developer, "resume").mockRejectedValueOnce(new Error("load rejected"));
-    const client = createHostService({ zimoHome: home, allowedWorkspaces: [workspace],
-      tokenOptimizer: false, adapters: [developer, adapter("agy"), adapter("claude")] });
-    return { client, admin: client, close: () => client.close() };
-  };
+  const open = async () => nativeWorker(home, workspace, handle, fault === "resume");
   const version = { schemaVersion };
   let host = await open();
   try {
@@ -128,8 +119,7 @@ async function replay(caseId: typeof scenarios[number], group: Group,
         handoff: { goal, context: plan, artifactRefs: evidence ? [evidence] : [],
           acceptanceCriteria: ["Both bounds pass"], constraints: [write ? "Only src/math.ts" : "Read only"] } } satisfies Omit<DispatchTaskParams, "timeoutMs">;
       const { dispatchId } = await host.client.dispatchTask(params);
-      if ("waitForDispatch" in host.client) await host.client.waitForDispatch(dispatchId);
-      else await host.client.waitForAllActive();
+      await host.client.waitForDispatch(dispatchId);
       const query = await host.client.queryTask({ ...version, taskId });
       const { sessionId, sessionReused, sessionReuseReason } = query.executions.find(e => e.dispatchId === dispatchId)!;
       if (retry && (sessionReused !== reuse || (firstSession === sessionId) !== reuse))
@@ -137,7 +127,7 @@ async function replay(caseId: typeof scenarios[number], group: Group,
       if (retry && fault === "resume" && sessionReuseReason !== "resume_failed_fallback")
         violations.push("fallback not exercised");
       const result = await host.client.readResult({ ...version, dispatchId });
-      if (process.env.ZIMO_RUST_HOST && fault === "resume" && retry) {
+      if (fault === "resume" && retry) {
         expect(result.diffRef?.sha256).toBe(digest("fixture diff"));
         expect(query.sessions?.find(s => s.sessionId === firstSession)?.status).toBe("CLOSED");
         expect(query.executions).toHaveLength(2);

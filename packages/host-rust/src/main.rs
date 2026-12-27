@@ -31,7 +31,7 @@ use std::{
 };
 
 static CONTRACT: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/contract.json"))).unwrap()
+    serde_json::from_str(include_str!("../contract/contract.json")).unwrap()
 });
 
 type Result<T> = std::result::Result<T, Failure>;

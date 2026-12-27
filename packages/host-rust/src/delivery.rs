@@ -128,10 +128,12 @@ impl Host {
                 params![json!(all), t],
             )?;
         }
+        let next_action = (stage == "AWAITING_AUTH")
+            .then(|| format!("zimo merge authorize --task {t} --target-branch {target}"));
         self.db.execute("UPDATE merge_queue SET stage='BLOCKED',failure_reason='superseded_delivery',updated_at=? WHERE task_id=? AND stage IN ('AWAITING_AUTH','MERGE_PENDING','REWORK')",params![at,t])?;
-        self.one("INSERT INTO merge_queue(queue_id,task_id,run_id,delivery_id,plan_version,repo_common_dir,target_branch,worktree_branch,head_commit,stage,authorization_id,failure_reason,enqueued_at,updated_at,max_attempts)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id,plan_version,head_commit,target_branch) DO UPDATE SET max_attempts=excluded.max_attempts,delivery_id=excluded.delivery_id,stage=excluded.stage,authorization_id=excluded.authorization_id,failure_reason=excluded.failure_reason,updated_at=excluded.updated_at RETURNING *",
-            params![id("mq"),t,run,delivery,version,common,target,name,head,stage,authorization_record["authorizationId"].as_str(),(stage=="AWAITING_AUTH").then_some("merge_authorization_required"),at,at,task["budget"]["maxReworkAttempts"].as_i64().unwrap_or(3)])
+        self.one("INSERT INTO merge_queue(queue_id,task_id,run_id,delivery_id,plan_version,repo_common_dir,target_branch,worktree_branch,head_commit,stage,authorization_id,failure_reason,next_action,enqueued_at,updated_at,max_attempts)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id,plan_version,head_commit,target_branch) DO UPDATE SET max_attempts=excluded.max_attempts,delivery_id=excluded.delivery_id,stage=excluded.stage,authorization_id=excluded.authorization_id,failure_reason=excluded.failure_reason,next_action=excluded.next_action,updated_at=excluded.updated_at RETURNING *",
+            params![id("mq"),t,run,delivery,version,common,target,name,head,stage,authorization_record["authorizationId"].as_str(),(stage=="AWAITING_AUTH").then_some("merge_authorization_required"),next_action,at,at,task["budget"]["maxReworkAttempts"].as_i64().unwrap_or(3)])
     }
 
     pub fn completion_result(

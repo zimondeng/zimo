@@ -2,9 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { createHostService, MockWorkerAdapter } from "@zimo/host";
 import { SCHEMA_VERSION as schemaVersion, type EvalCaseResult } from "@zimo/protocol";
 import { estimateTextTokens, HostClient, runDirectTask } from "@zimo/runner";
+import { nativeWorker } from "../harness/native-worker.js";
 import { buildEvalReport, summarizeCache, summarizeTraceFile } from "../report.js";
 
 it("keeps the CLI preview but sends the complete approved plan only once", async () => {
@@ -96,39 +96,38 @@ it("counts failed attempts once and withholds incomplete Worker totals", () => {
 it("keeps one copy of identical handoff data and preserves distinct instructions", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-input-"));
   const prompts: string[] = [];
-  const host = createHostService({ zimoHome: workspace, allowedWorkspaces: [workspace],
-    adapters: [new MockWorkerAdapter({ name: "codex", model: "fixture", handler: async req => {
-      prompts.push(req.prompt);
-      return { usage: { inputTokens: estimateTextTokens(req.prompt), outputTokens: 1,
-        cacheReadTokens: 0, cacheCreationTokens: 0, cacheTokens: 0, costUsd: null,
-        source: "worker_cli", reason: "offline_simulation", inputSemantics: "exclusive_of_cache",
-        usageScope: "execution_delta" } };
-    } })] });
+  const peer = await nativeWorker(workspace, workspace, async (_name, req) => {
+    prompts.push(req.prompt);
+    return { outputText: "ok", usage: { inputTokens: estimateTextTokens(req.prompt), outputTokens: 1,
+      cacheReadTokens: 0, cacheCreationTokens: 0, cacheTokens: 0, costUsd: null,
+      source: "worker_cli", reason: "offline_simulation", inputSemantics: "exclusive_of_cache",
+      usageScope: "execution_delta" } };
+  });
   try {
     const goal = "Review the clamp implementation in src/math.ts for both inclusive bounds.";
     const plan = "Preserve the public API. Check inverted bounds and confirm that the existing tests still pass.";
-    const { taskId, runId } = await host.createTask({ schemaVersion, workspace, goal });
-    const args = { schemaVersion, workspace, taskId, worker: "codex", role: "developer",
-      mode: "read-only", sessionPolicy: "force_new" };
-    await host.dispatchTask({ ...args, idempotencyKey: "first", prompt: goal, handoff: {
+    const { taskId, runId } = await peer.client.createTask({ workspace, goal });
+    const args = { workspace, taskId, worker: "codex" as const, role: "developer" as const,
+      mode: "read-only" as const, sessionPolicy: "force_new" as const };
+    const d1 = await peer.client.dispatchTask({ ...args, idempotencyKey: "first", prompt: goal, handoff: {
       goal, planSummary: plan, context: plan, artifactRefs: ["ref-A", "ref-A", "ref-B"],
       constraints: ["Read only"], acceptanceCriteria: ["Cite evidence"],
     } });
-    await host.waitForAllActive();
+    await peer.client.waitForDispatch(d1.dispatchId);
     const trace = summarizeTraceFile(path.join(workspace, "logs", runId, "trace.jsonl"));
     const first = prompts[0]!;
     expect(trace.cacheMetrics.workerInput?.normalizedTotalInputTokens).toBe(estimateTextTokens(first));
     for (const value of [goal, plan, "ref-A", "ref-B", "Read only", "Cite evidence"]) {
       expect(first.split(value), value).toHaveLength(2);
     }
-    await host.dispatchTask({ ...args, idempotencyKey: "second", prompt: "Inspect the latest diff.",
+    const d2 = await peer.client.dispatchTask({ ...args, idempotencyKey: "second", prompt: "Inspect the latest diff.",
       handoff: { goal: "Check the regression", planSummary: "New summary", context: plan } });
-    await host.waitForAllActive();
+    await peer.client.waitForDispatch(d2.dispatchId);
     for (const value of [goal, "Inspect the latest diff.", "Check the regression", "New summary", plan]) {
       expect(prompts[1]).toContain(value);
     }
   } finally {
-    await host.close();
+    await peer.close();
     fs.rmSync(workspace, { recursive: true, force: true });
   }
 });

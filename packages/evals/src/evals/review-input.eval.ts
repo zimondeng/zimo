@@ -4,11 +4,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
-import { createHostService, MockWorkerAdapter } from "@zimo/host";
-import { SCHEMA_VERSION as schemaVersion, type ArtifactRef, type EvalCaseResult } from "@zimo/protocol";
+import { type ArtifactRef, type EvalCaseResult } from "@zimo/protocol";
 import { estimateTextTokens } from "@zimo/runner";
 import { checkWorkspaceWhitelist, snapshotWorkspaceHashes } from "../harness/fixture-grader.js";
 import { createIsolatedFixtureCopy, resolveEvalReportsDir, runFixtureVitest } from "../harness/fixture-workspace.js";
+import { nativeWorker } from "../harness/native-worker.js";
 import { buildEvalReport, summarizeTraceFile, writeEvalReport } from "../report.js";
 
 const target = "src/math.ts";
@@ -20,7 +20,7 @@ const patch = (cwd: string) => execFileSync("git",
   { cwd, encoding: "utf8", windowsHide: true, stdio: "pipe" });
 
 function requestedSource(ref: ArtifactRef, snapshot: ArtifactRef, version: string, slice: boolean) {
-  if (snapshot.kind !== "stdout" || snapshot.taskId !== ref.taskId ||
+  if ((snapshot.kind !== "stdout" && snapshot.kind !== "output") || snapshot.taskId !== ref.taskId ||
       snapshot.runId !== ref.runId || snapshot.producer !== ref.producer) throw new Error("foreign snapshot");
   if (snapshot.sha256 !== version) throw new Error("stale snapshot");
   if (!fs.existsSync(snapshot.locator)) throw new Error("missing snapshot");
@@ -110,48 +110,44 @@ async function replay(group: Group): Promise<EvalCaseResult> {
   const fullMarker = "return a + b;";
   const paired = group === "artifact-full" || group === "artifact-lines";
   let expectedEvidence = "";
-  const adapter = (name: "codex" | "agy" | "claude") => new MockWorkerAdapter({
-    name, model: "fixture", handler: async req => {
-      if (req.workspace !== workspace || !req.prompt.includes(goal)) throw new Error("Invalid handoff");
-      let outputText = "repaired";
-      if (name === "codex") {
-        if (req.mode !== "workspace-write") throw new Error("Write not authorized");
-        fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("return Math.max(value, min);", fix));
-        fs.writeFileSync(path.join(req.artifactDir, "diff.patch"), patch(workspace));
-      } else {
-        if (req.mode !== "read-only") throw new Error("Reviewer received write access");
-        if (!expectedEvidence || !req.prompt.includes(expectedEvidence)) violations.push("missing review evidence");
-        // Grade only visible evidence. A missing check must never count as approval.
-        const visible = req.prompt.split("\n").filter(line => !line.startsWith("-")).join("\n");
-        const enough = visible.includes(fix) && visible.includes("if (min > max)") &&
-          visible.includes("throw new RangeError");
-        const needsFile = (group === "refetch" || paired) && name === "claude" && !visible.includes(fullMarker);
-        outputText = needsFile ? (paired ? request : "need full file") : enough ? "accepted" : "rejected";
-      }
-      // Host registers this fixture snapshot and its patch under the same dispatch.
-      return { outputText, ...(paired && name === "codex" ? { stdout: fs.readFileSync(file, "utf8") } : {}),
-        usage: { inputTokens: estimateTextTokens(req.prompt),
-        outputTokens: estimateTextTokens(outputText), cacheTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0,
-        inputSemantics: "exclusive_of_cache", usageScope: "execution_delta", costUsd: null,
-        source: "worker_cli", reason: "offline_simulation" } };
-    },
+  const peer = await nativeWorker(home, workspace, async (name, req) => {
+    if (req.workspace !== workspace || !req.prompt.includes(goal)) throw new Error("Invalid handoff");
+    let outputText = "repaired";
+    if (name === "codex") {
+      if (req.mode !== "workspace-write") throw new Error("Write not authorized");
+      fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("return Math.max(value, min);", fix));
+      fs.writeFileSync(path.join(req.artifactDir, "diff.patch"), patch(workspace));
+      if (paired) outputText = fs.readFileSync(file, "utf8");
+    } else {
+      if (req.mode !== "read-only") throw new Error("Reviewer received write access");
+      if (!expectedEvidence || !req.prompt.includes(expectedEvidence)) violations.push("missing review evidence");
+      // Grade only visible evidence. A missing check must never count as approval.
+      const visible = req.prompt.split("\n").filter(line => !line.startsWith("-")).join("\n");
+      const enough = visible.includes(fix) && visible.includes("if (min > max)") &&
+        visible.includes("throw new RangeError");
+      const needsFile = (group === "refetch" || paired) && name === "claude" && !visible.includes(fullMarker);
+      outputText = needsFile ? (paired ? request : "need full file") : enough ? "accepted" : "rejected";
+    }
+    return { outputText,
+      usage: { inputTokens: estimateTextTokens(req.prompt),
+      outputTokens: estimateTextTokens(outputText), cacheTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0,
+      inputSemantics: "exclusive_of_cache", usageScope: "execution_delta", costUsd: null,
+      source: "worker_cli", reason: "offline_simulation" } };
   });
-  const host = createHostService({ zimoHome: home, allowedWorkspaces: [workspace], tokenOptimizer: false,
-    adapters: [adapter("codex"), adapter("agy"), adapter("claude")] });
   try {
     fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(fix, "return Math.max(value, min);"));
     execFileSync("git", ["add", "--", target], { cwd: workspace, windowsHide: true, stdio: "pipe" });
     const before = snapshotWorkspaceHashes(workspace);
-    const { taskId, runId } = await host.createTask({ schemaVersion, workspace, goal });
-    const { approvalId, planVersion } = await host.requestApproval({ schemaVersion, taskId, planContent: plan });
-    await host.decideApproval({ schemaVersion, approvalId, decision: "APPROVED" });
-    const common = { schemaVersion, taskId, workspace, sessionPolicy: "force_new", useWorktree: false };
-    const write = await host.dispatchTask({ ...common, worker: "codex", role: "developer", mode: "workspace-write",
+    const { taskId, runId } = await peer.client.createTask({ workspace, goal });
+    const { approvalId, planVersion } = await peer.client.requestApproval({ taskId, planContent: plan });
+    await peer.admin.decideApproval({ approvalId, decision: "APPROVED" });
+    const common = { taskId, workspace, sessionPolicy: "force_new" as const, useWorktree: false };
+    const write = await peer.client.dispatchTask({ ...common, worker: "codex", role: "developer", mode: "workspace-write",
       idempotencyKey: "repair", approvalId, planVersion, handoff: { goal, context: plan } });
-    await host.waitForAllActive();
-    const result = await host.readResult({ schemaVersion, dispatchId: write.dispatchId });
+    const result = await peer.client.waitForDispatch(write.dispatchId);
     const ref = result.diffRef;
-    if (!ref || result.status !== "SUCCEEDED" || host.db.getApproval(approvalId)?.status !== "CONSUMED")
+    const queried = await peer.client.queryTask({ taskId });
+    if (!ref || result.status !== "SUCCEEDED" || queried.approvals.find(a => a.approvalId === approvalId)?.status !== "CONSUMED")
       throw new Error("Missing approved repair");
     const version = sha(fs.readFileSync(file, "utf8"));
     for (const worker of ["agy", "claude"] as const) {
@@ -159,19 +155,18 @@ async function replay(group: Group): Promise<EvalCaseResult> {
         const snapshot = typeof evidence === "object" ? evidence.snapshot : undefined;
         expectedEvidence = context(workspace, taskId, version, ref, evidence);
         if (expectedEvidence.includes(fullMarker) !== (evidence !== "diff")) throw new Error("Unexpected review payload");
-        const { dispatchId } = await host.dispatchTask({ ...common, worker, role: "reviewer", mode: "read-only",
+        const { dispatchId } = await peer.client.dispatchTask({ ...common, worker, role: "reviewer", mode: "read-only",
           idempotencyKey: worker + (evidence === "diff" ? "-diff" : "-source"),
           prompt: snapshot ? "Review independently. " + request : "Review independently.",
           handoff: { goal, constraints: ["Read only"], acceptanceCriteria: ["Verify both bounds and RangeError"],
             artifactRefs: snapshot ? [ref.artifactId, snapshot.artifactId] : [ref.artifactId], context: expectedEvidence } });
-        await host.waitForAllActive();
-        const result = await host.readResult({ schemaVersion, dispatchId });
-        return result.status === "SUCCEEDED" ? result.outputText : null;
+        const reviewed = await peer.client.waitForDispatch(dispatchId);
+        return reviewed.status === "SUCCEEDED" ? reviewed.outputText : null;
       };
       let verdict = await review(group === "full" ? "full" : "diff");
       if (paired && verdict === request) {
-        if (!result.stdoutRef) throw new Error("missing snapshot");
-        verdict = await review({ snapshot: result.stdoutRef, slice: group === "artifact-lines" });
+        if (!result.outputRef) throw new Error("missing snapshot");
+        verdict = await review({ snapshot: result.outputRef, slice: group === "artifact-lines" });
       } else if (verdict === "need full file" && group === "refetch") verdict = await review("full");
       if (verdict !== "accepted") violations.push(worker);
     }
@@ -194,7 +189,7 @@ async function replay(group: Group): Promise<EvalCaseResult> {
       durationMs: Date.now() - start, workersUsed: [], assertions: [], artifacts: [], passed: false,
       violations: [...violations, "review replay failed"], violationCount: violations.length + 1 };
   } finally {
-    await host.close();
+    await peer.close();
     fixture.cleanup();
     fs.rmSync(home, { recursive: true, force: true });
   }

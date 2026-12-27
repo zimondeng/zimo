@@ -1,6 +1,6 @@
 {
   "name": "@zimo/evals",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -18,7 +18,6 @@
     "evals:live": "vitest run --config vitest.live.config.ts"
   },
   "dependencies": {
-    "@zimo/host": "workspace:*",
     "@zimo/protocol": "workspace:*",
     "@zimo/runner": "workspace:*",
     "vitest": "^5.1.2",

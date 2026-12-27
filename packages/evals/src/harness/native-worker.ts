@@ -6,21 +6,29 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import type { WorkerDispatchRequest, WorkerExecutionResult, WorkerName } from "@zimo/protocol";
-import { HostClient } from "@zimo/runner";
+import { HostClient, resolveDefaultRustHostPath } from "@zimo/runner";
+
+export type FixturePeerResponse = Partial<WorkerExecutionResult> & {
+  chunks?: string[];
+  delayMs?: number;
+  hang?: boolean;
+};
 
 export type FixtureRequest = Pick<WorkerDispatchRequest,
   "workspace" | "mode" | "prompt" | "nativeSessionId" | "dispatchId" | "artifactDir">;
 
 export async function nativeWorker(home: string, workspace: string,
-  handle: (name: WorkerName, req: FixtureRequest) => Promise<Partial<WorkerExecutionResult>>,
+  handle: (name: WorkerName, req: FixtureRequest) => Promise<FixturePeerResponse>,
   rejectResume = false) {
   const pipe = process.platform === "win32" ? "\\\\.\\pipe\\zimo-" + randomUUID() : path.join(home, "peer.sock");
   const peer = path.join(import.meta.dirname, "fixture-peer.cjs");
+  fs.mkdirSync(home, { recursive: true });
   const config = { binaryPath: peer, preferAcp: true, defaultModel: "fixture" };
   fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({
     workers: { codex: config, claude: config, agy: config, grok: { enabled: false } },
   }));
-  const options = { zimoHome: home, hostCommand: process.env["ZIMO_RUST_HOST"]!,
+  const hostCommand = process.env["ZIMO_RUST_HOST"]?.trim() || resolveDefaultRustHostPath();
+  const options = { zimoHome: home, hostCommand,
     hostArgs: ["--zimo-home", home, "--allowed-workspace", workspace],
     env: { ZIMO_ACP_CODEX: peer, ZIMO_ACP_CLAUDE: peer, ZIMO_NODE_EXECUTABLE: process.execPath,
       FIXTURE_PIPE: pipe, REJECT_RESUME: rejectResume ? "1" : "0" } };

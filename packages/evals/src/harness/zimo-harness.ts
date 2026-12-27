@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   ZimoRpcError,
   type RequestApprovalResult,
@@ -116,22 +115,6 @@ export interface CreateZimoHarnessOptions {
   defaultRequestTimeoutMs?: number;
 }
 
-function resolveMockHostEntryPath(): string {
-  const currentDir = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.resolve(currentDir, "../../dist/harness/mock-host-entry.js"),
-    path.resolve(currentDir, "./mock-host-entry.js"),
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  throw new Error(
-    `Built mock-host-entry.js not found. Run \`pnpm build\` first. Checked: ${candidates.join(", ")}`,
-  );
-}
-
 function buildHostClientOptions(input: {
   zimoHome: string;
   workspace: string;
@@ -144,41 +127,62 @@ function buildHostClientOptions(input: {
   requestTimeoutMs: number;
   env?: NodeJS.ProcessEnv;
 }) {
-  const needsCustomMockHost =
-    input.mockWorkers &&
-    ((input.unavailableWorkers?.length ?? 0) > 0 ||
-      (input.failingWorkers?.length ?? 0) > 0 ||
-      (input.timeoutWorkers?.length ?? 0) > 0 ||
-      Object.keys(input.slowWorkers ?? {}).length > 0);
+  const needsCustomConfig =
+    (input.unavailableWorkers?.length ?? 0) > 0 ||
+    (input.failingWorkers?.length ?? 0) > 0 ||
+    (input.timeoutWorkers?.length ?? 0) > 0 ||
+    Object.keys(input.slowWorkers ?? {}).length > 0;
 
-  if (needsCustomMockHost) {
-    const scriptPath = resolveMockHostEntryPath();
-    const args: string[] = [
-      scriptPath,
-      "--zimo-home",
-      input.zimoHome,
-      "--allowed-workspace",
-      input.workspace,
-    ];
-    if (input.privilegedCli) {
-      args.push("--privileged-cli");
+  if (needsCustomConfig) {
+    fs.mkdirSync(input.zimoHome, { recursive: true });
+    const configPath = path.join(input.zimoHome, "config.json");
+    const existing = fs.existsSync(configPath)
+      ? (JSON.parse(fs.readFileSync(configPath, "utf8")) as { workers?: Record<string, unknown> })
+      : {};
+    const workers: Record<string, unknown> = { ...(existing.workers ?? {}) };
+    const unavailable = new Set(input.unavailableWorkers ?? []);
+    const failing = new Set(input.failingWorkers ?? []);
+    const timeout = new Set(input.timeoutWorkers ?? []);
+    const slow = input.slowWorkers ?? {};
+
+    for (const w of ["agy", "codex", "claude", "grok"] as const) {
+      if (unavailable.has(w)) {
+        workers[w] = { enabled: false };
+      } else if (failing.has(w) || timeout.has(w) || slow[w] !== undefined) {
+        if (!workers[w]) {
+          const delay = slow[w] ?? 0;
+          const workerScript = path.join(input.zimoHome, `eval-worker-${w}.cjs`);
+          const body = timeout.has(w)
+            ? "setInterval(() => {}, 1000);"
+            : failing.has(w)
+              ? 'console.error("eval worker failed"); process.exit(7);'
+              : `console.log("ok:${w}");`;
+          fs.writeFileSync(
+            workerScript,
+            `if (process.argv.includes("--version")) { console.log("1.0.0-eval"); process.exit(0); }
+process.stdin.resume();
+setTimeout(() => { ${body} }, ${Math.max(0, Math.floor(delay))});
+`,
+          );
+          workers[w] = { binaryPath: workerScript, preferAcp: false };
+        }
+      } else if (input.mockWorkers && !workers[w]) {
+        const okScript = path.join(input.zimoHome, `eval-ok-${w}.cjs`);
+        fs.writeFileSync(
+          okScript,
+          `if (process.argv.includes("--version")) { console.log("1.0.0-eval"); process.exit(0); }
+console.log("mock_${w}_eval_ok");
+`,
+        );
+        workers[w] = { binaryPath: okScript, preferAcp: false };
+      }
     }
-    for (const w of input.unavailableWorkers ?? []) {
-      args.push("--unavailable-worker", w);
-    }
-    for (const w of input.timeoutWorkers ?? []) args.push("--timeout-worker", w);
-    for (const [worker, ms] of Object.entries(input.slowWorkers ?? {})) {
-      args.push("--delay-worker", `${worker}:${ms}`);
-    }
-    for (const w of input.failingWorkers ?? []) {
-      args.push("--fail-worker", w);
-    }
+    fs.writeFileSync(configPath, JSON.stringify({ ...existing, workers }));
     return {
       zimoHome: input.zimoHome,
       allowedWorkspaces: [input.workspace],
       privilegedCli: input.privilegedCli,
-      hostCommand: process.execPath,
-      hostArgs: args,
+      mockWorkers: false,
       requestTimeoutMs: input.requestTimeoutMs,
       ...(input.env ? { env: input.env } : {}),
     };

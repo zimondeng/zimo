@@ -1,7 +1,7 @@
 # 个人多智能体协作系统：需求与架构 V0.4
 
-> 日期：2026-12-24（北京时间）  
-> 状态：目标架构已讨论；V0.4 明确最小 MVP（P0）范围，尚未实现或验证。  
+> 日期：2026-12-24（北京时间）· 2026-12-27 同步 `v0.2.0` 状态  
+> 状态：**已落地 Rust Host（`packages/host-rust`）+ TypeScript Pi Runner（`packages/runner`）双进程架构**。`v0.2.0` 已完全移除早期过渡期的 TS Host（`packages/host`）及 `ZIMO_RUST_HOST=ts` 回退开关；下文早期 P0 讨论与 V0.4 目标蓝图保留供追溯，现行细节见 [性能交接文档](./performance-handoff.md) 与 [Runner 架构](./superagent-runner.md)。  
 > 定位：可复用、低消耗、个人电脑可快速部署的多智能体协作底座，而不是替代现有 Coding Agent 的新产品。
 
 ## 0. 第一阶段：最小 MVP（P0，2026-12-24 确认）

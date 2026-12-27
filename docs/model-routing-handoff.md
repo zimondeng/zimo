@@ -1,5 +1,7 @@
 # Zimo 按模型和思考强度分工交接
 
+> **状态更新（2026-12-27 / `v0.2.0`）**：旧 TS Host（`packages/host`）已移除，文内提及的 `packages/host/src/adapters/`、`session-affinity.ts`、`host-service.ts` 等实现已迁移至原生 Rust Host（`packages/host-rust/src/`）；下述交接记录保留供追溯。
+
 2026-12-26 · 工作区 `E:\work_space\zimo` · 未提交
 
 **接手先读**　用户因额度用尽要求暂停。当前已实现可离线验证的第一版。不要直接跑付费模型，也不要覆盖用户的 `~/.zimo/config.json`。工作区原本就有大量未提交修改，期间其他任务也在改 Host、测试和文档。请按文件和代码块核对，避免整仓回滚或打包提交。新增文件要单独检查，`git diff` 看不到未跟踪文件。

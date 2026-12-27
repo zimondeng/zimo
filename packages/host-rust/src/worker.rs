@@ -54,17 +54,16 @@ impl Host {
             ("acceptanceCriteria", "Acceptance Criteria"),
             ("artifactRefs", "Referenced Artifacts"),
         ] {
-            if let Some(items) = h[key].as_array()
-                && !items.is_empty()
-            {
-                sections.push(format!(
-                    "{label}:\n- {}",
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n- ")
-                ));
+            if let Some(items) = h[key].as_array() {
+                let mut unique: Vec<&str> = Vec::new();
+                for s in items.iter().filter_map(Value::as_str) {
+                    if !unique.contains(&s) {
+                        unique.push(s);
+                    }
+                }
+                if !unique.is_empty() {
+                    sections.push(format!("{label}:\n- {}", unique.join("\n- ")));
+                }
             }
         }
         if let Some(s) = h["context"].as_str() {

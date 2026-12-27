@@ -21,7 +21,6 @@ if (!SEMVER_RE.test(nextVersion)) {
 const packageJsonPaths = [
   "package.json",
   "packages/protocol/package.json",
-  "packages/host/package.json",
   "packages/runner/package.json",
   "packages/evals/package.json",
 ];
@@ -58,7 +57,6 @@ for (const rel of packageJsonPaths) {
 }
 
 const constTargets = [
-  { rel: "packages/host/src/index.ts", name: "HOST_PACKAGE_VERSION" },
   { rel: "packages/runner/src/index.ts", name: "RUNNER_PACKAGE_VERSION" },
 ];
 

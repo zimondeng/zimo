@@ -18,7 +18,7 @@ import {
   discoverSkills,
   loadExtensions,
   loadZimoConfig,
-  resolveDefaultHostScriptPath,
+  resolveDefaultRustHostPath,
   resolveModelChoice,
   resolvePiProvider,
   runInitWizard,
@@ -544,9 +544,11 @@ describe("Interactive `zimo init` wizard & global Host resolution", () => {
     const win = process.platform === "win32";
     const script = path.join(root, "scripts/link-global.mjs");
     const entry = path.join(root, "packages/runner/dist/bin/zimo.js");
-    for (const file of [script, entry]) fs.mkdirSync(path.dirname(file), { recursive: true });
+    const hostBin = path.join(root, "packages/host-rust/target/release", win ? "zimo-host.exe" : "zimo-host");
+    for (const file of [script, entry, hostBin]) fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.copyFileSync(new URL("../../../../scripts/link-global.mjs", import.meta.url), script);
     fs.writeFileSync(entry, '#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)))\n');
+    fs.writeFileSync(hostBin, "");
     const npm = path.join(root, win ? "npm.cmd" : "npm");
     fs.writeFileSync(npm, win ? "@echo %CD%\r\n" : "#!/bin/sh\npwd\n", { mode: 0o755 });
     const env = { PATH: root, ComSpec: process.env.ComSpec, SystemRoot: process.env.SystemRoot };
@@ -564,9 +566,10 @@ describe("Interactive `zimo init` wizard & global Host resolution", () => {
     }
   });
 
-  it("resolves @zimo/host bin script regardless of cwd", () => {
-    const resolved = resolveDefaultHostScriptPath();
-    expect(resolved.endsWith(path.join("dist", "bin", "zimo-host.js"))).toBe(true);
+  it("resolves Rust Host binary path regardless of cwd", () => {
+    const resolved = resolveDefaultRustHostPath();
+    const expectedName = process.platform === "win32" ? "zimo-host.exe" : "zimo-host";
+    expect(path.basename(resolved)).toBe(expectedName);
     expect(fs.existsSync(resolved)).toBe(true);
   });
 

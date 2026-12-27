@@ -1,5 +1,7 @@
 # Zimo 自主交付路线图
 
+> **状态更新（2026-12-27 / `v0.2.0`）**：Zimo 已完成向纯 Rust Host（`packages/host-rust`）迁移并移除 `packages/host`（TS Host）与 `ZIMO_RUST_HOST=ts` 回退。下文历史记录中的 `packages/host/src/...` 路径均已由 `packages/host-rust/src/...` 承接（契约与 DDL 固化于 `packages/host-rust/contract/`）；最新验收状态见 [性能交接文档](./performance-handoff.md)。
+
 ## 当前优先级
 
 目标是让用户在一个对话中提出需求，仅在需要决策、授权或验收时介入。以**人工实际投入时间和最终任务成功率**衡量进展。下列顺序用于后续开发，[初版规格](p0-spec.md)及本文末尾的旧编号仅供追溯。现有能力见 [Superagent 运行说明](superagent-runner.md)。
@@ -12,7 +14,7 @@
 | --- | --- | --- |
 | P0-A | 绑定任务与发起会话。[事件入队](../packages/runner/src/superagent/attention-gate.ts)目前读取事件到达时的当前会话。 | 在 A 派发、切到 B、A 完成。通知、审批和后续决策只属于 A。重复事件只处理一次，找不到归属时不得交给当前会话。 |
 | P0-B | 在 [SuperagentRunner](../packages/runner/src/superagent/superagent-runner.ts) 处理完成、失败、超时和明确要求继续的审批结果。区分界面通知已读与任务已推进。 | 同一会话串行推进，合并同时完成的分支，用户输入优先。空闲时自动读结果，取消后不再唤醒。只批准、拒绝和批准并继续具有不同效果。 |
-| P0-C | 补齐 [Host](../packages/host/src/control/host-service.ts) 的完成判定。Run 代表用户目标，Task 代表具体工作，Execution 代表一次尝试。 | 写入成功进入 REVIEW。每项验收标准都有对应证据后才进入 DONE。必要任务全部通过才完成 Run。失败、阻塞和取消可追溯。 |
+| P0-C | 补齐 [Host](../packages/host-rust/src/acceptance.rs) 的完成判定。Run 代表用户目标，Task 代表具体工作，Execution 代表一次尝试。 | 写入成功进入 REVIEW。每项验收标准都有对应证据后才进入 DONE。必要任务全部通过才完成 Run。失败、阻塞和取消可追溯。 |
 | P0-D | 先落实授权和停止条件，再允许自动返工。沿用 Host 门禁和人工特权通道。 | 校验任务、工作区、方案版本和允许的操作。已消费的审批不可重用，超范围或缺少授权时暂停。拒绝、取消、无进展或超过次数、时间、费用预算时停止并说明原因。 |
 | P0-E | 对照执行前基线检查变更、测试与类型检查结果。复杂任务按需交给独立 reviewer，失败证据回传原 Worker。 | 用例覆盖虚报成功、缺少证据、越界修改、首次失败后修复通过、持续失败后停止。普通小任务无需调用全部 Worker。 |
 | P0-F（从 A 同步开始） | 扩展 [评测](../packages/evals/src/evals) 与 [评分卡](../packages/evals/src/report.ts)。 | 同一任务和初始仓库下比较单 Agent、人工协调和 Zimo。分别记录催促、交接、纠错、审批次数与人工耗时，再看成功率、首交通过率、返工、总耗时、Token、成本和越权。缺失值保留未知。 |

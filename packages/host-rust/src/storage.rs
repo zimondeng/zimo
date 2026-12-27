@@ -7,7 +7,7 @@ pub fn open(home: &Path) -> Result<Connection> {
     let mut db = Connection::open(home.join("state.sqlite"))?;
     // Switching a newly created database to WAL can return BUSY without invoking the busy handler.
     for attempt in 1..=6 {
-        match db.execute_batch(include_str!(concat!(env!("OUT_DIR"), "/pragmas.sql"))) {
+        match db.execute_batch(include_str!("../contract/pragmas.sql")) {
             Err(err)
                 if attempt < 6
                     && err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
@@ -22,8 +22,7 @@ pub fn open(home: &Path) -> Result<Connection> {
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Use the transaction snapshot and only SQL exported from the build-time schema.
-    let schema: Value =
-        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/schema.json")))?;
+    let schema: Value = serde_json::from_str(include_str!("../contract/schema.json"))?;
     let existing = tx
         .prepare("SELECT name FROM sqlite_schema")?
         .query_map([], |r| r.get::<_, String>(0))?

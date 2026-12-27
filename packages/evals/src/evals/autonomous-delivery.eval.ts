@@ -4,12 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  createHostService,
-  createMockWorkerAdapters,
-  evaluateReworkFeedback,
-  type HostService,
-} from "@zimo/host";
-import {
   EvalReportSchema,
   SCHEMA_VERSION,
   ZimoRpcError,
@@ -19,7 +13,6 @@ import {
 import {
   SuperagentRunner,
   createScriptedRunnerStreamFn,
-  type HostRpcClient,
 } from "@zimo/runner";
 import {
   checkWorkspaceWhitelist,
@@ -45,55 +38,34 @@ afterEach(async () => {
   }
 });
 
-function makeHostRpcBridge(host: HostService): HostRpcClient {
-  return {
-    privilegedCli: false,
-    onEvent: (listener) => host.onEvent(listener),
-    hostInfo: () => host.hostInfo({ schemaVersion: SCHEMA_VERSION }),
-    listWorkers: (p) => host.listWorkers({ ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    createTask: (p) => host.createTask({ ...p, schemaVersion: SCHEMA_VERSION }),
-    requestApproval: (p) =>
-      host.requestApproval({ ...p, schemaVersion: SCHEMA_VERSION }),
-    decideApproval: () => {
-      throw new Error("decide_approval is CLI-only");
-    },
-    dispatchTask: (p) => host.dispatchTask({ ...p, schemaVersion: SCHEMA_VERSION }),
-    queryTask: (p) => host.queryTask({ ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    messageWorker: (p) =>
-      host.messageWorker({ ...p, schemaVersion: SCHEMA_VERSION }),
-    cancelTask: (p) => host.cancelTask({ ...p, schemaVersion: SCHEMA_VERSION }),
-    readResult: (p) => host.readResult({ ...p, schemaVersion: SCHEMA_VERSION }),
-    completeTask: (p) => host.completeTask({ ...p, schemaVersion: SCHEMA_VERSION }),
-    recoveryStatus: () => host.recoveryStatus({ schemaVersion: SCHEMA_VERSION }),
-    worktreeManage: (p) => host.worktreeManage({ ...p, schemaVersion: SCHEMA_VERSION }),
-    mergeAuthorize: (p) =>
-      host.invoke("merge_authorize", { ...p, schemaVersion: SCHEMA_VERSION }),
-    mergeManage: (p) =>
-      host.invoke("merge_manage", { ...p, schemaVersion: SCHEMA_VERSION }),
-    memorySearch: (p) =>
-      host.invoke("memory_search", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    memoryRead: (p) =>
-      host.invoke("memory_read", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    memoryGetBrief: (p) =>
-      host.invoke("memory_get_brief", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    memoryUpsertNote: (p) =>
-      host.invoke("memory_upsert_note", { ...p, schemaVersion: SCHEMA_VERSION }),
-    memoryProfile: (p) =>
-      host.invoke("memory_profile", { ...p, schemaVersion: SCHEMA_VERSION }),
-    memoryQuerySql: (p) =>
-      host.invoke("memory_query_sql", { ...p, schemaVersion: SCHEMA_VERSION }),
-    memoryBackfill: (p) =>
-      host.invoke("memory_backfill", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    memoryStats: (p) =>
-      host.invoke("memory_stats", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    usageSummary: (p) =>
-      host.usageSummary({ ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    waitForDispatch: async dispatchId => {
-      await host.waitForAllActive();
-      return host.readResult({ schemaVersion: SCHEMA_VERSION, dispatchId });
-    },
-    close: async () => {},
-  };
+function evaluateReworkFeedback(input: {
+  feedbackDispatchId: string | null;
+  latestDispatchId: string | null;
+  latestDispatchStatus?: string | null;
+  taskStatus: string | null;
+  expectedOwnerConversationId?: string | null;
+  currentOwnerConversationId?: string | null;
+}) {
+  if (
+    input.expectedOwnerConversationId &&
+    input.currentOwnerConversationId &&
+    input.expectedOwnerConversationId !== input.currentOwnerConversationId
+  ) {
+    return { stale: true, reason: "owner_changed" as const };
+  }
+  const taskStatus = input.taskStatus?.toUpperCase() ?? null;
+  if (taskStatus === "CANCELLED") return { stale: true, reason: "task_cancelled" as const };
+  if (taskStatus === "DONE") return { stale: true, reason: "task_done" as const };
+  if (
+    input.feedbackDispatchId &&
+    input.latestDispatchId &&
+    input.feedbackDispatchId !== input.latestDispatchId
+  ) {
+    const latestStatus = input.latestDispatchStatus?.toUpperCase() ?? null;
+    if (latestStatus === "SUCCEEDED") return { stale: true, reason: "already_fixed" as const };
+    return { stale: true, reason: "superseded_dispatch" as const };
+  }
+  return { stale: false, reason: null };
 }
 
 function makeTempZimoHome(prefix: string): string {
@@ -104,21 +76,12 @@ function makeTempZimoHome(prefix: string): string {
 
 async function deliveryHost(zimoHome: string, workspace: string,
   handler: (req: FixtureRequest) => Promise<Partial<WorkerExecutionResult>> = async () => ({ outputText: "Done" })) {
-  if (process.env.ZIMO_RUST_HOST) {
-    const peer = await nativeWorker(zimoHome, workspace, async (worker, req) => {
-      expect(worker).toBe("codex");
-      return handler(req);
-    });
-    cleanups.push(peer.close);
-    return { host: peer.client, admin: peer.admin };
-  }
-  const admin = createHostService({ zimoHome, allowedWorkspaces: [workspace],
-    adapters: createMockWorkerAdapters({ codex: { handler } }) });
-  cleanups.push(() => admin.close());
-  return { host: makeHostRpcBridge(admin), admin: {
-    decideApproval: (p: Parameters<HostRpcClient["decideApproval"]>[0]) =>
-      admin.decideApproval({ ...p, schemaVersion: SCHEMA_VERSION }),
-  } };
+  const peer = await nativeWorker(zimoHome, workspace, async (worker, req) => {
+    expect(worker).toBe("codex");
+    return handler(req);
+  });
+  cleanups.push(peer.close);
+  return { host: peer.client, admin: peer.admin };
 }
 
 describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback guard, and scorecard", () => {
@@ -386,11 +349,9 @@ describe("P0-E & P0-F: autonomous delivery, independent grading, stale-feedback 
       claimedPassed: true,
     });
     expect(grade2.passed).toBe(true);
-    if (process.env.ZIMO_RUST_HOST) {
-      expect(verification[0]).toMatchObject({ gitChecked: true, baselineDeltaFiles: [] });
-      expect(verification[1]).toMatchObject({ preExistingFiles: expect.arrayContaining(["src/strings.ts"]),
-        baselineDeltaFiles: ["src/strings.ts"] });
-    }
+    expect(verification[0]).toMatchObject({ gitChecked: true, baselineDeltaFiles: [] });
+    expect(verification[1]).toMatchObject({ preExistingFiles: expect.arrayContaining(["src/strings.ts"]),
+      baselineDeltaFiles: ["src/strings.ts"] });
     expect(grade2.spoofedClaimDetected).toBe(false);
 
     const completed = await host.completeTask({

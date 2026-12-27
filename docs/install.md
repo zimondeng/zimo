@@ -43,4 +43,6 @@ git tag v0.2.0
 git push origin main --tags
 ```
 
-推送 `v*` tag 后，`.github/workflows/release.yml` 会自动验证、构建多平台自包含产物，并发布包含 `latest.json` 与 `SHA256SUMS.txt` 的 GitHub Release。
+推送 `v*` tag 后，`.github/workflows/release.yml` 会在四个平台（`win32-x64`、`darwin-arm64`、`darwin-x64`、`linux-x64`）上运行 `clippy`、`cargo test --locked`、TS 校验与全量离线测试，并构建内置纯 Rust Host（无 TS 回退）的自包含产物，发布包含 `latest.json` 与 `SHA256SUMS.txt` 的 GitHub Release。
+
+自 `v0.2.0` 起，Zimo 仅包含原生 Rust Host（`packages/host-rust`），`ZIMO_RUST_HOST=ts` 已被移除；安装器校验 `manifest.json` 中 `runtime/zimo-host(.exe)` 的大小与 SHA-256，校验失败时直接拒绝启动。

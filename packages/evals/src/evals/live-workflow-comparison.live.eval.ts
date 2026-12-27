@@ -2,12 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import {
-  createDefaultWorkerAdapters,
-  createHostService,
-} from "@zimo/host";
-import { SCHEMA_VERSION, type WorkflowComparisonEntry } from "@zimo/protocol";
-import { SuperagentRunner, isLocalBaseUrl, loadZimoConfig, type HostRpcClient } from "@zimo/runner";
+import { type WorkflowComparisonEntry } from "@zimo/protocol";
+import { HostClient, SuperagentRunner, isLocalBaseUrl, loadZimoConfig } from "@zimo/runner";
 import { checkWorkspaceWhitelist, snapshotWorkspaceHashes } from "../harness/fixture-grader.js";
 import {
   createIsolatedFixtureCopy,
@@ -43,51 +39,19 @@ describe("P0-F Live: single-agent baseline vs Zimo benchmark", () => {
       const fixture = createIsolatedFixtureCopy({ initGit: true });
       const zimoHome = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-bench-"));
       const loadedConfig = loadZimoConfig({ env: process.env });
-      const host = createHostService({
+      const host = new HostClient({
         zimoHome,
         allowedWorkspaces: [fixture.workspaceDir],
-        adapters: createDefaultWorkerAdapters({
-          zimoHome,
-          config: loadedConfig.config,
-          env: process.env,
-        }),
+        env: process.env,
       });
-      const bridge: HostRpcClient = {
-        privilegedCli: false,
-        onEvent: (l) => host.onEvent(l),
-        hostInfo: () => host.hostInfo({ schemaVersion: SCHEMA_VERSION }),
-        listWorkers: (p) => host.listWorkers({ ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-        createTask: (p) => host.createTask({ ...p, schemaVersion: SCHEMA_VERSION }),
-        requestApproval: (p) => host.requestApproval({ ...p, schemaVersion: SCHEMA_VERSION }),
-        decideApproval: () => {
-          throw new Error("decide_approval is CLI-only");
-        },
-        dispatchTask: (p) => host.dispatchTask({ ...p, schemaVersion: SCHEMA_VERSION }),
-        queryTask: (p) => host.queryTask({ ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-        messageWorker: (p) => host.messageWorker({ ...p, schemaVersion: SCHEMA_VERSION }),
-        cancelTask: (p) => host.cancelTask({ ...p, schemaVersion: SCHEMA_VERSION }),
-        readResult: (p) => host.readResult({ ...p, schemaVersion: SCHEMA_VERSION }),
-        completeTask: (p) => host.completeTask({ ...p, schemaVersion: SCHEMA_VERSION }),
-        recoveryStatus: () => host.recoveryStatus({ schemaVersion: SCHEMA_VERSION }),
-        worktreeManage: (p) => host.worktreeManage({ ...p, schemaVersion: SCHEMA_VERSION }),
-        memorySearch: (p) => host.invoke("memory_search", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-        memoryRead: (p) => host.invoke("memory_read", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-        memoryGetBrief: (p) => host.invoke("memory_get_brief", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-        memoryUpsertNote: (p) => host.invoke("memory_upsert_note", { ...p, schemaVersion: SCHEMA_VERSION }),
-        memoryProfile: (p) => host.invoke("memory_profile", { ...p, schemaVersion: SCHEMA_VERSION }),
-        memoryQuerySql: (p) => host.invoke("memory_query_sql", { ...p, schemaVersion: SCHEMA_VERSION }),
-        memoryBackfill: (p) => host.invoke("memory_backfill", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-        memoryStats: (p) => host.invoke("memory_stats", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-        mergeAuthorize: (p) => host.invoke("merge_authorize", { ...p, schemaVersion: SCHEMA_VERSION }),
-        mergeManage: (p) => host.invoke("merge_manage", { ...p, schemaVersion: SCHEMA_VERSION }),
-        usageSummary: (p) => host.usageSummary({ ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-        waitForDispatch: async () => {
-          throw new Error("waitForDispatch unused");
-        },
-        close: async () => {},
-      };
+      const admin = new HostClient({
+        zimoHome,
+        allowedWorkspaces: [fixture.workspaceDir],
+        env: process.env,
+        privilegedCli: true,
+      });
       const runner = new SuperagentRunner({
-        hostClient: bridge,
+        hostClient: host,
         workspace: fixture.workspaceDir,
         zimoHome,
         dbPath: path.join(zimoHome, "runner.sqlite"),
@@ -111,20 +75,21 @@ describe("P0-F Live: single-agent baseline vs Zimo benchmark", () => {
         const decided = new Set<string>();
         const deadline = Date.now() + 300_000;
         while (Date.now() < deadline) {
-          for (const t of host.db.listTasks({ limit: 50 })) {
-            for (const apr of host.db.listApprovalsByTask(t.taskId)) {
+          const tasks = (await host.queryTask({ limit: 50 })).tasks ?? [];
+          const details = await Promise.all(tasks.map((t) => host.queryTask({ taskId: t.taskId })));
+          for (const d of details) {
+            for (const apr of d.approvals) {
               if (apr.status === "PENDING" && !decided.has(apr.approvalId) && approvalCount < 3) {
                 decided.add(apr.approvalId);
                 approvalCount += 1;
-                await host.decideApproval({
-                  schemaVersion: SCHEMA_VERSION,
+                await admin.decideApproval({
                   approvalId: apr.approvalId,
                   decision: "APPROVED",
                   decidedBy: "cli-user",
                 });
                 await runner.handleApprovalDecision({
                   approvalId: apr.approvalId,
-                  taskId: t.taskId,
+                  taskId: d.task!.taskId,
                   planVersion: apr.planVersion,
                   decision: "APPROVED",
                   autoContinue: true,
@@ -132,16 +97,14 @@ describe("P0-F Live: single-agent baseline vs Zimo benchmark", () => {
               }
             }
           }
-          await host.waitForAllActive();
           await runner.waitForAutoContinue(convA);
-          const done = host.db
-            .listTasks({ limit: 50 })
-            .some((t) =>
-              host.db
-                .listExecutionsByTask(t.taskId)
-                .some((e) => e.mode === "workspace-write" && e.status === "SUCCEEDED"),
-            );
-          if (done && host.db.listInFlightExecutions().length === 0) break;
+          const done = details.some((d) =>
+            d.executions.some((e) => e.mode === "workspace-write" && e.status === "SUCCEEDED"),
+          );
+          const inFlight = details.some((d) =>
+            d.executions.some((e) => e.status === "RUNNING" || e.status === "QUEUED"),
+          );
+          if (done && !inFlight) break;
           await new Promise((r) => setTimeout(r, 1_000));
         }
 
@@ -152,13 +115,11 @@ describe("P0-F Live: single-agent baseline vs Zimo benchmark", () => {
           before,
           bugfixTemplate.allowedPaths,
         );
-        const writeTask = host.db
-          .listTasks({ limit: 50 })
-          .find((t) =>
-            host.db
-              .listExecutionsByTask(t.taskId)
-              .some((e) => e.mode === "workspace-write"),
-          );
+        const listed = (await host.queryTask({ limit: 50 })).tasks ?? [];
+        const allDetails = await Promise.all(listed.map((t) => host.queryTask({ taskId: t.taskId })));
+        const writeTask = allDetails.find((d) =>
+          d.executions.some((e) => e.mode === "workspace-write"),
+        )?.task;
         const tracePath = writeTask
           ? path.join(zimoHome, "logs", writeTask.runId, "trace.jsonl")
           : null;
@@ -221,7 +182,7 @@ describe("P0-F Live: single-agent baseline vs Zimo benchmark", () => {
         expect(grade.passed && whitelist.passed).toBe(true);
       } finally {
         runner.close();
-        await host.close();
+        await Promise.all([host.close(), admin.close()]);
         fixture.cleanup();
         safeRemoveTempDir(zimoHome);
       }

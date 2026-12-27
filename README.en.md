@@ -40,13 +40,13 @@ When a task requires approval, it pauses until you approve or reject it. These r
 
 ## Run from source
 
-Use Node.js 24+ and pnpm 9. To delegate work, install and authenticate at least one local agent (`agy`, `codex`, `claude`, or `grok`).
+Use Node.js 24+, pnpm 8.15.9, and Rust 1.101+ (to build the native Host binary). To delegate work, install and authenticate at least one local agent (`agy`, `codex`, `claude`, or `grok`).
 
 Run these commands in an interactive terminal at the root of the Zimo repository. The setup wizard asks for a coordinator model and credentials. For a first run, keep this repository as the default workspace.
 
 ```sh
 pnpm install
-pnpm build
+pnpm build:rust
 pnpm zimo init
 pnpm zimo
 ```
@@ -64,7 +64,7 @@ Use `/tasks` to track progress, `/inbox` to check notifications, and `/usage` to
 | Directory | Responsibility |
 | --- | --- |
 | [packages/runner](packages/runner) | Runs the terminal UI, manages sessions, and calls the coordinator model. |
-| [packages/host](packages/host) | Schedules local agents, enforces workspace and approval rules, and stores task state in SQLite. |
+| [packages/host-rust](packages/host-rust) | Native Rust Host control plane: schedules local agents, enforces workspace and approval rules, and stores task state and memory in SQLite. |
 | [packages/protocol](packages/protocol) | Defines RPC messages, configuration schemas, and agent interfaces for Runner and Host. |
 | [packages/evals](packages/evals) | Runs evaluation scenarios and records traces and results. |
 

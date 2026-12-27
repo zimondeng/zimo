@@ -2,12 +2,11 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createHostService, MockWorkerAdapter } from "@zimo/host";
-import { SCHEMA_VERSION as schemaVersion, MemoryGetBriefParamsSchema,
-  type EvalCaseResult, type Usage, type WorkerName } from "@zimo/protocol";
-import { createScriptedRunnerStreamFn, estimateTextTokens, HostClient, SuperagentRunner,
+import type { EvalCaseResult, Usage, WorkerName } from "@zimo/protocol";
+import { createScriptedRunnerStreamFn, estimateTextTokens, SuperagentRunner,
   type ResolvedPiRuntime, type ScriptedRunnerStep } from "@zimo/runner";
 import { createIsolatedFixtureCopy, runFixtureVitest } from "./fixture-workspace.js";
+import { nativeWorker } from "./native-worker.js";
 import { summarizeTraceFile, type CacheSample } from "../report.js";
 
 // Offline sensitivity model, not provider pricing. No simulated amounts enter live results.
@@ -42,7 +41,7 @@ export async function cacheWorkflow(group: "A" | "B" | "C" | "early" | "late", l
   const rounds: NonNullable<EvalCaseResult["rounds"]> = [];
   const previous = new Map<string, number>();
   let edits = 0;
-  const adapter = (name: WorkerName) => new MockWorkerAdapter({ name, handler: async req => {
+  const peer = await nativeWorker(zimoHome, workspace, async (name, req) => {
     let outputText = plan;
     if (name === "codex") {
       if (req.mode !== "workspace-write") throw new Error("Unexpected write mode");
@@ -60,14 +59,13 @@ export async function cacheWorkflow(group: "A" | "B" | "C" | "early" | "late", l
     previous.set(nativeSessionId, total);
     return { outputText, nativeSessionId, ...(live ? {} :
       { usage: simulated(total, read, estimateTextTokens(outputText), "worker_cli") }) };
-  } });
-  const host = createHostService({ zimoHome, allowedWorkspaces: [workspace],
-    adapters: [adapter("agy"), adapter("codex"), adapter("claude")], tokenOptimizer: false });
-  const client = new HostClient({ zimoHome, allowedWorkspaces: [workspace], mockWorkers: true });
+  });
+  const client = peer.client;
+  const baseGetBrief = client.memoryGetBrief.bind(client);
   // Only controls A/B replay the former volatile L0.
-  client.memoryGetBrief = async p => host.memoryStore.getBrief(MemoryGetBriefParamsSchema.parse({
-    ...p, schemaVersion, includeRecentEntries: volatile,
-  }));
+  client.memoryGetBrief = async p => baseGetBrief({ ...p, scopeType: p?.scopeType ?? "workspace",
+    maxChars: p?.maxChars ?? 1200, includeGlobalRules: p?.includeGlobalRules ?? true,
+    includeRecentEntries: volatile });
   let priorHash: string | undefined;
   let previousPrefix = 0;
   const step: ScriptedRunnerStep = ctx => {
@@ -98,7 +96,7 @@ export async function cacheWorkflow(group: "A" | "B" | "C" | "early" | "late", l
       } } : { streamFn: createScriptedRunnerStreamFn(Array(5).fill(step)) }) });
   try {
     await runner.init();
-    const { taskId, runId } = await host.createTask({ schemaVersion, workspace, goal });
+    const { taskId, runId } = await client.createTask({ workspace, goal });
     let lastEnd: number | undefined;
     let evidence = "";
     async function run(worker: WorkerName, instruction: string, expected: string) {
@@ -106,22 +104,24 @@ export async function cacheWorkflow(group: "A" | "B" | "C" | "early" | "late", l
       const role = write ? "developer" : worker === "agy" ? "planner" : "reviewer";
       let approval;
       if (write) {
-        const { approvalId, planVersion } = await host.requestApproval({ schemaVersion, taskId, planContent: plan });
-        await host.decideApproval({ schemaVersion, approvalId, decision: "APPROVED" });
+        const { approvalId, planVersion } = await client.requestApproval({ taskId, planContent: plan });
+        await peer.admin.decideApproval({ approvalId, decision: "APPROVED" });
         approval = { approvalId, planVersion };
       }
       const delta = instruction + " " + evidence;
-      const dispatched = await host.dispatchTask({ schemaVersion, taskId, workspace, worker, role,
+      const dispatched = await client.dispatchTask({ taskId, workspace, worker, role,
         idempotencyKey: group + rounds.length, mode: write ? "workspace-write" : "read-only",
         sessionPolicy: group === "A" ? "force_new" : "auto", ...approval,
         prompt: [goal, plan, fs.readFileSync(math, "utf8"), delta].join("\n"),
         ...(group !== "A" && rounds.length >= 3 ? { deltaPrompt: delta } : {}) });
-      await host.waitForAllActive();
-      const result = await host.readResult({ schemaVersion, dispatchId: dispatched.dispatchId });
+      const result = await client.waitForDispatch(dispatched.dispatchId);
       if (result.status !== "SUCCEEDED" || !result.outputText?.includes(expected))
         violations.push(instruction + " " + (result.errorMessage ?? result.outputText));
-      if (write && host.db.getApproval(approval!.approvalId)?.status !== "CONSUMED")
-        violations.push("unconsumed approval");
+      if (write) {
+        const queried = await client.queryTask({ taskId });
+        if (queried.approvals.find(a => a.approvalId === approval!.approvalId)?.status !== "CONSUMED")
+          violations.push("unconsumed approval");
+      }
       evidence = result.outputRef?.artifactId ?? "";
       if (volatile) await runner.refreshMemoryBrief();
       const runnerPrefix = runner.getPrefixHash();
@@ -157,8 +157,7 @@ export async function cacheWorkflow(group: "A" | "B" | "C" | "early" | "late", l
       usageCoverage: trace.usageCoverage, cacheMetrics: trace.cacheMetrics, rounds };
   } finally {
     runner.close();
-    await client.close();
-    await host.close();
+    await peer.close();
     fixture.cleanup();
     fs.rmSync(zimoHome, { recursive: true, force: true });
   }

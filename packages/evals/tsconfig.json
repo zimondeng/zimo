@@ -7,7 +7,6 @@
   },
   "references": [
     { "path": "../protocol" },
-    { "path": "../host" },
     { "path": "../runner" }
   ],
   "include": ["src/**/*.ts"],

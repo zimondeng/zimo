@@ -1,9 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveClaudeCodeAcpBinary, resolveCodexAcpBinary } from "./worker-binaries.js";
 import {
   DEFAULT_DISPATCH_TIMEOUT_MS,
   EventNotificationSchema,
@@ -206,18 +206,21 @@ export function isHarmlessHostStderrLine(line: string): boolean {
   );
 }
 
+function rustHostBinaryName(): string {
+  return process.platform === "win32" ? "zimo-host.exe" : "zimo-host";
+}
+
 function bundledPaths() {
   const app = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
   return {
     app,
     manifestPath: path.join(app, "../manifest.json"),
     pkgPath: path.join(app, "package.json"),
-    binary: path.join(app, "../runtime/zimo-host.exe"),
+    binary: path.join(app, "../runtime", rustHostBinaryName()),
   };
 }
 
 function hasBundledRustHost(): boolean {
-  if (`${process.platform}-${process.arch}` !== "win32-x64") return false;
   const { manifestPath, binary } = bundledPaths();
   try {
     fs.lstatSync(binary);
@@ -232,47 +235,41 @@ function hasBundledRustHost(): boolean {
   }
 }
 
-function bundledHost(): string | undefined {
-  try {
-    const target = `${process.platform}-${process.arch}`;
-    if (target !== "win32-x64") throw new Error("unsupported platform");
-    const { manifestPath, pkgPath, binary } = bundledPaths();
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-    const host = manifest.rustHost;
-    if (manifest.schemaVersion !== 1 || manifest.target !== target || manifest.version !== pkg.version ||
-        !host || typeof host.size !== "number" || typeof host.sha256 !== "string" ||
-        !fs.lstatSync(binary).isFile() || fs.statSync(binary).size !== host.size ||
-        createHash("sha256").update(fs.readFileSync(binary)).digest("hex") !== host.sha256.toLowerCase()) {
-      throw new Error("bundle integrity check failed");
-    }
-    return binary;
-  } catch {
-    process.stderr.write("[zimo] Bundled Rust Host unavailable or failed verification. Using TypeScript Host.\n");
-    return undefined;
+function bundledHost(): string {
+  const target = `${process.platform}-${process.arch}`;
+  const { manifestPath, pkgPath, binary } = bundledPaths();
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+  const host = manifest.rustHost;
+  if (
+    manifest.schemaVersion !== 1 ||
+    manifest.target !== target ||
+    manifest.version !== pkg.version ||
+    !host ||
+    typeof host.size !== "number" ||
+    typeof host.sha256 !== "string" ||
+    !fs.lstatSync(binary).isFile() ||
+    fs.statSync(binary).size !== host.size ||
+    createHash("sha256").update(fs.readFileSync(binary)).digest("hex") !== host.sha256.toLowerCase()
+  ) {
+    throw new Error("Bundled Rust Host failed integrity verification");
   }
+  return binary;
 }
 
-export function resolveDefaultHostScriptPath(): string {
-  try {
-    const req = createRequire(import.meta.url);
-    const pkgJsonPath = req.resolve("@zimo/host/package.json");
-    const installedHostBin = path.resolve(
-      path.dirname(pkgJsonPath),
-      "dist/bin/zimo-host.js",
-    );
-    if (fs.existsSync(installedHostBin)) {
-      return installedHostBin;
-    }
-  } catch {
-    // Fall back to monorepo relative lookup when running from source/workspace.
+export function resolveDefaultRustHostPath(): string {
+  if (hasBundledRustHost()) {
+    return bundledPaths().binary;
   }
-
+  const binaryName = rustHostBinaryName();
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
-    path.resolve(currentDir, "../../../host/dist/bin/zimo-host.js"),
-    path.resolve(currentDir, "../../../../packages/host/dist/bin/zimo-host.js"),
-    path.resolve(process.cwd(), "packages/host/dist/bin/zimo-host.js"),
+    path.resolve(currentDir, "../../../host-rust/target/release", binaryName),
+    path.resolve(currentDir, "../../../host-rust/target/debug", binaryName),
+    path.resolve(currentDir, "../../../../packages/host-rust/target/release", binaryName),
+    path.resolve(currentDir, "../../../../packages/host-rust/target/debug", binaryName),
+    path.resolve(process.cwd(), "packages/host-rust/target/release", binaryName),
+    path.resolve(process.cwd(), "packages/host-rust/target/debug", binaryName),
   ];
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
@@ -280,6 +277,32 @@ export function resolveDefaultHostScriptPath(): string {
     }
   }
   return candidates[0]!;
+}
+
+function resolveRustHostBinary(env: NodeJS.ProcessEnv): string {
+  const requested = env["ZIMO_RUST_HOST"]?.trim();
+  if (requested?.toLowerCase() === "ts") {
+    throw new Error("TypeScript Host has been removed; Zimo runs exclusively on the Rust Host");
+  }
+  if (requested === "bundled") {
+    return bundledHost();
+  }
+  if (requested) {
+    if (!path.isAbsolute(requested)) {
+      throw new Error("ZIMO_RUST_HOST requires an absolute executable path");
+    }
+    return requested;
+  }
+  if (hasBundledRustHost()) {
+    return bundledHost();
+  }
+  const resolved = resolveDefaultRustHostPath();
+  if (!fs.existsSync(resolved)) {
+    throw new Error(
+      `Rust Host binary not found (${resolved}). Run \`pnpm build:rust\` or install a bundled Zimo release.`,
+    );
+  }
+  return resolved;
 }
 
 export class HostClient implements HostRpcClient {
@@ -318,29 +341,20 @@ export class HostClient implements HostRpcClient {
       env["ZIMO_HOME"] = this.options.zimoHome;
     }
     const hasExplicitHost = this.options.hostCommand !== undefined || this.options.hostArgs !== undefined;
-    const requested = hasExplicitHost ? undefined : env["ZIMO_RUST_HOST"]?.trim();
-    const native = hasExplicitHost || requested?.toLowerCase() === "ts"
-      ? undefined
-      : requested === "bundled"
-        ? bundledHost()
-        : requested
-          ? requested
-          : hasBundledRustHost()
-            ? bundledHost()
-            : undefined;
-    if (native && !path.isAbsolute(native)) {
-      throw new Error("ZIMO_RUST_HOST requires an absolute executable path");
-    }
+    const native = hasExplicitHost ? undefined : resolveRustHostBinary(env);
     if (native && !this.options.mockWorkers) {
-      const binaries: typeof import("@zimo/host/worker-binaries") = createRequire(import.meta.url)("@zimo/host/worker-binaries");
-      env["ZIMO_ACP_CODEX"] = binaries.resolveCodexAcpBinary()?.resolvedPath;
-      env["ZIMO_ACP_CLAUDE"] = binaries.resolveClaudeCodeAcpBinary()?.resolvedPath;
+      const codex = resolveCodexAcpBinary()?.resolvedPath;
+      const claude = resolveClaudeCodeAcpBinary()?.resolvedPath;
+      if (codex) env["ZIMO_ACP_CODEX"] = codex;
+      else delete env["ZIMO_ACP_CODEX"];
+      if (claude) env["ZIMO_ACP_CLAUDE"] = claude;
+      else delete env["ZIMO_ACP_CLAUDE"];
       env["ZIMO_NODE_EXECUTABLE"] = process.execPath;
     }
-    const command = this.options.hostCommand ?? (native || process.execPath);
+    const command = this.options.hostCommand ?? native!;
     const args = this.options.hostArgs
       ? [...this.options.hostArgs]
-      : this.buildDefaultHostArgs(Boolean(native));
+      : this.buildDefaultHostArgs();
 
     const child = spawn(command, args, {
       stdio: ["pipe", "pipe", "pipe"],
@@ -832,8 +846,8 @@ export class HostClient implements HostRpcClient {
     this.child = null;
   }
 
-  private buildDefaultHostArgs(native: boolean): string[] {
-    const args: string[] = native ? [] : [resolveDefaultHostScriptPath()];
+  private buildDefaultHostArgs(): string[] {
+    const args: string[] = [];
     if (this.options.zimoHome) {
       args.push("--zimo-home", this.options.zimoHome);
     }

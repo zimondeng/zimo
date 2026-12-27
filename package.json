@@ -1,6 +1,6 @@
 {
   "name": "zimo",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -11,7 +11,7 @@
     "build:rust": "pnpm build && cargo build --locked --release --manifest-path packages/host-rust/Cargo.toml",
     "test:rust": "pnpm build && cargo test --locked --manifest-path packages/host-rust/Cargo.toml",
     "typecheck": "tsc -b && pnpm -r --if-present run typecheck",
-    "test": "pnpm -r --filter \"./packages/protocol\" --filter \"./packages/host\" --filter \"./packages/runner\" --filter \"./fixtures/sample-ts-repo\" --if-present run test",
+    "test": "pnpm -r --filter \"./packages/protocol\" --filter \"./packages/runner\" --filter \"./fixtures/sample-ts-repo\" --if-present run test",
     "evals": "pnpm --filter @zimo/evals run evals",
     "evals:live": "pnpm --filter @zimo/evals run evals:live",
     "zimo": "node packages/runner/dist/bin/zimo.js",

@@ -40,19 +40,18 @@ Zimo 让你在同一段对话里推进整件事。它根据任务和本机可用
 
 ## 从源码开始
 
-准备 Node.js 24+ 和 pnpm 8.15.9。要委派任务，请至少安装并登录一个本地助手（`agy`、`codex`、`claude` 或 `grok`）。
+准备 Node.js 24+、pnpm 8.15.9 和 Rust 1.101+ 工具链（用于构建内置原生 Host）。要委派任务，请至少安装并登录一个本地助手（`agy`、`codex`、`claude` 或 `grok`）。
 
 在 Zimo 仓库根目录打开交互式终端，运行以下命令。初始化时按向导配置协调模型和凭据，首次试用可保留当前仓库作为默认工作区。
 
 ```sh
 pnpm install
-pnpm build
+pnpm build:rust
 pnpm zimo init
 pnpm zimo
 ```
 
-[安装与更新](docs/install.md)。
-当前锁文件与工作区依赖不一致，安装时可能会更新 `pnpm-lock.yaml`。另见[安装与更新](docs/install.md)。
+参见[安装与更新](docs/install.md)。
 
 进入会话后，输入 `/workers` 查看可用助手。第一次可以试试这个只读任务。
 
@@ -79,7 +78,7 @@ pnpm zimo
 | 目录 | 职责 |
 | --- | --- |
 | [packages/runner](packages/runner) | 提供终端界面，管理会话，调用协调模型。 |
-| [packages/host](packages/host) | 调度本地助手，检查工作区和审批权限，用 SQLite 保存任务状态。 |
+| [packages/host-rust](packages/host-rust) | 原生 Rust Host 控制面：调度本地助手，检查工作区和审批权限，用 SQLite 保存任务状态与记忆。 |
 | [packages/protocol](packages/protocol) | 定义 Runner 与 Host 之间的 RPC 消息、配置和助手接口。 |
 | [packages/evals](packages/evals) | 运行评测场景，记录执行过程和结果。 |
 

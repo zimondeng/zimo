@@ -1,3 +1,5 @@
+> 2026-12-27 更新（`v0.2.0`）：自 `v0.2.0` 起 Zimo 已完成向纯 Rust Host（`packages/host-rust`）迁移并移除 `packages/host`（TS Host）与 `ZIMO_RUST_HOST=ts` 回退。下述历史阶段与调研保留供追溯。
+
 # Zimo 开源项目复用指南
 
 2026-12-26 · 20 个 GitHub 开源项目 · 面向本地 Windows、TypeScript、SQLite 和现有 CLI Worker
@@ -21,24 +23,24 @@
 
 - **借鉴恢复规则**　[OpenAI Symphony 规范](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/SPEC.md)（Apache-2.0）优先看 §7.4、§8.5、§14.3 和 §17，再对照[调度器实现](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/orchestrator.ex#L259)。每次派发前核对已认领、运行中和停滞的任务。其调度状态主要在内存中，Zimo 可继续用 SQLite 记录执行尝试和审批。
 - **借鉴派发语义**　[Orca Orchestration](https://github.com/stablyai/orca/blob/bd660f6dbbea5496744eafdd467f0a9f5b83e60b/docs/site/content/docs/cli/orchestration.mdx#L12-L39)（MIT）将一次执行尝试与任务分开，并设置需要决策才能解除的阻塞。该文档仍标记实验性，依赖运行中的 Orca，旧的 `orchestration run` 和 `run-stop` 已无执行效果。现阶段保留 Zimo Host 作为唯一派发方。
-- **恢复核查**　[`recovery.ts`](../packages/host/src/control/recovery.ts) 按状态查询全部 UNKNOWN 执行、待审批与已批准未消费的方案、取消与阻塞任务。即使之后又创建了 500 多个任务，旧记录仍应出现在恢复报告里。核查只读，禁止盲目重派写入或消费审批。
+- **恢复核查**　[`recovery.rs`](../packages/host-rust/src/recovery.rs) 按状态查询全部 UNKNOWN 执行、待审批与已批准未消费的方案、取消与阻塞任务。即使之后又创建了 500 多个任务，旧记录仍应出现在恢复报告里。核查只读，禁止盲目重派写入或消费审批。
 
 ## 4. Worker 执行
 
 - **继续使用**　[ACP TypeScript SDK](https://github.com/agentclientprotocol/typescript-sdk/blob/4a422ff6d0c37c32529f07176755c00d44fe23cc/src/examples/client.ts)（Apache-2.0）处理协议通信。[ACP Registry](https://github.com/agentclientprotocol/registry/blob/main/FORMAT.md)（Apache-2.0）可提供分发方式和平台清单，实际可用性仍由本机探测与握手确认。
-- **对照实现**　[acpx 的会话管理](https://github.com/openclaw/acpx/blob/8abf89b66e757bc1f7a89cfbbaed7e31c57d0a1b/src/session/execution/session-management.ts)（MIT）区分本地记录、ACP 会话和 Agent 原生会话，并依据能力选择恢复或加载。Zimo 的 [`acp-client.ts`](../packages/host/src/adapters/acp-client.ts) 已有相关逻辑，可直接对照失败分支，无需为每次调用多启动一层 CLI。
+- **对照实现**　[acpx 的会话管理](https://github.com/openclaw/acpx/blob/8abf89b66e757bc1f7a89cfbbaed7e31c57d0a1b/src/session/execution/session-management.ts)（MIT）区分本地记录、ACP 会话和 Agent 原生会话，并依据能力选择恢复或加载。Zimo 的 [`acp.rs`](../packages/host-rust/src/acp.rs) 已有相关逻辑，可直接对照失败分支，无需为每次调用多启动一层 CLI。
 - **验收**　原会话失效时保留失败原因。仅在确认没有重复写入风险且授权有效时才重新派发。工作区或模型不兼容时不复用旧会话。
 
 ## 5. 记忆与上下文
 
 - **借鉴检索方法**　[Lossless Claw](https://github.com/Martian-Engineering/lossless-claw/blob/c67cc08daf961535a9aa54d5bfa754377ac0e880/src/retrieval.ts#L119-L147)（MIT）允许沿摘要引用找回原文，[展开策略](https://github.com/Martian-Engineering/lossless-claw/blob/c67cc08daf961535a9aa54d5bfa754377ac0e880/src/expansion-policy.ts)约束检索深度和 Token 用量。它是 OpenClaw 插件，直接安装进 Zimo 的可行性未验证。
-- **现有实现与建议**　沿用现有 SQLite、FTS5、[`memory-store.ts`](../packages/host/src/memory/memory-store.ts) 和 [`compaction.ts`](../packages/runner/src/superagent/compaction.ts)。优先给摘要保留关键决策对应的原文 ID 和适用范围，交接只带必要引用。先测简单引用能否解决遗漏，再决定是否需要多层摘要图。
+- **现有实现与建议**　沿用现有 SQLite、FTS5、[`memory.rs`](../packages/host-rust/src/memory.rs) 和 [`compaction.ts`](../packages/runner/src/superagent/compaction.ts)。优先给摘要保留关键决策对应的原文 ID 和适用范围，交接只带必要引用。先测简单引用能否解决遗漏，再决定是否需要多层摘要图。
 - **验收**　多次压缩后能找回原始约束、审批版本和失败证据。使用相同任务比较找回率、实际输入 Token、延迟与成功率。
 
 ## 6. 产物管理
 
 - **借鉴测试**　[Plannotator Artifact Server](https://github.com/plannotator/artifact-server/blob/d7ba3ba7d893c4067d03de07ab4c4ae218e0b2d6/tests/conformance/cmt-001-exact-version-thread.test.ts#L67)（Apache-2.0）验证发布新版或恢复旧版后，审查讨论依然指向原版本。可对照其 [SQLite 存储实现](https://github.com/plannotator/artifact-server/blob/d7ba3ba7d893c4067d03de07ab4c4ae218e0b2d6/src/storage/sqlite-artifact-repository.ts)。
-- **现有实现**　[`complete_task`](../packages/host/src/control/host-service.ts) 核对产物所属 Run、任务和 SHA-256。方案文件必须匹配当前版本。Worker 产物按生产者追溯执行，拒绝与显式执行 ID 不符、方案过期、早于最近写入或未成功的执行。分批验收时重新检查已通过的引用，失效原因追加到历史记录。纯文字验收摘要仍依赖提交者判断。
+- **现有实现**　[`acceptance.rs`](../packages/host-rust/src/acceptance.rs)（`complete_task`）核对产物所属 Run、任务和 SHA-256。方案文件必须匹配当前版本。Worker 产物按生产者追溯执行，拒绝与显式执行 ID 不符、方案过期、早于最近写入或未成功的执行。分批验收时重新检查已通过的引用，失效原因追加到历史记录。纯文字验收摘要仍依赖提交者判断。
 - **验收**　v1 通过后发布 v2，v1 的审查意见仍能追溯，审批和测试结果不能自动算到 v2。产物丢失或内容改变时不能按通过处理。
 
 ## 7. 工作空间管理

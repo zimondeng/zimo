@@ -362,8 +362,10 @@ impl Host {
         } else {
             "MERGING"
         };
-        self.db.execute("UPDATE merge_queue SET stage=?,attempt=attempt+1,expected_target_commit=?,candidate_commit=?,check_results_json=?,failed_checks_json=?,conflict_files_json=?,failure_reason=?,merge_intent_phase=?,updated_at=? WHERE queue_id=?",
-            params![stage,base,candidate,json!(results),json!(failed),json!(conflicts),failure,if failure.is_none(){"UPDATING_REF"}else{"NONE"},at,q])?;
+        let next_action =
+            (stage == "REWORK").then(|| format!("Rework task {t} and re-submit delivery"));
+        self.db.execute("UPDATE merge_queue SET stage=?,attempt=attempt+1,expected_target_commit=?,candidate_commit=?,check_results_json=?,failed_checks_json=?,conflict_files_json=?,failure_reason=?,next_action=?,merge_intent_phase=?,updated_at=? WHERE queue_id=?",
+            params![stage,base,candidate,json!(results),json!(failed),json!(conflicts),failure,next_action,if failure.is_none(){"UPDATING_REF"}else{"NONE"},at,q])?;
         if let Some(reason) = failure {
             let (status, stop) = if reason == "target_branch_kept_advancing" {
                 ("BLOCKED", reason.to_owned())
@@ -434,7 +436,7 @@ impl Host {
             other => other.is_ok(),
         };
         let stage = if success { "MERGED" } else { "BLOCKED" };
-        self.db.execute("UPDATE merge_queue SET stage=?,merged_commit=?,failure_reason=?,merge_intent_phase='NONE',updated_at=? WHERE queue_id=?",params![stage,success.then_some(&commit),(!success).then_some("target_or_delivery_changed"),now(),q])?;
+        self.db.execute("UPDATE merge_queue SET stage=?,merged_commit=?,failure_reason=?,next_action=NULL,merge_intent_phase='NONE',updated_at=? WHERE queue_id=?",params![stage,success.then_some(&commit),(!success).then_some("target_or_delivery_changed"),now(),q])?;
         self.db.execute(
             "UPDATE tasks SET status=?,stop_reason=NULL,version=version+1,updated_at=? WHERE task_id=?",
             params![if success { "DONE" } else { "REVIEW" }, now(), t],
@@ -522,7 +524,7 @@ impl Host {
             self.db.execute("UPDATE tasks SET status='REVIEW',stop_reason=NULL,updated_at=?,version=version+1 WHERE task_id=?",params![now(),t])?;
             self.reconcile(text(&task, "runId")?)?;
         }
-        self.db.execute("UPDATE merge_queue SET stage='MERGE_PENDING',authorization_id=?,failure_reason=NULL,updated_at=? WHERE queue_id=?",params![text(&grant,"authorizationId")?,now(),q])?;
+        self.db.execute("UPDATE merge_queue SET stage='MERGE_PENDING',authorization_id=?,failure_reason=NULL,next_action=NULL,updated_at=? WHERE queue_id=?",params![text(&grant,"authorizationId")?,now(),q])?;
         tx.commit()?;
         Ok(json!({"processed":[self.process_merge(&self.latest_merge(t)?)?]}))
     }

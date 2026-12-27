@@ -1,12 +1,14 @@
 # Token Optimizer Read-Only Integration
 
-Zimo integrates [`alexgreensh/token-optimizer`](https://github.com/alexgreensh/token-optimizer) as an **external, read-only telemetry engine** to monitor token usage, cache hits, reasoning tokens, USD cost (distinguishing measured ticks from list-price estimates), context fill, and quality scores/grades (`S`–`F`) across all four ACP workers (`agy`, `codex`, `claude`, `grok`).
+> **Status update (`v0.2.0`)**: The TypeScript Host (`packages/host`) and its Python bridge (`packages/host/scripts/token-optimizer-bridge.py`) were removed in `v0.2.0`. The Rust-only Host (`packages/host-rust/src/usage.rs`) does not embed a Python subprocess bridge: `usage_summary` reports `engine: { enabled: false, available: false, reason: "Native Host uses recorded execution usage only" }` and `backfilledCount: 0`, while still aggregating any existing `token_optimizer`-enriched rows already recorded in `state.sqlite` under the exact same accounting invariants below.
+
+Zimo historically integrated [`alexgreensh/token-optimizer`](https://github.com/alexgreensh/token-optimizer) as an **external, read-only telemetry engine** to monitor token usage, cache hits, reasoning tokens, USD cost (distinguishing measured ticks from list-price estimates), context fill, and quality scores/grades (`S`–`F`) across all four ACP workers (`agy`, `codex`, `claude`, `grok`).
 
 ## License & Source Boundary
 
 - `alexgreensh/token-optimizer` is licensed under **PolyForm Noncommercial 1.0.0** (personal/noncommercial use).
 - **No source files from `token-optimizer` are vendored or copied into this repository.**
-- Zimo clones it externally into `~/.zimo/tools/token-optimizer` (override with `TOKEN_OPTIMIZER_DIR` or `config.json` `tokenOptimizer.repoDir`) and calls it through Zimo's own thin bridge script ([`packages/host/scripts/token-optimizer-bridge.py`](../packages/host/scripts/token-optimizer-bridge.py)).
+- Previously Zimo cloned it externally into `~/.zimo/tools/token-optimizer` and invoked a thin bridge script (removed with `packages/host` in `v0.2.0`).
 
 ## Zero Global CLI Hooks Policy
 

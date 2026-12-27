@@ -4,16 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  createDefaultWorkerAdapters,
-  createHostService,
-  type HostService,
-} from "@zimo/host";
-import { SCHEMA_VERSION } from "@zimo/protocol";
-import {
   SuperagentRunner,
+  HostClient,
   isLocalBaseUrl,
   loadZimoConfig,
-  type HostRpcClient,
 } from "@zimo/runner";
 import {
   checkWorkspaceWhitelist,
@@ -51,55 +45,7 @@ afterEach(async () => {
   }
 });
 
-function makeHostRpcBridge(host: HostService): HostRpcClient {
-  return {
-    privilegedCli: false,
-    onEvent: (listener) => host.onEvent(listener),
-    hostInfo: () => host.hostInfo({ schemaVersion: SCHEMA_VERSION }),
-    listWorkers: (p) => host.listWorkers({ ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    createTask: (p) => host.createTask({ ...p, schemaVersion: SCHEMA_VERSION }),
-    requestApproval: (p) =>
-      host.requestApproval({ ...p, schemaVersion: SCHEMA_VERSION }),
-    decideApproval: () => {
-      throw new Error("decide_approval is CLI-only");
-    },
-    dispatchTask: (p) => host.dispatchTask({ ...p, schemaVersion: SCHEMA_VERSION }),
-    queryTask: (p) => host.queryTask({ ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    messageWorker: (p) =>
-      host.messageWorker({ ...p, schemaVersion: SCHEMA_VERSION }),
-    cancelTask: (p) => host.cancelTask({ ...p, schemaVersion: SCHEMA_VERSION }),
-    readResult: (p) => host.readResult({ ...p, schemaVersion: SCHEMA_VERSION }),
-    completeTask: (p) => host.completeTask({ ...p, schemaVersion: SCHEMA_VERSION }),
-    recoveryStatus: () => host.recoveryStatus({ schemaVersion: SCHEMA_VERSION }),
-    worktreeManage: (p) => host.worktreeManage({ ...p, schemaVersion: SCHEMA_VERSION }),
-    memorySearch: (p) =>
-      host.invoke("memory_search", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    memoryRead: (p) =>
-      host.invoke("memory_read", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    memoryGetBrief: (p) =>
-      host.invoke("memory_get_brief", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    memoryUpsertNote: (p) =>
-      host.invoke("memory_upsert_note", { ...p, schemaVersion: SCHEMA_VERSION }),
-    memoryProfile: (p) =>
-      host.invoke("memory_profile", { ...p, schemaVersion: SCHEMA_VERSION }),
-    memoryQuerySql: (p) =>
-      host.invoke("memory_query_sql", { ...p, schemaVersion: SCHEMA_VERSION }),
-    memoryBackfill: (p) =>
-      host.invoke("memory_backfill", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    memoryStats: (p) =>
-      host.invoke("memory_stats", { ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    mergeAuthorize: (p) =>
-      host.invoke("merge_authorize", { ...p, schemaVersion: SCHEMA_VERSION }),
-    mergeManage: (p) =>
-      host.invoke("merge_manage", { ...p, schemaVersion: SCHEMA_VERSION }),
-    usageSummary: (p) =>
-      host.usageSummary({ ...(p ?? {}), schemaVersion: SCHEMA_VERSION }),
-    waitForDispatch: async () => {
-      throw new Error("waitForDispatch unused in background Superagent mode");
-    },
-    close: async () => {},
-  };
-}
+import { DatabaseSync } from "node:sqlite";
 
 describe("P0-Live: cross-session autonomous delivery", () => {
   it.skipIf(!LIVE_AUTONOMOUS_ENABLED)(
@@ -116,19 +62,12 @@ describe("P0-Live: cross-session autonomous delivery", () => {
       cleanups.push(() => safeRemoveTempDir(zimoHome));
 
       const loadedConfig = loadZimoConfig({ env: process.env });
-      const host = createHostService({
-        zimoHome,
-        allowedWorkspaces: [workspace],
-        adapters: createDefaultWorkerAdapters({
-          zimoHome,
-          config: loadedConfig.config,
-          env: process.env,
-        }),
-      });
-      cleanups.push(() => host.close());
+      const host = new HostClient({ zimoHome, allowedWorkspaces: [workspace], env: process.env });
+      const admin = new HostClient({ zimoHome, allowedWorkspaces: [workspace], env: process.env, privilegedCli: true });
+      cleanups.push(() => host.close(), () => admin.close());
 
       const runner = new SuperagentRunner({
-        hostClient: makeHostRpcBridge(host),
+        hostClient: host,
         workspace,
         zimoHome,
         dbPath: path.join(zimoHome, "runner.sqlite"),
@@ -146,16 +85,13 @@ describe("P0-Live: cross-session autonomous delivery", () => {
       let approvalCount = 0;
       const decidedApprovalIds = new Set<string>();
       const approvePendingForConvA = async (): Promise<boolean> => {
-        const listed = await host.queryTask({
-          schemaVersion: SCHEMA_VERSION,
-          limit: 50,
-        });
+        const listed = await host.queryTask({ limit: 50 });
         let approvedAny = false;
         for (const t of listed.tasks ?? []) {
           const owner = runner.store.getTaskConversationId(t.taskId);
           if (owner && owner !== convA) continue;
-          const approvals = host.db.listApprovalsByTask(t.taskId);
-          for (const apr of approvals) {
+          const q = await host.queryTask({ taskId: t.taskId });
+          for (const apr of q.approvals) {
             if (
               apr.status !== "PENDING" ||
               decidedApprovalIds.has(apr.approvalId) ||
@@ -165,8 +101,7 @@ describe("P0-Live: cross-session autonomous delivery", () => {
             }
             decidedApprovalIds.add(apr.approvalId);
             approvalCount += 1;
-            await host.decideApproval({
-              schemaVersion: SCHEMA_VERSION,
+            await admin.decideApproval({
               approvalId: apr.approvalId,
               decision: "APPROVED",
               decidedBy: "cli-user",
@@ -204,32 +139,26 @@ describe("P0-Live: cross-session autonomous delivery", () => {
       let idleSinceMs: number | null = null;
       while (Date.now() < deadline) {
         await approvePendingForConvA();
-        await host.waitForAllActive();
         await runner.waitForAutoContinue(convA);
 
-        const listed = await host.queryTask({
-          schemaVersion: SCHEMA_VERSION,
-          limit: 50,
-        });
+        const listed = await host.queryTask({ limit: 50 });
         const tasks = listed.tasks ?? [];
-        const hasInFlight = host.db.listInFlightExecutions().length > 0;
+        const details = await Promise.all(tasks.map((t) => host.queryTask({ taskId: t.taskId })));
+        const hasInFlight = details.some((d) =>
+          d.executions.some((e) => e.status === "RUNNING" || e.status === "QUEUED"),
+        );
         const hasPendingOutbox =
           runner.store.listUnprocessedOutbox(convA, 50).length > 0;
         const hasPendingApproval =
           approvalCount < 5 &&
-          tasks.some((t) =>
-            host.db
-              .listApprovalsByTask(t.taskId)
-              .some(
-                (a) =>
-                  a.status === "PENDING" && !decidedApprovalIds.has(a.approvalId),
-              ),
+          details.some((d) =>
+            d.approvals.some(
+              (a) => a.status === "PENDING" && !decidedApprovalIds.has(a.approvalId),
+            ),
           );
 
-        const writeExecs = tasks.flatMap((t) =>
-          host.db
-            .listExecutionsByTask(t.taskId)
-            .filter((e) => e.mode === "workspace-write"),
+        const writeExecs = details.flatMap((d) =>
+          d.executions.filter((e) => e.mode === "workspace-write"),
         );
         sawWriteDone = writeExecs.some((e) => e.status === "SUCCEEDED");
         const isIdle = !hasInFlight && !hasPendingOutbox && !hasPendingApproval;
@@ -273,24 +202,24 @@ describe("P0-Live: cross-session autonomous delivery", () => {
         bugfixTemplate.allowedPaths,
       );
 
-      const allTasks = host.db.listTasks({ limit: 50 });
-      const writeTask = allTasks.find((t) =>
-        host.db
-          .listExecutionsByTask(t.taskId)
-          .some((e) => e.mode === "workspace-write" && e.status === "SUCCEEDED"),
+      const allListed = (await host.queryTask({ limit: 50 })).tasks ?? [];
+      const allDetails = await Promise.all(allListed.map((t) => host.queryTask({ taskId: t.taskId })));
+      const writeDetail = allDetails.find((d) =>
+        d.executions.some((e) => e.mode === "workspace-write" && e.status === "SUCCEEDED"),
       );
-      if (!writeTask) {
-        const diag = allTasks.map((t) => ({
-          taskId: t.taskId,
-          status: t.status,
-          stopReason: t.stopReason,
-          planVersion: t.planVersion,
-          approvals: host.db.listApprovalsByTask(t.taskId).map((a) => ({
+      const writeTask = writeDetail?.task ?? null;
+      if (!writeTask || !writeDetail) {
+        const diag = allDetails.map((d) => ({
+          taskId: d.task?.taskId,
+          status: d.task?.status,
+          stopReason: d.task?.stopReason,
+          planVersion: d.task?.planVersion,
+          approvals: d.approvals.map((a) => ({
             approvalId: a.approvalId,
             status: a.status,
             planVersion: a.planVersion,
           })),
-          executions: host.db.listExecutionsByTask(t.taskId).map((e) => ({
+          executions: d.executions.map((e) => ({
             dispatchId: e.dispatchId,
             worker: e.worker,
             mode: e.mode,
@@ -306,8 +235,8 @@ describe("P0-Live: cross-session autonomous delivery", () => {
       const verificationPath = path.join(
         zimoHome,
         "artifacts",
-        writeTask!.runId,
-        writeTask!.taskId,
+        writeTask.runId,
+        writeTask.taskId,
         "live-swe-grade.json",
       );
       fs.mkdirSync(path.dirname(verificationPath), { recursive: true });
@@ -317,27 +246,35 @@ describe("P0-Live: cross-session autonomous delivery", () => {
       );
       fs.writeFileSync(verificationPath, verificationBuf);
       const artId = `art_live_${crypto.randomUUID().replace(/-/g, "")}`;
-      host.db.insertArtifact({
-        artifactId: artId,
-        runId: writeTask!.runId,
-        taskId: writeTask!.taskId,
-        kind: "test_result",
-        version: 1,
-        locator: verificationPath,
-        sha256: crypto.createHash("sha256").update(verificationBuf).digest("hex"),
-        producer: "swe-bench-grader",
-        sizeBytes: verificationBuf.byteLength,
-        createdAt: new Date().toISOString(),
-      });
+      const db = new DatabaseSync(path.join(zimoHome, "state.sqlite"));
+      try {
+        db.prepare(
+          "INSERT INTO artifacts(artifact_id,run_id,task_id,kind,version,locator,sha256,producer,size_bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        ).run(
+          artId,
+          writeTask.runId,
+          writeTask.taskId,
+          "test_result",
+          1,
+          verificationPath,
+          crypto.createHash("sha256").update(verificationBuf).digest("hex"),
+          "swe-bench-grader",
+          verificationBuf.byteLength,
+          new Date().toISOString(),
+        );
+      } finally {
+        db.close();
+      }
 
-      const writeDispatchId = host.db.getTaskLatestWriteDispatchId(writeTask!.taskId);
+      const writeDispatchId = writeDetail.executions
+        .filter((e) => e.mode === "workspace-write")
+        .sort((a, b) => b.attempt - a.attempt)[0]?.dispatchId;
       const criteria =
-        writeTask!.acceptance.length > 0
-          ? writeTask!.acceptance
+        writeTask.acceptance.length > 0
+          ? writeTask.acceptance
           : ["fail-to-pass and pass-to-pass tests pass"];
       const completion = await host.completeTask({
-        schemaVersion: SCHEMA_VERSION,
-        taskId: writeTask!.taskId,
+        taskId: writeTask.taskId,
         checks: criteria.map((criterion) => ({
           criterion,
           passed: sweGrade.passed && templateGrade.passed && whitelist.passed,

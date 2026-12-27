@@ -629,27 +629,12 @@ describe("Runner tool security boundary", () => {
     expect(() => client.start()).toThrow("ZIMO_RUST_HOST requires an absolute executable path");
   });
 
-  it("supports explicit ZIMO_RUST_HOST=ts override and falls back safely when bundled Rust is missing", async () => {
-    const zimoHome = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-host-fallback-"));
-    const tsClient = new HostClient({ zimoHome, mockWorkers: true, env: { ZIMO_RUST_HOST: "ts" } });
-    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-    try {
-      expect((await tsClient.hostInfo()).hostImpl).toBe("ts");
-      expect(stderrSpy.mock.calls.some(([msg]: unknown[]) => String(msg).includes("failed verification"))).toBe(false);
-      await tsClient.close();
+  it("rejects ZIMO_RUST_HOST=ts and fails closed when bundled Rust Host is missing", () => {
+    const tsClient = new HostClient({ env: { ZIMO_RUST_HOST: "ts" } });
+    expect(() => tsClient.start()).toThrow("TypeScript Host has been removed");
 
-      const bundledClient = new HostClient({ zimoHome, mockWorkers: true, env: { ZIMO_RUST_HOST: "bundled" } });
-      try {
-        expect((await bundledClient.hostInfo()).hostImpl).toBe("ts");
-        expect(stderrSpy.mock.calls.some(([msg]: unknown[]) => String(msg).includes("failed verification"))).toBe(true);
-      } finally {
-        await bundledClient.close();
-      }
-    } finally {
-      stderrSpy.mockRestore();
-      await tsClient.close();
-      fs.rmSync(zimoHome, { recursive: true, force: true });
-    }
+    const bundledClient = new HostClient({ env: { ZIMO_RUST_HOST: "bundled" } });
+    expect(() => bundledClient.start()).toThrow();
   });
 
   it("keeps one delivery policy across modes and scopes background instructions to Superagent", () => {

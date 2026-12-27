@@ -1,6 +1,6 @@
 {
   "name": "@zimo/runner",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -30,11 +30,12 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "^0.119.2",
+    "@agentclientprotocol/codex-acp": "^2.18.0",
     "@earendil-works/pi-agent-core": "^1.11.0",
     "@earendil-works/pi-ai": "^1.11.0",
     "@earendil-works/pi-schema": "^1.11.0",
     "@earendil-works/pi-tui": "^1.11.0",
-    "@zimo/host": "workspace:*",
     "@zimo/protocol": "workspace:*",
     "zod": "^4.6.7"
   }

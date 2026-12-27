@@ -1,4 +1,4 @@
-import { initializeSearch, literalPattern, searchRows } from "@zimo/host/search";
+import { initializeSearch, literalPattern, searchRows } from "./search.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";

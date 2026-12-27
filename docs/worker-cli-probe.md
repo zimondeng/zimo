@@ -1,5 +1,7 @@
 # Worker CLI 与本地环境探测报告
 
+> **状态更新（2026-12-27 / `v0.2.0`）**：本文记录 2026-12-24 早期 TS 适配阶段的探测结果。`v0.2.0` 已移除 `packages/host`（TS Host），现由原生 Rust Host（`packages/host-rust/src/acp.rs`、`process.rs`）直接负责 Worker 进程管理与 ACP 协议握手。
+
 > 探测日期：2026-12-24（北京时间）  
 > 探测环境：Windows / PowerShell 5.1  
 > 范围：只读环境检查、`node:sqlite` 验证、Context7 / npm 注册表依赖核查，以及 `agy`、`codex`、`claude`、`grok` 四个目标 CLI 的版本、帮助参数与只读认证状态探测。  

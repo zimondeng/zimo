@@ -4,7 +4,7 @@ The Bitter Lesson motivates keeping evidence available for future search. A summ
 
 ## Storage and recall
 
-The Host owns SQLite and the [schema](../packages/host/src/db/schema.ts). Each Zimo home has its own history. A workspace filter narrows results within that history. It provides no access isolation.
+The Rust Host owns SQLite and the frozen [schema](../packages/host-rust/contract/schema.json). Each Zimo home has its own history. A workspace filter narrows results within that history. It provides no access isolation.
 
 | Layer | Tables | Behavior |
 | --- | --- | --- |
@@ -12,7 +12,7 @@ The Host owns SQLite and the [schema](../packages/host/src/db/schema.ts). Each Z
 | L1 decisions | `memory_notes` | Upsert by scope and slug, increment the version and keep source entry IDs. Manual input creates an L2 source. Active, superseded and archived notes remain searchable. |
 | L0 context | `memory_profiles`, `memory_brief_cache` | Combine unexpired scoped preferences, active rules and decisions, pitfalls, open questions and recent evidence. Reuse a brief only when its source watermark, including output options, matches. |
 
-Memory and conversation turns share SQLite FTS5 search. The original `unicode61` and `trigram` indexes support word and substring matches. A separate `unicode61` index uses Node’s `Intl.Segmenter("zh")` and adjacent Han character pairs. This lets `登录失败` match `登录连续失败` and keeps two-character queries indexed across word boundaries. The first Chinese search processes existing and pending rows in a transaction. Updates queue changed rows and deletes remove index entries. The API reports both word indexes as `fts_u61`. Single characters, other unsupported short terms and systems without FTS5 use escaped `LIKE`. Memory can also retry punctuation-heavy misses with `LIKE`. Follow an L2 hit's `id` or an L1 hit's `sourceEntryIds` with a bounded read to check the original text.
+Memory and conversation turns share SQLite FTS5 search. The original `unicode61` and `trigram` indexes support word and substring matches. A separate `unicode61` index uses `icu_segmenter` 2.4.0 (CJ dictionary) in the Rust Host (and Node's `Intl.Segmenter("zh")` inside the Runner's local `runner.sqlite` [search helper](../packages/runner/src/superagent/search.ts)) plus adjacent Han character pairs. This lets `登录失败` match `登录连续失败` and keeps two-character queries indexed across word boundaries. Each `*_fts_zh_meta` table records the active segmenter ID and rebuilds the index once if the segmenter changes. The first Chinese search processes existing and pending rows in a transaction. Updates queue changed rows and deletes remove index entries. The API reports both word indexes as `fts_u61`. Single characters, other unsupported short terms and systems without FTS5 use escaped `LIKE`. Memory can also retry punctuation-heavy misses with `LIKE`. Follow an L2 hit's `id` or an L1 hit's `sourceEntryIds` with a bounded read to check the original text.
 
 ## Access
 
@@ -34,7 +34,7 @@ The [protocol](../packages/protocol/src/memory.ts) defines eight RPCs. All are a
 ### Four SQL safeguards
 
 1. Validate parameter types and bounds. Tokenize a single SELECT, WITH query or supported EXPLAIN QUERY PLAN and reject forbidden operations.
-2. Restrict tables to the [Host allowlist](../packages/host/src/memory/sql-sandbox.ts), reject dangerous functions and limit joins.
+2. Restrict tables to the frozen [Host allowlist](../packages/host-rust/contract/contract.json), reject dangerous functions and limit joins.
 3. Open the on-disk database read-only and enable SQLite `query_only`.
 4. Bind values, cap rows and bytes, redact strings and check elapsed time between rows and on completion. The time check cannot interrupt a single blocking SQLite step.
 
@@ -54,6 +54,6 @@ zimo memory sql "SELECT content FROM memory_entries WHERE entry_id = ?" --param 
 
 Replace `ENTRY_ID` with a search result. Use `--from-manual` for a new source or `--body-file` for UTF-8 text. Pass the stored workspace path for scoped lookups. All commands accept `--zimo-home` and `--json`. Exit codes are 0 for success, 1 for runtime errors and 2 for invalid arguments.
 
-## Rust Host compatibility
+## Rust-only Host architecture
 
-A replacement Host can use the same versioned stdio NDJSON JSON-RPC contract. Preserve IDs, scope keys, redaction, idempotency, cache semantics and SQL restrictions. Run the [offline recall suite](../packages/evals/src/evals/memory-recall.eval.ts) against the replacement before switching.
+As of `v0.2.0`, the TypeScript Host (`packages/host`) and the `ZIMO_RUST_HOST=ts` fallback have been removed. Zimo runs exclusively on the Rust Host (`packages/host-rust`) over the versioned stdio NDJSON JSON-RPC contract (`hostImpl: "rust"`). All contract schemas, SQL pragmas, and DDL are frozen under `packages/host-rust/contract/`. Run `pnpm evals` (including [memory-recall.eval.ts](../packages/evals/src/evals/memory-recall.eval.ts)) and `pnpm test:rust` to verify memory behavior.

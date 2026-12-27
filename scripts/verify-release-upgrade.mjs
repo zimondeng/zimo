@@ -45,33 +45,29 @@ delete env.ZIMO_RUST_HOST;
 const run = async (...args) => (await promisify(execFile)("pwsh", ["-NoProfile", "-File", ...args],
   { cwd: workspace, env, windowsHide: true, timeout: 180000 })).stdout;
 const cli = async (...args) => JSON.parse(await run(path.join(root, "bin/zimo.ps1"), ...args, "--json"));
-async function open(release, impl, explicit = false) {
+async function open(release) {
   const version = fs.readFileSync(path.join(root, "current-version"), "utf8").trim();
   assert.equal(version, release.asset.version);
-  if (explicit) {
-    env.ZIMO_RUST_HOST = impl === "rust" ? "bundled" : "ts";
-  } else {
-    delete env.ZIMO_RUST_HOST;
-  }
-  assert.equal((await cli("doctor", "--mock-workers")).host.hostImpl, impl);
+  delete env.ZIMO_RUST_HOST;
+  assert.equal((await cli("doctor", "--mock-workers")).host.hostImpl, "rust");
   const script = path.join(root, "versions", version, "app/dist/rpc/host-client.js");
   const { HostClient } = await import(pathToFileURL(script));
   const client = new HostClient({ cwd: workspace, env, zimoHome: home, allowedWorkspaces: [workspace],
     mockWorkers: true, privilegedCli: true });
-  assert.equal((await client.hostInfo()).hostImpl, impl);
+  assert.equal((await client.hostInfo()).hostImpl, "rust");
   return client;
 }
 let client;
 try {
   await run(fileURLToPath(new URL("./install.ps1", import.meta.url)));
-  // Explicitly verify TS -> Rust (default without env) -> offline TS rollback.
-  client = await open(old, "ts", true);
+  // Verify Rust -> upgrade Rust -> offline rollback Rust (no TS fallback).
+  client = await open(old);
   const { taskId } = await client.createTask({ workspace, goal: "升级验证" });
   const { approvalId } = await client.requestApproval({ taskId, planContent: "升级前计划" });
   await client.close();
   current = next;
   assert.equal((await cli("update")).status, "updated");
-  client = await open(next, "rust", false);
+  client = await open(next);
   await client.decideApproval({ approvalId, decision: "APPROVED" });
   const request = { taskId, workspace, approvalId, worker: "codex", role: "developer",
     prompt: "升级后结果", mode: "workspace-write", idempotencyKey: "upgrade-once" };
@@ -86,7 +82,7 @@ try {
   await client.close();
   await new Promise(resolve => server.close(resolve));
   assert.equal((await cli("update", "--rollback")).status, "rolled-back");
-  client = await open(old, "ts", true);
+  client = await open(old);
   const hit = await client.dispatchTask(request);
   assert.equal(hit.idempotentHit, true);
   assert.equal(hit.dispatchId, dispatchId);
@@ -105,7 +101,7 @@ try {
     assert.equal(db.prepare("SELECT count(*) n FROM events WHERE dispatch_id=? AND event_type='worker.finished'").get(dispatchId).n, 1);
     assert.equal(db.prepare("SELECT count(*) n FROM sqlite_schema WHERE type='index' AND name='idx_events_finished'").get().n, 1);
   } finally { db.close(); }
-  console.log("Verified TS install, Rust upgrade, offline TS rollback and one dispatch", old.asset.version, next.asset.version);
+  console.log("Verified Rust install, Rust upgrade, offline Rust rollback and one dispatch", old.asset.version, next.asset.version);
 } finally {
   server.close();
   await client?.close();

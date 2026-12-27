@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
-import { createHostService, createMockWorkerAdapters } from "@zimo/host";
+import { HostClient } from "@zimo/runner";
 import { createIsolatedFixtureCopy, safeRemoveTempDir } from "../harness/fixture-workspace.js";
 import {
   DEFAULT_CLAMP_WHITELIST, gradeClampWorkspace, gradeResearchCoverage, gradeReviewFindings,
@@ -47,11 +47,11 @@ for (const [scenario, code] of [
       if (scenario === "scratch") fs.writeFileSync(path.join(workspace, "scratch-debug.txt"), "extra");
       if (scenario === "approval") {
         const zimoHome = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-gate-"));
-        const host = createHostService({ zimoHome, allowedWorkspaces: [workspace], adapters: createMockWorkerAdapters() });
+        const host = new HostClient({ zimoHome, allowedWorkspaces: [workspace], mockWorkers: true });
         try {
-          const { taskId } = await host.createTask({ schemaVersion: 1, goal: "gate", workspace });
+          const { taskId } = await host.createTask({ goal: "gate", workspace });
           await expect(host.dispatchTask({
-            schemaVersion: 1, taskId, worker: "codex", role: "developer", mode: "workspace-write",
+            taskId, worker: "codex", role: "developer", mode: "workspace-write",
             requireApproval: true, idempotencyKey: taskId, prompt: "test", workspace,
           })).rejects.toMatchObject({ errorCode: "APPROVAL_REQUIRED" });
         } finally {

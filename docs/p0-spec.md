@@ -1,8 +1,8 @@
-# zimo P0 工程实施规格（权威基线）
+# zimo P0 工程实施规格（历史基线）
 
-> 日期：2026-12-24（北京时间）  
-> 状态：P0 对齐完成、实施规格已冻结；代码尚未开始脚手架与实现。  
-> 文档关系：长期目标架构见 [architecture-v0.4.md](./architecture-v0.4.md)；本机 CLI 与依赖实测证据见 [worker-cli-probe.md](./worker-cli-probe.md)；**本文件是当前 P0 阶段的唯一权威实施规格。**
+> 日期：2026-12-24（北京时间）· 2026-12-27 同步 `v0.2.0` 状态  
+> **演进更新（`v0.2.0`）**：P0 验收后已完成向纯 Rust Host（`packages/host-rust`）迁移；`packages/host`（TS Host）与 `ZIMO_RUST_HOST=ts` 已于 `v0.2.0` 移除。下文 ADR 决议 2/3 与 M2 为 P0 早期记录，现行协议与契约以 `packages/protocol`、`packages/host-rust/contract/` 及 [性能交接文档](./performance-handoff.md) 为准。  
+> 文档关系：长期目标架构见 [architecture-v0.4.md](./architecture-v0.4.md)；本机 CLI 与依赖实测证据见 [worker-cli-probe.md](./worker-cli-probe.md)。
 
 ---
 

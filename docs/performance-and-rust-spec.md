@@ -1,3 +1,5 @@
+> 2026-12-27 · **状态更新（`v0.2.0`）**：已完成 P0–P4 迁移并移除旧 TS Host（`packages/host`）及 `ZIMO_RUST_HOST=ts` 回退开关。Zimo 现仅运行原生 Rust Host（`packages/host-rust`），契约与 DDL 固化在 `packages/host-rust/contract/`，发布 CI 在 `win32-x64`、`darwin-arm64`、`darwin-x64`、`linux-x64` 四平台均编译并通过 Rust Clippy + 测试门禁。下文保留原提案与历史实验口径供追溯；现行架构与最新数据见 [性能交接文档](./performance-handoff.md)。
+
 # Zimo 性能优化与 Rust 引入规格
 
 > 2026-12-26 · 提案，待评审。适用于 P0 之后的技术选型。现行契约以 [P0 工程规格](./p0-spec.md)、[Runner 架构](./superagent-runner.md) 和协议源码为准。交付优先级沿用 [P1 清单](./p1-implementation-checklist.md)。
@@ -37,8 +39,8 @@
 |---|---|---|
 | [Runner CLI](../packages/runner/src/cli/zimo.ts) 与 [Superagent](../packages/runner/src/superagent) | 命令、TUI、模型调用、工具可见性、扩展和会话 | 按命令加载、上下文选择、按需读取证据 |
 | [Protocol](../packages/protocol/src/rpc-methods.ts) | 方法、参数、返回值、错误与版本 | 复用现有契约生成测试样例，避免手工维护第二份协议 |
-| [Host](../packages/host/src/control/host-service.ts) | 唯一的派发、授权、状态迁移和恢复决策方 | 优化子进程调度，必要时整体替换实现 |
-| [存储与检索](../packages/host/src/db) 和 [记忆](./memory-system-design.md) | SQLite、FTS、访问范围、原始证据 | 对测出的分词、索引构建或日志解析热点进行纯计算试验 |
+| [Host](../packages/host-rust/src) | 唯一的派发、授权、状态迁移和恢复决策方（`v0.2.0` 起为纯 Rust Host） | 持续维护原生控制面性能与安全性 |
+| [存储与检索](../packages/host-rust/src/storage.rs) 和 [记忆](./memory-system-design.md) | SQLite、FTS5（`icu_segmenter` 2.4.0）、访问范围、原始证据 | 维护固化 DDL（`packages/host-rust/contract/schema.json`）与检索一致性 |
 | [Evals](../packages/evals/src/evals) | 使用同一批任务、判分器和安全断言 | 增加性能采样及双实现对照 |
 
 ### 3.1 启动与响应
@@ -95,24 +97,13 @@ B、C 按测量结果选择，互不依赖。建议的原生实现准入线为�
 
 R0 使用 [TUI 基准](../scripts/bench-tui.mjs) 的 `--phases` 交替测量原版与插桩版，拆分模块导入、会话库和 Host 初始化。R1 使用[控制面剖析](../scripts/profile-control.mjs)在每轮内复用进程，分别记录 Runner 与 Host 的内存、CPU 和调用栈。两者均支持 `--smoke`。剖析用于定位候选，验收仍须使用未插桩的用户路径对照。见[实测结果](./performance-handoff.md#74-r0-启动分段与-r1-持续负载)。
 
-### 5.1 兼容性
+### 5.1 兼容性与现行状态（`v0.2.0`）
 
-- 沿用 [HostClient](../packages/runner/src/rpc/host-client.ts) 的 `hostCommand`、`hostArgs` 注入点做对照。Rust 可执行文件须显式提供匹配参数，避免继承默认 Node 入口参数。stdout 仅传输 NDJSON JSON-RPC 2.0，诊断写 stderr 并脱敏。
-- [stdio 契约测试](../packages/host/src/__tests__/stdio-contract.test.ts) 默认启动 Node 构建产物，`pnpm test:rust` 注入 Rust 二进制。双实现共用协议断言。检查分块、多帧、非法输入、未知方法、请求 ID、版本、错误码、并发响应关联、事件顺序和异常断管。
-- 替换进程前检查 [Runner 会话存储](../packages/runner/src/superagent/session-store.ts) 等模块对 Host 包的直接依赖。若使用 `@zimo/host/search` 等子路径，须保留对应导出和包解析路径。验收安装后的帮助、会话搜索、恢复和分叉，防止只在 monorepo 内可用。
-- 普通模型客户端不得获得审批权限。验证只读限制、单层委派、工作区边界、幂等派发、过期审批、重复请求和敏感信息脱敏。不得向真实 Worker 镜像派发同一写任务。
-- 沿用现有 [SQLite schema](../packages/host/src/db/schema.ts) 和 Trace 语义。用库副本完成 TS 写入 → Rust 恢复 → TS 再恢复，核对任务、审批、会话、事件及索引。语言切换不捆绑不可逆数据库升级。
-
-### 5.2 分发与回退
-
-原型默认关闭。候选二进制仅在已验证的平台和架构上提供，记录来源、版本及校验结果。正常安装保留 TS 路径，无需用户安装 Rust 工具链。未验证的平台继续使用 TS。
-
-| 故障时点 | 处理 |
-|---|---|
-| 启动前发现平台不支持或二进制缺失 | 选择 TS 并记录原因。校验失败时拒绝执行可疑文件并明确告警 |
-| 纯计算辅助进程失败 | 丢弃不完整结果，仅对无副作用且输入仍有效的计算回退 TS |
-| Host 已启动，派发结果未知或可能已写入 | 停止新派发，确认旧进程及 Worker 所有权，核对持久化状态和幂等键。禁止盲目重放。无法判定时保留现场并请求人工核对 |
-| 发现越权、重复写入、损坏或明显性能回退 | 停止推广，保全脱敏证据，隔离异常实例。确认无并发写入且数据兼容后用 TS 恢复，重新跑 Q1 |
+- `v0.2.0` 起已移除 `packages/host`（TypeScript Host）及 `ZIMO_RUST_HOST=ts` 回退开关。`HostClient` 在发行包中通过 `manifest.json` 预校验 `runtime/zimo-host(.exe)` 的 `schemaVersion`、`target`、`version`、`size` 和 `sha256`（失败即拒绝启动，不再回退 TS）；在源码开发态自动查找 `packages/host-rust/target/{release,debug}/zimo-host(.exe)`。
+- 契约与 DDL 由 `packages/host-rust/contract/{contract.json,schema.json,pragmas.sql}` 固化，不再依赖构建期运行 Node 脚本导出 TS Host 定义。
+- [stdio 契约测试](../packages/host-rust/tests/stdio-contract.test.ts) 与四套原生 Q1 评测由 `cargo test --locked`（`packages/host-rust/tests/contract.rs`）驱动，直接验证真实 Rust Host 二进制。
+- Runner 自身 `runner.sqlite` 的搜索辅助模块已迁至 [packages/runner/src/superagent/search.ts](../packages/runner/src/superagent/search.ts)，ACP 二进制解析已迁至 [packages/runner/src/rpc/worker-binaries.ts](../packages/runner/src/rpc/worker-binaries.ts)。
+- 发行包升级与离线回滚（Rust → Rust → Rust）见 [verify-release-upgrade.mjs](../scripts/verify-release-upgrade.mjs)；CI 对全部四个目标平台运行 Clippy、Rust 测试与打包冒烟。
 
 ## 6. 验收入口与评审结果
 

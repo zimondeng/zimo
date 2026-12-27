@@ -25,7 +25,6 @@ function parseArgs(argv) {
     version: null,
     nodeBin: process.execPath,
     repo: DEFAULT_REPO,
-    withRustHost: false,
     skipBuild: false,
     skipSmoke: false,
   };
@@ -42,8 +41,6 @@ function parseArgs(argv) {
       opts.nodeBin = path.resolve(argv[++i]);
     } else if (arg === "--repo") {
       opts.repo = argv[++i];
-    } else if (arg === "--with-rust-host") {
-      opts.withRustHost = true;
     } else if (arg === "--skip-build") {
       opts.skipBuild = true;
     } else if (arg === "--skip-smoke") {
@@ -206,7 +203,7 @@ function assertRealFile(filePath, label) {
   }
 }
 
-function runBundleSmokeTests(stageDir, expectedVersion, selection = "", expectedImpl = "ts", expectWarning = false) {
+function runBundleSmokeTests(stageDir, expectedVersion, selection = "") {
   const isWin = process.platform === "win32";
   const nodeBin = path.join(stageDir, "runtime", isWin ? "node.exe" : "node");
   const entryJs = path.join(stageDir, "app", "dist", "bin", "zimo.js");
@@ -275,14 +272,38 @@ function runBundleSmokeTests(stageDir, expectedVersion, selection = "", expected
     if (!report?.sqlite?.available) {
       throw new Error(`Smoke doctor reported unavailable sqlite: ${JSON.stringify(report?.sqlite)}`);
     }
-    if (!report?.host?.ok || report.host.hostImpl !== expectedImpl) {
+    if (!report?.host?.ok || report.host.hostImpl !== "rust") {
       throw new Error(`Smoke doctor reported unhealthy host: ${JSON.stringify(report?.host)}`);
     }
-    if (expectWarning && !docRes.stderr.includes("failed verification"))
-      throw new Error("Missing bundled Host fallback warning");
-    if (!expectWarning && docRes.stderr.includes("failed verification"))
-      throw new Error(`Unexpected bundled Host fallback warning: ${docRes.stderr}`);
-    console.log(`Smoke tests passed (version=${verOut}, node=v${report.node.version}, selection=${selection || "default"}, host=${expectedImpl})`);
+    console.log(`Smoke tests passed (version=${verOut}, node=v${report.node.version}, selection=${selection || "default"}, host=rust)`);
+  } finally {
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  }
+}
+
+function assertSmokeDoctorFails(stageDir, selection, label) {
+  const isWin = process.platform === "win32";
+  const nodeBin = path.join(stageDir, "runtime", isWin ? "node.exe" : "node");
+  const entryJs = path.join(stageDir, "app", "dist", "bin", "zimo.js");
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-release-smoke-fail-"));
+  try {
+    const env = { ...process.env, ZIMO_HOME: tempHome, ZIMO_NO_UPDATE_CHECK: "1", ZIMO_DISABLE_AUTO_UPDATE: "1" };
+    if (selection) env.ZIMO_RUST_HOST = selection;
+    else delete env.ZIMO_RUST_HOST;
+    const res = spawnSync(
+      nodeBin,
+      ["--no-warnings=ExperimentalWarning", entryJs, "doctor", "--mock-workers", "--zimo-home", tempHome, "--json"],
+      { encoding: "utf8", env, cwd: tempHome, timeout: 30_000, windowsHide: true },
+    );
+    if (res.status === 0) {
+      try {
+        const parsed = JSON.parse(res.stdout);
+        if (parsed?.host?.ok) throw new Error(`Expected smoke doctor failure (${label}) but host succeeded`);
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("Expected smoke doctor failure")) throw err;
+      }
+    }
+    console.log(`Verified fail-closed smoke (${label})`);
   } finally {
     fs.rmSync(tempHome, { recursive: true, force: true });
   }
@@ -353,11 +374,10 @@ async function main() {
   }
 
   const protocolVer = readPkgVersion("packages/protocol/package.json");
-  const hostVer = readPkgVersion("packages/host/package.json");
   const runnerVer = readPkgVersion("packages/runner/package.json");
-  if (protocolVer !== hostVer || hostVer !== runnerVer) {
+  if (protocolVer !== runnerVer) {
     throw new Error(
-      `Workspace package version mismatch: @zimo/protocol=${protocolVer}, @zimo/host=${hostVer}, @zimo/runner=${runnerVer}. Run \`node scripts/bump-version.mjs <x.y.z>\`.`,
+      `Workspace package version mismatch: @zimo/protocol=${protocolVer}, @zimo/runner=${runnerVer}. Run \`node scripts/bump-version.mjs <x.y.z>\`.`,
     );
   }
 
@@ -382,24 +402,24 @@ async function main() {
     runPnpm(["build"]);
   }
 
-  let rustHost;
-  if (opts.withRustHost) {
-    if (opts.target !== "win32-x64" || opts.target !== `${process.platform}-${process.arch}` || opts.skipBuild || opts.skipSmoke)
-      throw new Error("--with-rust-host requires a native win32-x64 build and smoke checks");
-    const cwd = path.join(repoRoot, "packages/host-rust");
-    const flags = { cwd, windowsHide: true, encoding: "utf8" };
-    const revision = execFileSync("git", ["rev-parse", "HEAD"], flags).trim();
-    if (execFileSync("git", ["status", "--porcelain", "--", "../host", "../protocol", "."], flags).trim())
-      throw new Error("Commit Host and protocol changes before building a Rust bundle");
-    const lines = execFileSync("cargo", ["build", "--locked", "--release", "--message-format=json"], flags);
-    const artifact = lines.trim().split("\n").map(line => JSON.parse(line))
-      .find(row => row.target?.name === "zimo-host" && row.executable);
-    if (!artifact) throw new Error("Missing Rust Host build artifact");
-    const packageId = artifact.package_id.split("#").pop();
-    if (packageId !== "zimo-host@" + version)
-      throw new Error(`Rust Host ${packageId} does not match Runner ${version}. Run scripts/bump-version.mjs first.`);
-    rustHost = { binary: artifact.executable, revision, packageId };
+  if (opts.target !== `${process.platform}-${process.arch}`) {
+    throw new Error(`Native Rust Host build requires matching target (${process.platform}-${process.arch}), got ${opts.target}`);
   }
+  const rustCwd = path.join(repoRoot, "packages/host-rust");
+  const rustFlags = { cwd: rustCwd, windowsHide: true, encoding: "utf8" };
+  const revision = execFileSync("git", ["rev-parse", "HEAD"], rustFlags).trim();
+  if (execFileSync("git", ["status", "--porcelain", "--", "../protocol", "."], rustFlags).trim()) {
+    throw new Error("Commit protocol and host-rust changes before building a release bundle");
+  }
+  const lines = execFileSync("cargo", ["build", "--locked", "--release", "--message-format=json"], rustFlags);
+  const artifact = lines.trim().split("\n").map(line => JSON.parse(line))
+    .find(row => row.target?.name === "zimo-host" && row.executable);
+  if (!artifact) throw new Error("Missing Rust Host build artifact");
+  const packageId = artifact.package_id.split("#").pop();
+  if (packageId !== "zimo-host@" + version) {
+    throw new Error(`Rust Host ${packageId} does not match Runner ${version}. Run scripts/bump-version.mjs first.`);
+  }
+  const rustHost = { binary: artifact.executable, revision, packageId };
 
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "zimo-release-build-"));
   const tarballsDir = path.join(workDir, "tarballs");
@@ -411,7 +431,6 @@ async function main() {
     fs.mkdirSync(stageAppDir, { recursive: true });
     console.log(`Packing workspace packages into ${tarballsDir}...`);
     const protocolTgz = packWorkspacePackage("packages/protocol", tarballsDir);
-    const hostTgz = packWorkspacePackage("packages/host", tarballsDir);
     const runnerTgz = packWorkspacePackage("packages/runner", tarballsDir);
 
     const tarBin = process.platform === "win32" ? "tar.exe" : "tar";
@@ -426,18 +445,15 @@ async function main() {
     const originalPkgJsonRaw = fs.readFileSync(pkgJsonPath, "utf8");
     const pkgJson = JSON.parse(originalPkgJsonRaw);
     const protocolRef = `file:../../tarballs/${protocolTgz}`;
-    const hostRef = `file:../../tarballs/${hostTgz}`;
     pkgJson.dependencies = {
       ...(pkgJson.dependencies ?? {}),
       "@zimo/protocol": protocolRef,
-      "@zimo/host": hostRef,
     };
     pkgJson.pnpm = {
       ...(pkgJson.pnpm ?? {}),
       overrides: {
         ...(pkgJson.pnpm?.overrides ?? {}),
         "@zimo/protocol": protocolRef,
-        "@zimo/host": hostRef,
       },
     };
     fs.writeFileSync(pkgJsonPath, `${JSON.stringify(pkgJson, null, 2)}\n`, "utf8");
@@ -476,14 +492,6 @@ async function main() {
 
     assertRealFile(path.join(stageAppDir, "dist", "bin", "zimo.js"), "@zimo/runner CLI entry");
     assertRealFile(
-      path.join(stageAppDir, "node_modules", "@zimo", "host", "dist", "bin", "zimo-host.js"),
-      "@zimo/host CLI entry",
-    );
-    assertRealFile(
-      path.join(stageAppDir, "node_modules", "@zimo", "host", "scripts", "token-optimizer-bridge.py"),
-      "token-optimizer-bridge.py",
-    );
-    assertRealFile(
       path.join(stageAppDir, "node_modules", "@zimo", "protocol", "dist", "index.js"),
       "@zimo/protocol entry",
     );
@@ -495,20 +503,23 @@ async function main() {
       fs.chmodSync(runtimeDest, 0o755);
     }
 
+    const nativeName = isWinTarget ? "zimo-host.exe" : "zimo-host";
+    const nativePath = path.join(stageRuntimeDir, nativeName);
+    const { binary, ...source } = rustHost;
+    assertRealFile(binary, "Rust Host");
+    fs.copyFileSync(binary, nativePath);
+    if (!isWinTarget) {
+      fs.chmodSync(nativePath, 0o755);
+    }
+
     const versionManifest = {
       schemaVersion: 1,
       version,
       target: opts.target,
       nodeVersion,
       builtAt: new Date().toISOString(),
+      rustHost: { ...source, ...await computeFileSha256(nativePath) },
     };
-    const nativePath = path.join(stageRuntimeDir, "zimo-host.exe");
-    if (rustHost) {
-      const { binary, ...source } = rustHost;
-      assertRealFile(binary, "Rust Host");
-      fs.copyFileSync(binary, nativePath);
-      versionManifest.rustHost = { ...source, ...await computeFileSha256(nativePath) };
-    }
     fs.writeFileSync(
       path.join(stageDir, "manifest.json"),
       `${JSON.stringify(versionManifest, null, 2)}\n`,
@@ -516,24 +527,19 @@ async function main() {
     );
 
     if (!opts.skipSmoke) {
-      if (rustHost) {
-        // Verified Windows bundle defaults to Rust Host without env vars.
-        runBundleSmokeTests(stageDir, version, "", "rust");
-        runBundleSmokeTests(stageDir, version, "ts", "ts");
-        runBundleSmokeTests(stageDir, version, "bundled", "rust");
-        fs.renameSync(nativePath, nativePath + ".saved");
-        runBundleSmokeTests(stageDir, version, "", "ts", true);
-        runBundleSmokeTests(stageDir, version, "bundled", "ts", true);
-        const modified = fs.readFileSync(nativePath + ".saved");
-        modified[modified.length - 1] ^= 1;
-        fs.writeFileSync(nativePath, modified);
-        runBundleSmokeTests(stageDir, version, "", "ts", true);
-        runBundleSmokeTests(stageDir, version, "bundled", "ts", true);
-        fs.rmSync(nativePath);
-        fs.renameSync(nativePath + ".saved", nativePath);
-      } else {
-        runBundleSmokeTests(stageDir, version);
-      }
+      runBundleSmokeTests(stageDir, version, "");
+      runBundleSmokeTests(stageDir, version, "bundled");
+      assertSmokeDoctorFails(stageDir, "ts", "ZIMO_RUST_HOST=ts rejected");
+      fs.renameSync(nativePath, nativePath + ".saved");
+      assertSmokeDoctorFails(stageDir, "", "missing binary default");
+      assertSmokeDoctorFails(stageDir, "bundled", "missing binary bundled");
+      const modified = fs.readFileSync(nativePath + ".saved");
+      modified[modified.length - 1] ^= 1;
+      fs.writeFileSync(nativePath, modified);
+      assertSmokeDoctorFails(stageDir, "", "tampered binary default");
+      assertSmokeDoctorFails(stageDir, "bundled", "tampered binary bundled");
+      fs.rmSync(nativePath);
+      fs.renameSync(nativePath + ".saved", nativePath);
     }
 
     fs.mkdirSync(opts.outDir, { recursive: true });
