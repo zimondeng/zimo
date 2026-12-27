@@ -594,7 +594,7 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     expect(new Set(tasks.map(task => RPC_METHOD_SCHEMAS.create_task.result.parse(task).taskId)).size).toBe(4);
   });
 
-  async function mergeFixture() {
+  async function mergeFixture(maxReworkAttempts?: number) {
     const { zimoHome, workspace } = createDirs();
     const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
     git(workspace, "init", "-q", "-b", "main");
@@ -608,7 +608,8 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     clients.push(host, cli);
     const schemaVersion = SCHEMA_VERSION;
     const { taskId } = RPC_METHOD_SCHEMAS.create_task.result.parse(
-      await host.call("create_task", { schemaVersion, workspace, goal: "merge" }),
+      await host.call("create_task", { schemaVersion, workspace, goal: "merge",
+        ...(maxReworkAttempts && { budget: { maxReworkAttempts } }) }),
     );
     const request = { schemaVersion, workspace, taskId, worker: "codex", role: "developer",
       prompt: "change", mode: "workspace-write", idempotencyKey: "merge" };
@@ -624,6 +625,29 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     git(wt, "commit", "-qm", "feature");
     return { git, host, cli, args, zimoHome, workspace, wt, base, complete, schemaVersion, taskId };
   }
+
+  it.each(["retry", "new commit"])("enforces the plan rework budget across %s", async scenario => {
+    const { git, host, cli, workspace, wt, complete, schemaVersion, taskId } = await mergeFixture(2);
+    fs.writeFileSync(path.join(workspace, "a"), "local");
+    git(workspace, "add", "a");
+    git(workspace, "commit", "-qm", "local");
+    const target = git(workspace, "rev-parse", "HEAD");
+    await cli.call("merge_authorize", { schemaVersion, workspace, taskId, action: "grant", targetBranch: "main" });
+    expect(await complete(true)).toMatchObject({ taskStatus: "REVIEW", integrationStage: "REWORK",
+      integration: { attempt: 1, maxAttempts: 2, conflictFiles: ["a"] } });
+    if (scenario === "retry") {
+      expect(await cli.call("merge_manage", { schemaVersion, taskId, action: "retry" }))
+        .toMatchObject({ processed: [{ stage: "BLOCKED", attempt: 2 }] });
+    } else {
+      git(wt, "commit", "--allow-empty", "-qm", "still conflicting");
+      expect(await complete(true)).toMatchObject({ integrationStage: "BLOCKED",
+        integration: { attempt: 1, maxAttempts: 2 } });
+    }
+    expect(await host.call("query_task", { schemaVersion, taskId }))
+      .toMatchObject({ task: { status: "BLOCKED", stopReason: "rework_budget_exhausted" } });
+    expect(git(workspace, "rev-parse", "HEAD")).toBe(target);
+    expect(fs.readFileSync(path.join(workspace, "a"), "utf8")).toBe("local");
+  }, 20000);
 
   it.runIf(rustHost).each(["conflict", "failed check", "target advanced"])(
     "preserves the target after %s", async scenario => {

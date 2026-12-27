@@ -313,7 +313,7 @@ autonomous-delivery 已通过 Rust Host 和本地 ACP 子进程验证虚假成�
 
 Rust Worker 队列沿用 TS 的进程内排队语义。依赖等待验收完成，容量和写冲突按 queueOnConflict 排队。按优先级、创建时间和任务 ID 排序，启动时复核工作区、审批及预算。已验证八路容量、跨 Host 依赖变化、审批过期、取消和正常关闭。进程崩溃后不会自动重放内存队列。
 
-Rust 默认隔离 Git 写入，支持子目录交付、按 HEAD 验收、授权撤销、squash 合并和中断恢复。集成检查期间释放 SQLite 写锁，同一 Zimo home 下的 Rust Host 按仓库和目标分支加锁。两端对旧交付的状态标记有差异，Rust 标为 BLOCKED，TS 可能保留 AWAITING_AUTH。不要混用两种 Host 并发合并。私有草稿快照仍拒绝执行。已验证另一个 Host 在集成检查期间撤权会阻止合并。下一步验证重试预算、清理失败恢复和长时间 Git 命令对 RPC 的影响。
+Rust 默认隔离 Git 写入，支持子目录交付、按 HEAD 验收、授权撤销、squash 合并和中断恢复。集成检查期间释放 SQLite 写锁，同一 Zimo home 下的 Rust Host 按仓库和目标分支加锁。两端对旧交付的状态标记有差异，Rust 标为 BLOCKED，TS 可能保留 AWAITING_AUTH。不要混用两种 Host 并发合并。私有草稿快照仍拒绝执行。已验证另一个 Host 在集成检查期间撤权会阻止合并。同一任务和计划版本内累计合并尝试次数，已验证直接重试及换提交返工均遵守 maxReworkAttempts。Git 子进程有超时和输出上限，派发前后状态检查为 5 秒和 1 MiB，其他 Git 命令为 15 秒和 16 MiB。目标更新超时时保留合并意图，重启后核对目标提交。Git 调用仍会同步占用 RPC 主循环，需复测并发延迟和清理失败恢复。
 
 ### 7.7 Rust 文件校验
 

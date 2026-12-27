@@ -154,7 +154,7 @@ impl Host {
         let target = text(item, "targetBranch")?;
         let (_, base) = branch(root, Some(target))?;
         let head = text(item, "headCommit")?;
-        let output = worktree::git_output(
+        let (status, stdout) = worktree::git_output(
             root,
             &[
                 "merge-tree",
@@ -165,14 +165,13 @@ impl Host {
                 head,
             ],
         )?;
-        let tree =
-            String::from_utf8(output.stdout).map_err(|_| invalid("Git path is not UTF-8"))?;
+        let tree = String::from_utf8(stdout).map_err(|_| invalid("Git path is not UTF-8"))?;
         let mut fields = tree.split_terminator('\0');
         let mut conflicts = vec![];
         let mut failure = None;
         let mut results = vec![];
         let mut candidate = None;
-        if output.status.success() {
+        if status.success() {
             let tree = fields.next().ok_or_else(state)?;
             let commit = git(
                 root,
@@ -216,7 +215,7 @@ impl Host {
                 }
             }
             candidate = Some(commit);
-        } else if output.status.code() == Some(1) {
+        } else if status.code() == Some(1) {
             conflicts.extend(fields.skip(1).take_while(|path| !path.is_empty()));
             failure = Some("merge_conflict")
         } else {
@@ -238,11 +237,14 @@ impl Host {
             return Err(state());
         }
         let at = now();
+        let attempts: i64 = self.db.query_row(
+            "SELECT coalesce(sum(attempt),0) FROM merge_queue WHERE task_id=? AND plan_version=?",
+            params![t, item["planVersion"].as_i64()],
+            |r| r.get(0),
+        )?;
+        let exhausted = attempts + 1 >= item["maxAttempts"].as_i64().ok_or_else(state)?;
         let stage = if failure.is_some() {
-            if failure == Some("git_error")
-                || item["attempt"].as_u64().unwrap_or(0) + 1
-                    >= item["maxAttempts"].as_u64().unwrap_or(3)
-            {
+            if failure == Some("git_error") || exhausted {
                 "BLOCKED"
             } else {
                 "REWORK"
@@ -252,8 +254,15 @@ impl Host {
         };
         self.db.execute("UPDATE merge_queue SET stage=?,attempt=attempt+1,expected_target_commit=?,candidate_commit=?,check_results_json=?,failed_checks_json=?,conflict_files_json=?,failure_reason=?,merge_intent_phase=?,updated_at=? WHERE queue_id=?",
             params![stage,base,candidate,json!(results),json!(failed),json!(conflicts),failure,if failure.is_none(){"UPDATING_REF"}else{"NONE"},at,q])?;
-        if failure.is_some() {
-            self.db.execute("UPDATE tasks SET status=?,stop_reason=?,version=version+1,updated_at=? WHERE task_id=?",params![if stage=="REWORK"{"READY"}else{"BLOCKED"},failure,at,t])?;
+        if let Some(reason) = failure {
+            let (status, stop) = if exhausted {
+                ("BLOCKED", "rework_budget_exhausted".to_owned())
+            } else if stage == "REWORK" {
+                ("REVIEW", format!("integration_{reason}"))
+            } else {
+                ("BLOCKED", reason.to_owned())
+            };
+            self.db.execute("UPDATE tasks SET status=?,stop_reason=?,version=version+1,updated_at=? WHERE task_id=?",params![status,stop,at,t])?;
             self.reconcile(text(&task, "runId")?)?;
             tx.commit()?;
             let current = self.latest_merge(t)?;
@@ -307,11 +316,15 @@ impl Host {
             }
             Ok(())
         };
-        let success = apply().is_ok();
+        // The ref may already have moved. Leave the committed intent for recovery.
+        let success = match apply() {
+            Err(err @ Failure("EXECUTION_TIMEOUT", _)) => return Err(err),
+            other => other.is_ok(),
+        };
         let stage = if success { "MERGED" } else { "BLOCKED" };
         self.db.execute("UPDATE merge_queue SET stage=?,merged_commit=?,failure_reason=?,merge_intent_phase='NONE',updated_at=? WHERE queue_id=?",params![stage,success.then_some(&commit),(!success).then_some("target_or_delivery_changed"),now(),q])?;
         self.db.execute(
-            "UPDATE tasks SET status=?,version=version+1,updated_at=? WHERE task_id=?",
+            "UPDATE tasks SET status=?,stop_reason=NULL,version=version+1,updated_at=? WHERE task_id=?",
             params![if success { "DONE" } else { "REVIEW" }, now(), t],
         )?;
         self.reconcile(text(&task, "runId")?)?;

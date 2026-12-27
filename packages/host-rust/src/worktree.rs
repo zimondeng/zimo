@@ -1,7 +1,14 @@
 use super::*;
+use command_group::CommandGroup;
 use rusqlite::params;
 use sha2::{Digest, Sha256};
-use std::process::{Command, Stdio};
+use std::{
+    io::Read,
+    process::{Command, ExitStatus, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 use tasks::state;
 
 pub struct PendingWorktree<'a> {
@@ -47,11 +54,62 @@ impl Drop for PendingWorktree<'_> {
     }
 }
 
-pub fn git_output(ws: &Path, args: &[&str]) -> Result<std::process::Output> {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(ws)
+fn bounded_output(
+    cmd: &mut Command,
+    timeout: Duration,
+    limit: u64,
+) -> Result<(ExitStatus, Vec<u8>)> {
+    let start = Instant::now();
+    let mut group = cmd
         .stdin(Stdio::null())
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .group();
+    #[cfg(windows)]
+    group.kill_on_drop(true).creation_flags(0x08000000);
+    let mut child = group.spawn()?;
+    let timed_out = || Failure("EXECUTION_TIMEOUT", "Git command timed out".into());
+    let result = (|| {
+        // Bound both a descendant holding stdout open and a leader that closes stdout early.
+        let pipe = child.inner().stdout.take().ok_or_else(state)?;
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new().spawn(move || {
+            let mut bytes = Vec::new();
+            let read = pipe.take(limit + 1).read_to_end(&mut bytes);
+            let _ = tx.send(read.map(|_| bytes));
+        })?;
+        let stdout = rx
+            .recv_timeout(timeout.saturating_sub(start.elapsed()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => timed_out(),
+                mpsc::RecvTimeoutError::Disconnected => state(),
+            })??;
+        if stdout.len() as u64 > limit {
+            return Err(Failure(
+                "INVALID_STATE_TRANSITION",
+                "Git output exceeds limit".into(),
+            ));
+        }
+        loop {
+            if let Some(status) = child.inner().try_wait()? {
+                return Ok((status, stdout));
+            }
+            if start.elapsed() >= timeout {
+                return Err(timed_out());
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.inner().wait();
+    }
+    result
+}
+
+pub fn git_output(ws: &Path, args: &[&str]) -> Result<(ExitStatus, Vec<u8>)> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(ws).env("GIT_TERMINAL_PROMPT", "0");
     for key in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -62,27 +120,31 @@ pub fn git_output(ws: &Path, args: &[&str]) -> Result<std::process::Output> {
     ] {
         cmd.env_remove(key);
     }
-    Ok(cmd
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "--no-pager",
-        ])
-        .args(args)
-        .output()?)
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "--no-pager",
+    ])
+    .args(args);
+    let (seconds, limit) = if args.starts_with(&["status"]) && args.ends_with(&["--", "."]) {
+        (5, 1024 * 1024)
+    } else {
+        (15, 16 * 1024 * 1024)
+    };
+    bounded_output(&mut cmd, Duration::from_secs(seconds), limit)
 }
 
 pub fn git(ws: &Path, args: &[&str]) -> Result<String> {
-    let result = git_output(ws, args)?;
-    if !result.status.success() {
+    let (status, stdout) = git_output(ws, args)?;
+    if !status.success() {
         return Err(Failure(
             "INVALID_STATE_TRANSITION",
             format!("Git {} failed", args[0]),
         ));
     }
-    Ok(String::from_utf8(result.stdout)
+    Ok(String::from_utf8(stdout)
         .map_err(|_| invalid("Git path is not UTF-8"))?
         .trim_end_matches(['\r', '\n'])
         .to_owned())
@@ -408,5 +470,51 @@ impl Host {
         self.db.execute("UPDATE merge_queue SET cleanup_status='CLEANED',cleanup_error=NULL,next_action=NULL,updated_at=? WHERE task_id=? AND stage IN ('MERGED','NO_CHANGES')",params![now(),t])?;
         tx.commit()?;
         Ok(json!({"removed":true,"reason":"removed"}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(script: &str) -> Command {
+        let mut cmd = Command::new("node");
+        cmd.args(["-e", script]);
+        cmd
+    }
+
+    #[test]
+    fn bounded_git_output_preserves_exit_and_rejects_truncation() {
+        let mut cmd = node("process.stdout.write('a\\0b'); process.exitCode=1");
+        let (status, bytes) = bounded_output(&mut cmd, Duration::from_secs(5), 3).unwrap();
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(bytes, b"a\0b");
+        let err = bounded_output(&mut cmd, Duration::from_secs(5), 2).unwrap_err();
+        assert_eq!(err.1, "Git output exceeds limit");
+    }
+
+    #[test]
+    fn timeout_kills_the_entire_process_group() {
+        let marker = env::temp_dir().join(id("git-descendant"));
+        let mut cmd = node(
+            r#"
+            const child=require('node:child_process').spawn(process.execPath,['-e',
+                "const fs=require('node:fs');fs.writeFileSync(process.argv[1],'ready');setTimeout(()=>fs.writeFileSync(process.argv[1],'survived'),1500)",
+                process.argv[1]],{stdio:['ignore','inherit','ignore']});
+            if(process.platform==='win32') {
+                require('node:fs').closeSync(1);
+                setTimeout(()=>{},4000);
+            } else {
+                child.unref();
+            }
+        "#,
+        );
+        cmd.arg(&marker);
+        let err = bounded_output(&mut cmd, Duration::from_secs(1), 1024).unwrap_err();
+        assert_eq!(err.0, "EXECUTION_TIMEOUT");
+        thread::sleep(Duration::from_secs(1));
+        let content = fs::read_to_string(&marker).unwrap();
+        fs::remove_file(marker).unwrap();
+        assert_eq!(content, "ready");
     }
 }
