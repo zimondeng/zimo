@@ -1,5 +1,4 @@
 use super::*;
-use command_group::CommandGroup;
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 use std::{
@@ -60,14 +59,10 @@ fn bounded_output(
     limit: u64,
 ) -> Result<(ExitStatus, Vec<u8>)> {
     let start = Instant::now();
-    let mut group = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .group();
-    #[cfg(windows)]
-    group.kill_on_drop(true).creation_flags(0x08000000);
-    let mut child = group.spawn()?;
+        .stderr(Stdio::null());
+    let mut child = process::spawn_group(cmd)?;
     let timed_out = || Failure("EXECUTION_TIMEOUT", "Git command timed out".into());
     let result = (|| {
         // Bound both a descendant holding stdout open and a leader that closes stdout early.

@@ -1,5 +1,4 @@
 use super::*;
-use command_group::CommandGroup;
 use sha2::{Digest, Sha256};
 use std::{
     io::Read,
@@ -9,6 +8,15 @@ use std::{
     time::{Duration, Instant},
 };
 use storage::Capture;
+
+#[cfg(windows)]
+pub use crate::windows_job::spawn_group;
+
+#[cfg(unix)]
+pub fn spawn_group(cmd: &mut Command) -> io::Result<command_group::GroupChild> {
+    use command_group::CommandGroup;
+    cmd.group_spawn()
+}
 
 // Keep Runner and bot credentials out of workers, Git helpers and integration checks.
 pub fn child_command(binary: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -90,6 +98,10 @@ impl Outcome {
             }
             _ => (),
         }
+        if self.output.len() > MAX_FRAME {
+            self.output.clear();
+            self.error = Some("Worker output exceeds 16 MiB".into());
+        }
         usage::observe(&mut self.usage, v);
     }
 }
@@ -105,6 +117,7 @@ pub struct Active {
     pub ctx: Value,
     pub progress: mpsc::Receiver<Progress>,
     pub cancel: mpsc::Sender<Duration>,
+    pub cancel_ids: Vec<Value>,
     pub handle: thread::JoinHandle<Outcome>,
 }
 
@@ -127,13 +140,24 @@ fn capture(
         dest.write_all(bytes)?;
         hash.update(bytes);
         size += bytes.len() as u64;
-        if let Some(tx) = &progress {
+        if let Some(tx) = &progress
+            && out.error.is_none()
+        {
             for part in bytes.split_inclusive(|b| *b == b'\n') {
+                if line.len() + part.len() > MAX_FRAME + usize::from(part.ends_with(b"\n")) {
+                    out.error = Some("Worker frame exceeds 16 MiB".into());
+                    line.clear();
+                    break;
+                }
                 line.extend_from_slice(part);
                 if part.ends_with(b"\n") {
                     if let Ok(v) = serde_json::from_slice::<Value>(&line) {
                         let prev = out.output.len();
                         out.parse(&v);
+                        if out.error.is_some() {
+                            line.clear();
+                            break;
+                        }
                         if let Some(delta) = out.output.get(prev..).filter(|s| !s.is_empty()) {
                             let mut chunk = json!(delta);
                             storage::redact(&mut chunk, 0);
@@ -352,10 +376,7 @@ pub fn start(
     } else {
         None
     };
-    let mut group = cmd.group();
-    #[cfg(windows)]
-    group.kill_on_drop(true).creation_flags(0x08000000);
-    let mut child = group.spawn()?;
+    let mut child = spawn_group(&mut cmd)?;
     let start = Instant::now();
     let pid = child.id();
     let mut stdin = child.inner().stdin.take().unwrap();
@@ -429,7 +450,12 @@ pub fn start(
                     && requested.elapsed() < grace
                     && start.elapsed() < timeout
                 {
-                    thread::sleep(Duration::from_millis(5));
+                    if !matches!(
+                        rx.recv_timeout(Duration::from_millis(5)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        break;
+                    }
                 }
             }
             out.forced = !stdout.is_finished();
@@ -487,6 +513,7 @@ pub fn start(
             ctx,
             progress,
             cancel,
+            cancel_ids: vec![],
             handle,
         },
     ))

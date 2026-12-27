@@ -521,7 +521,7 @@ Workspace: {}
         Ok(prompt)
     }
 
-    pub fn reap(&mut self, d: &str, grace: Option<u64>) -> Result<(bool, bool)> {
+    pub fn reap(&mut self, d: &str, grace: Option<u64>) -> Result<()> {
         let a = self
             .active
             .remove(d)
@@ -536,11 +536,18 @@ Workspace: {}
             ..Default::default()
         });
         result.verification = a.baseline.and_then(worktree::Baseline::verify);
-        let cancelled = (result.cancelled, result.forced);
-        self.finish(a.ctx, result)?;
-        Ok(cancelled)
+        let (cancelled, forced) = (result.cancelled, result.forced);
+        let task_id = a.ctx["taskId"].clone();
+        let status = self.finish(a.ctx, result)?;
+        if !a.cancel_ids.is_empty() {
+            let reply = json!({"taskId":task_id,"dispatchId":d,"status":status,"taskStatus":status,"cancelled":cancelled,"forcedKill":forced});
+            for id in a.cancel_ids {
+                send(&json!({"jsonrpc":"2.0","id":id,"result":reply}))?;
+            }
+        }
+        Ok(())
     }
-    pub fn cancel(&mut self, p: &Value) -> Result<Value> {
+    pub fn cancel(&mut self, p: &Value, id: &Value) -> Result<Option<Value>> {
         let t = text(p, "taskId")?;
         let task = self.task(t)?;
         let d = p["dispatchId"].as_str();
@@ -553,27 +560,32 @@ Workspace: {}
             if matches {
                 self.queued.remove(index);
             }
-            return Ok(result);
+            return Ok(Some(result));
         }
         let exec=self.one("SELECT * FROM executions WHERE task_id=?1 AND (?2 IS NULL OR dispatch_id=?2) ORDER BY attempt DESC LIMIT 1",params![t,d])?;
         if exec.is_null() && d.is_some() {
             return Err(invalid("Unknown dispatch for task"));
         }
         let mut cancelled = false;
-        let mut forced = false;
         if matches!(
             exec["status"].as_str(),
             Some("STARTING" | "RUNNING" | "QUEUED")
         ) {
             let key = text(&exec, "dispatchId")?;
-            if !self.active.contains_key(key) {
-                return Err(unsupported("Execution owned by another Host"));
+            let active = self
+                .active
+                .get_mut(key)
+                .ok_or_else(|| unsupported("Execution owned by another Host"))?;
+            if active.cancel_ids.is_empty() {
+                let grace = p["gracePeriodMs"]
+                    .as_u64()
+                    .or(self.config["defaults"]["cancelGracePeriodMs"].as_u64())
+                    .unwrap_or(5000);
+                let _ = active.cancel.send(std::time::Duration::from_millis(grace));
             }
-            let grace = p["gracePeriodMs"]
-                .as_u64()
-                .or(self.config["defaults"]["cancelGracePeriodMs"].as_u64())
-                .unwrap_or(5000);
-            (cancelled, forced) = self.reap(key, Some(grace))?;
+            // Reap replies after the terminal state commits, without blocking other RPCs.
+            active.cancel_ids.push(id.clone());
+            return Ok(None);
         } else if d.is_none()
             && !matches!(
                 task["status"].as_str(),
@@ -587,12 +599,12 @@ Workspace: {}
             tx.commit()?;
         }
         let status = self.task(t)?["status"].clone();
-        Ok(
-            json!({"taskId":t,"dispatchId":exec["dispatchId"],"status":status,"taskStatus":status,"cancelled":cancelled,"forcedKill":forced}),
-        )
+        Ok(Some(
+            json!({"taskId":t,"dispatchId":exec["dispatchId"],"status":status,"taskStatus":status,"cancelled":cancelled,"forcedKill":false}),
+        ))
     }
 
-    pub fn finish(&self, mut ctx: Value, result: process::Outcome) -> Result<()> {
+    pub fn finish(&self, mut ctx: Value, result: process::Outcome) -> Result<&'static str> {
         let tx = self.begin()?;
         let t = text(&ctx, "taskId")?;
         let worker = text(&ctx, "worker")?;
@@ -678,7 +690,8 @@ Workspace: {}
         ctx["durationMs"] = json!(result.duration_ms);
         events.push(self.record_event(&ctx, "worker.finished", status, payload)?);
         tx.commit()?;
-        self.publish(&events)
+        self.publish(&events)?;
+        Ok(task_status)
     }
     pub fn read_result(&self, p: &Value) -> Result<Value> {
         let (t, d) = (p["taskId"].as_str(), p["dispatchId"].as_str());

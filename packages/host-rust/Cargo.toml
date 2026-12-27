@@ -2,6 +2,7 @@
 name = "zimo-host"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
 publish = false
 
 [[bin]]
@@ -17,10 +18,10 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 sha2 = "0.10"
-command-group = "5"
 
 [target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["processthreadsapi", "synchapi", "handleapi", "winnt", "winbase"] }
+winapi = { version = "0.3", features = ["processthreadsapi", "synchapi", "handleapi", "winnt", "winbase", "jobapi2", "impl-default"] }
 
 [target.'cfg(unix)'.dependencies]
+command-group = "5"
 libc = "0.2"

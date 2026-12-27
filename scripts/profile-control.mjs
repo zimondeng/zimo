@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { once } from "node:events";
-import { createInterface } from "node:readline";
+import { execFileSync } from "node:child_process";
+import { sampleControl } from "./sample-control.mjs";
 import fs from "node:fs";
 import { Session } from "node:inspector/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 
 const [, script, role, arg, hostUrl] = process.argv;
 const current = new URL("../packages/host/dist/index.js", import.meta.url).href;
@@ -76,25 +75,6 @@ async function profile(work) {
   }
 }
 
-async function sampleControl(root, hostPid, work) {
-  const sampler = spawn("pwsh", ["-NoProfile", "-NonInteractive", "-File",
-    fileURLToPath(new URL("./sample-control.ps1", import.meta.url)), String(process.pid), String(hostPid)],
-    { cwd: root, windowsHide: true, stdio: ["ignore", "pipe", "inherit"], timeout: 60000 });
-  const closed = once(sampler, "close");
-  const lines = createInterface({ input: sampler.stdout })[Symbol.asyncIterator]();
-  try {
-    assert.equal((await lines.next()).value, "ready");
-    const runner = await profile(work);
-    fs.writeFileSync(path.join(root, "stop"), "");
-    const sample = JSON.parse((await lines.next()).value);
-    assert.equal((await closed)[0], 0);
-    assert(sample.samples >= 2 && sample.peakMiB >= sample.hostPeakMiB);
-    return { runner, sample };
-  } finally {
-    if (sampler.exitCode === null) sampler.kill();
-  }
-}
-
 if (role === "host") {
   const { createHostService, createMockWorkerAdapters, StdioRpcServer } = await import(hostUrl ?? current);
   const hostService = createHostService({ zimoHome: path.join(arg, "home"), allowedWorkspaces: [arg],
@@ -139,7 +119,7 @@ if (role === "host") {
     if (compare) {
       const { hostImpl } = await client.hostInfo();
       assert.equal(hostImpl, hostUrl === "ts" ? "ts" : "rust");
-      const { runner, sample } = await sampleControl(root, client.child.pid, work);
+      const { runner, sample } = await sampleControl(root, client.child.pid, () => profile(work));
       console.log(JSON.stringify({ hostImpl, tasks, ...sample, elapsedMs: runner.elapsedMs,
         tasksPerSecond: tasks * 1000 / runner.elapsedMs }));
     } else {

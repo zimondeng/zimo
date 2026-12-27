@@ -1,5 +1,4 @@
 use super::*;
-use command_group::CommandGroup;
 use rusqlite::params;
 use std::{
     process::Stdio,
@@ -23,14 +22,11 @@ fn check_command(path: &Path, check: &Value) -> Result<Value> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut group = cmd.group();
-    #[cfg(windows)]
-    group.kill_on_drop(true).creation_flags(0x08000000);
     let start = Instant::now();
     let timeout = Duration::from_millis(check["timeoutMs"].as_u64().unwrap_or(120000));
     let mut code = None;
     let mut summary = "launch_failed";
-    if let Ok(mut child) = group.spawn() {
+    if let Ok(mut child) = process::spawn_group(&mut cmd) {
         loop {
             if let Some(exit) = child.try_wait()? {
                 code = exit.code();

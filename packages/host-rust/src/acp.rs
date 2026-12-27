@@ -53,7 +53,7 @@ pub fn run(
     let mut method = "initialize";
     let mut params = json!({"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":ctx["mode"]=="workspace-write"}},"clientInfo":{"name":"zimo-host","version":env!("CARGO_PKG_VERSION")}});
     let mut reader = io::BufReader::new(stdout);
-    let mut line = String::new();
+    let mut line = Vec::new();
     let mut exchange = || -> io::Result<()> {
         'exchange: loop {
             if channel.cancelled.load(Ordering::Acquire) {
@@ -66,11 +66,10 @@ pub fn run(
                 let _ = channel.session.set(session.clone());
             }
             let result = loop {
-                line.clear();
-                if reader.read_line(&mut line)? == 0 {
+                if !read_frame(&mut reader, &mut line)? {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
-                let frame: Value = serde_json::from_str(&line)?;
+                let frame: Value = serde_json::from_slice(&line)?;
                 if frame["jsonrpc"] != "2.0" {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
@@ -115,6 +114,9 @@ pub fn run(
                             && update["content"]["type"] == "text"
                             && let Some(text) = update["content"]["text"].as_str()
                         {
+                            if out.output.len() + text.len() > MAX_FRAME {
+                                return Err(io::ErrorKind::InvalidData.into());
+                            }
                             out.output.push_str(text);
                             let _ = tx.try_send(process::Progress::Chunk(
                                 text.chars().take(4096).collect(),

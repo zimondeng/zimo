@@ -197,6 +197,20 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
     return { rootDir, zimoHome, workspace };
   }
 
+  it.runIf(rustHost)("rejects an oversized frame without executing its suffix or losing the next request", async () => {
+    const { zimoHome } = createDirs();
+    const client = new TestStdioClient(["--zimo-home", zimoHome, "--mock-workers"]);
+    clients.push(client);
+    const closed = once(client.child, "close");
+    const request = (id: number) => JSON.stringify({ jsonrpc: "2.0", id, method: "host.info", params: { schemaVersion: SCHEMA_VERSION } });
+    client.child.stdin.write(Buffer.alloc(16 * 1024 * 1024 + 1, 32));
+    client.child.stdin.end(request(1) + "\n" + request(2));
+    expect((await closed)[0]).toBe(0);
+    expect(client.rawStdoutLines.map(line => JSON.parse(line))).toMatchObject([
+      { id: null, error: { code: -32602 } }, { id: 2, result: { hostImpl: "rust" } },
+    ]);
+  });
+
   it("correlates fragmented, malformed and coalesced frames through the final unterminated request", async () => {
     const { zimoHome } = createDirs();
     const host = new TestStdioClient(["--zimo-home", zimoHome, "--mock-workers"]);
@@ -1194,8 +1208,15 @@ describe("zimo-host stdio JSON-RPC 2.0 contract", () => {
         schemaVersion, taskId, worker: "agy", workspace, role: "reviewer", prompt, mode: "read-only", idempotencyKey: prompt,
       }));
       await expect.poll(() => fs.existsSync(path.join(workspace, prompt + ".ready"))).toBe(true);
-      expect(await client.call("cancel_task", { schemaVersion, taskId, dispatchId, gracePeriodMs: 350 }))
-        .toMatchObject({ cancelled: true, forcedKill: prompt === "ignore" });
+      const cancel = client.call("cancel_task", { schemaVersion, taskId, dispatchId, gracePeriodMs: 350 });
+      if (prompt === "ignore") {
+        // Unrelated RPCs must not wait for the grace period or process teardown.
+        const first = await Promise.race([cancel.then(() => "cancel"), client.call("host.info", { schemaVersion }).then(() => "info")]);
+        expect(first).toBe("info");
+        const duplicate = client.call("cancel_task", { schemaVersion, taskId, dispatchId });
+        expect(await duplicate).toEqual(await cancel);
+      }
+      expect(await cancel).toMatchObject({ cancelled: true, forcedKill: prompt === "ignore" });
       expect(fs.existsSync(path.join(workspace, prompt + ".cancel"))).toBe(true);
       expect(await client.call("read_result", { schemaVersion, dispatchId }))
         .toMatchObject({ status: "CANCELLED", outcome: "cancelled" });

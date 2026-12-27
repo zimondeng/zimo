@@ -12,6 +12,8 @@ mod recovery;
 mod storage;
 mod tasks;
 mod usage;
+#[cfg(windows)]
+mod windows_job;
 mod worker;
 mod worktree;
 
@@ -121,10 +123,7 @@ impl Host {
         let mut config = json!({});
         if config_path.exists() {
             config = serde_json::from_slice(&fs::read(config_path)?)?;
-            if !jsonschema::validator_for(&CONTRACT["config"])
-                .expect("generated config schema")
-                .is_valid(&config)
-            {
+            if !valid_config(&config) {
                 return Err(invalid("Invalid config.json"));
             }
             if let Some(items) = config.get("allowedWorkspaces") {
@@ -180,7 +179,7 @@ impl Host {
         Ok(path)
     }
 
-    fn call(&mut self, req: &Value) -> Result<Value> {
+    fn call(&mut self, req: &Value) -> Result<Option<Value>> {
         let method = text(req, "method")?;
         let p = &req["params"];
         if req["jsonrpc"] != "2.0" || p["schemaVersion"] != CONTRACT["version"] {
@@ -215,7 +214,7 @@ impl Host {
             ),
             "list_workers" if self.mock => Ok(json!({"workers":CONTRACT["mocks"]})),
             "list_workers" => Ok(self.workers()),
-            "cancel_task" => self.cancel(p),
+            "cancel_task" => return self.cancel(p, &req["id"]),
             "recovery_status" => self.recovery_status(),
             "usage_summary" => self.usage_summary(p),
             "worktree_manage" => self.manage(p),
@@ -238,10 +237,10 @@ impl Host {
             "memory_search" => self.search(p),
             "memory_query_sql" => self.sql(p),
             _ => Err(unsupported("Method not yet available in native Host")),
-        }
+        }.map(Some)
     }
 
-    fn frame(&mut self, line: &[u8]) -> Value {
+    fn frame(&mut self, line: &[u8]) -> Option<Value> {
         let req: Value = serde_json::from_slice(line).unwrap_or(Value::Null);
         let id = &req["id"];
         let valid = id.as_str().is_some_and(|s| !s.is_empty())
@@ -254,21 +253,53 @@ impl Host {
             Err(invalid("Malformed frame or invalid request id"))
         };
         let id = if valid { id } else { &Value::Null };
-        match result {
-            Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
+        Some(match result {
+            Ok(None) => return None,
+            Ok(Some(value)) => json!({"jsonrpc":"2.0","id":id,"result":value}),
             Err(Failure(code, msg)) => {
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":CONTRACT["errors"][code],"message":msg,"data":{"errorCode":code}}})
             }
-        }
+        })
     }
 }
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+fn read_frame(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
+    line.clear();
+    let n = io::Read::take(&mut *reader, MAX_FRAME as u64 + 1).read_until(b'\n', line)?;
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    } else if n > MAX_FRAME {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(n != 0)
+}
+
 fn main() -> Result<()> {
     let mut host = Host::open()?;
     host.recover()?;
-    let (tx, rx) = std::sync::mpsc::sync_channel(32);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        for line in io::stdin().lock().split(b'\n') {
-            if tx.send(line).is_err() {
+        let mut input = io::stdin().lock();
+        loop {
+            let mut line = Vec::new();
+            match read_frame(&mut input, &mut line) {
+                Ok(false) => break,
+                Ok(true) => (),
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    // Discard the entire oversized frame, never execute its suffix.
+                    if input.skip_until(b'\n').is_err() {
+                        break;
+                    }
+                    line.clear();
+                    line.push(b'?');
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            }
+            if tx.send(Ok(line)).is_err() {
                 break;
             }
         }
@@ -288,8 +319,10 @@ fn main() -> Result<()> {
         let closing = next.is_none();
         if let Some(line) = next {
             let line = line?;
-            if !line.trim_ascii().is_empty() {
-                send(&host.frame(&line))?
+            if !line.trim_ascii().is_empty()
+                && let Some(reply) = host.frame(&line)
+            {
+                send(&reply)?
             }
         }
         if let Some((ctx, result)) = host.pending.take() {
@@ -305,7 +338,9 @@ fn main() -> Result<()> {
                         "RUNNING",
                         json!({"worker":a.ctx["worker"],"chunk":chunk}),
                     )?,
-                    process::Progress::Permission(event, ack) if !closing => {
+                    process::Progress::Permission(event, ack)
+                        if !closing && a.cancel_ids.is_empty() =>
+                    {
                         let status = if event["allowed"] == true {
                             "ALLOWED"
                         } else {
@@ -319,7 +354,9 @@ fn main() -> Result<()> {
                             let _ = ack.send(());
                         }
                     }
-                    process::Progress::ResumeFailed(reply) if !closing && a.fallback.is_some() => {
+                    process::Progress::ResumeFailed(reply)
+                        if !closing && a.cancel_ids.is_empty() && a.fallback.is_some() =>
+                    {
                         fallbacks.push((d.clone(), reply))
                     }
                     _ => (),
@@ -360,4 +397,31 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn valid_config(config: &Value) -> bool {
+    // Compile only present config sections. Keep required keys and unknown-key rejection.
+    let mut schema = CONTRACT["config"].clone();
+    schema["properties"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|key, _| config.get(key).is_some());
+    jsonschema::validator_for(&schema)
+        .expect("generated config schema")
+        .is_valid(config)
+}
+
+#[test]
+fn validates_present_config_sections() {
+    assert!(valid_config(&json!({})));
+    assert!(valid_config(&json!({"workers":{"agy":{"preferAcp":true}}})));
+    for invalid in [
+        json!(null),
+        json!({"unknown":true}),
+        json!({"workers":{"unknown":{}}}),
+        json!({"workers":{"agy":{"preferAcp":"yes"}}}),
+        json!({"workers":{"agy":{"unknown":true}}}),
+    ] {
+        assert!(!valid_config(&invalid), "{invalid}");
+    }
 }

@@ -1079,6 +1079,7 @@ export async function probeAcpAgent(
   options: AcpProbeOptions,
 ): Promise<AcpProbeOutcome> {
   const timeoutMs = options.timeoutMs ?? 12_000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let stderr = "";
   let child: ChildProcess | null = null;
   let connection: acp.ClientConnection | null = null;
@@ -1113,7 +1114,7 @@ export async function probeAcpAgent(
         },
       }),
       new Promise<never>((_, reject) => {
-        setTimeout(() => {
+        timer = setTimeout(() => {
           reject(new Error(`ACP initialize timed out after ${timeoutMs}ms`));
         }, timeoutMs);
       }),
@@ -1151,6 +1152,7 @@ export async function probeAcpAgent(
       error: err instanceof Error ? err.message : String(err),
     };
   } finally {
+    clearTimeout(timer);
     try {
       connection?.close();
     } catch {
